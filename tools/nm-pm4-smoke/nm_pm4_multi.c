@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "a830_multi_ib.h"
+#include "f2_triangle_data.h"
 
 #define NM_MAX_BUFFERS 128u
 
@@ -316,7 +317,85 @@ int main(void)
         free_bo(conn, dbh); free_bo(conn, ibh);
     }
 
-    rc = (g_fail == 0 && g_pass == 4) ? 0 : 1;
+    /* ================= T5: sysmem 3D triangle (cross-gen F2 IR3 shaders) ================= */
+    {
+        uint64_t ibh = 0, sh = 0, vh = 0, rh = 0;
+        uint64_t ibiova = 0, siova = 0, viova = 0, riova = 0;
+        uint32_t ibtok = 0, stok = 0, vtok = 0, rtok = 0;
+        mach_vm_address_t iba = 0, sa = 0, va = 0, ra = 0;
+        mach_vm_size_t ibb = 0, sb = 0, vb = 0, rb = 0;
+        uint64_t faults = 0; int pl = 0, ph = 0; size_t i; int center_ok = 0;
+        const unsigned char *px;
+        printf("T5: sysmem 3D triangle (cross-gen A740 IR3 shaders on A830)\n");
+        if (alloc_bo(conn, 4096, &ibh) || alloc_bo(conn, 16384, &sh) ||
+            alloc_bo(conn, 16384, &vh) || alloc_bo(conn, 16384, &rh)) goto t5_done;
+        if (map_bo(conn, ibh, va_base + 0x100000ULL, &ibiova) ||
+            map_bo(conn, sh,  va_base + 0x700000ULL, &siova) ||
+            map_bo(conn, vh,  va_base + 0x800000ULL, &viova) ||
+            map_bo(conn, rh,  va_base + 0x900000ULL, &riova)) goto t5_done;
+        if (cpu_map(conn, ibh, &ibtok, &iba, &ibb) ||
+            cpu_map(conn, sh,  &stok, &sa, &sb) ||
+            cpu_map(conn, vh,  &vtok, &va, &vb) ||
+            cpu_map(conn, rh,  &rtok, &ra, &rb)) goto t5_done;
+        /* shader BO: VS at +0, FS at +0x100 */
+        memset((void *)(uintptr_t)sa, 0, (size_t)sb);
+        memcpy((void *)(uintptr_t)sa, g_f2_vs_vfd_var, g_f2_vs_len);
+        memcpy((void *)(unsigned char *)(uintptr_t)sa + 0x100, g_f2_fs_var_bary, g_f2_fs_len);
+        /* vertex BO at +0, rest zero */
+        memset((void *)(uintptr_t)va, 0, (size_t)vb);
+        memcpy((void *)(uintptr_t)va, g_triangle_verts, g_triangle_verts_len);
+        /* RT: mark with 0x5A so we can see clear+draw effect */
+        memset((void *)(uintptr_t)ra, 0x5A, (size_t)rb);
+        /* patch IB sentinels */
+        for (i = 0; i < g_ib_triangle_COUNT; ++i) {
+            uint32_t w = g_ib_triangle[i];
+            if (w == 0x56000000u) { w = (uint32_t)siova; ++pl; }            /* VS lo */
+            else if (w == 0x56000100u) { w = (uint32_t)siova + 0x100u; ++pl; } /* PS lo */
+            else if (w == 0x12000001u) { w = (uint32_t)(siova >> 32); ++ph; }/* shader hi x2 */
+            else if (w == 0x57000000u) { w = (uint32_t)viova; ++pl; }        /* vertex lo */
+            else if (w == 0x12000002u) { w = (uint32_t)(viova >> 32); ++ph; }/* vertex hi */
+            else if (w == 0x58000000u) { w = (uint32_t)riova; ++pl; }        /* RT lo x2 */
+            else if (w == 0x12000003u) { w = (uint32_t)(riova >> 32); ++ph; }/* RT hi x2 */
+            ((uint32_t *)(uintptr_t)iba)[i] = w;
+        }
+        printf("  lo_patch=%d hi_patch=%d ib=%u dwords\n", pl, ph, g_ib_triangle_COUNT);
+        /* expect lo: VS+PS+vertex+RTx2=5, hi: shader x2+vertex+RTx2=5 */
+        if (pl != 5 || ph != 5 ||
+            submit_ib(conn, qr.queue, ibh, ibiova, g_ib_triangle_COUNT * 4, &faults)) goto t5_done;
+        px = (const unsigned char *)(uintptr_t)ra;
+        printf("  RT row32:"); for (i = 16; i < 32; ++i) printf(" %02x", px[32*256 + i]); printf("\n");
+        printf("  center(32,32)=%02x %02x %02x %02x\n",
+               px[32*256+32*4+0], px[32*256+32*4+1], px[32*256+32*4+2], px[32*256+32*4+3]);
+        /* Scan whole 64x64 RT: count pixels that differ from blue background (B=ff,G=00,R=00). */
+        {
+            int nonbg = 0, minx = 999, maxx = -1, miny = 999, maxy = -1;
+            unsigned int hist[4] = {0};
+            for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                const unsigned char *c = px + y*256 + x*4;
+                if (!(c[0] == 0xff && c[1] == 0x00 && c[2] == 0x00 && c[3] == 0xff)) {
+                    ++nonbg; if (x<minx)minx=x; if(x>maxx)maxx=x; if(y<miny)miny=y; if(y>maxy)maxy=y;
+                    if (c[1] > 0x80) hist[0]++; /* green-ish (expected FS color) */
+                    if (c[0] > 0x80 && c[2] > 0x80) hist[1]++; /* magenta-ish */
+                    if (c[0] < 0x40 && c[1] < 0x40 && c[2] > 0x80) hist[2]++; /* other blue */
+                    hist[3]++;
+                }
+            }
+            printf("  scan: nonbg=%d bbox=(%d,%d)-(%d,%d) greenish=%u magenta=%u otherblue=%u\n",
+                   nonbg, minx, miny, maxx, maxy, hist[0], hist[1], hist[2]);
+        }
+        /* expect BGRA ~ (64,255,0,255) for inside triangle; allow tolerance */
+        {
+            const unsigned char *c = px + 32*256 + 32*4;
+            center_ok = (c[0] > 32 && c[1] > 200 && c[2] < 64 && c[3] > 200);
+        }
+        report("TRIANGLE_3D", center_ok);
+    t5_done:
+        cpu_unmap(conn, rh, rtok, ra); cpu_unmap(conn, vh, vtok, va);
+        cpu_unmap(conn, sh, stok, sa); cpu_unmap(conn, ibh, ibtok, iba);
+        free_bo(conn, rh); free_bo(conn, vh); free_bo(conn, sh); free_bo(conn, ibh);
+    }
+
+    rc = (g_fail == 0 && g_pass == 5) ? 0 : 1;
 
 out:
     if (qr.queue) call(conn, kNmCloseQueue, &qr, sizeof(qr), NULL, 0);
