@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# D1 feasibility probe for the NativeMetal A830 port: a standalone arm64e
+# binary that only talks NativeAdrenoABI v2 through IOKit. It never loads a
+# Metal plugin, never submits PM4 and never touches WindowServer.
+name: nm-abi-probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/nm-abi-probe/**'
+      - '.github/workflows/nm-abi-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build arm64e probe
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          mkdir -p build/nm-abi-probe
+          clang -arch arm64e -target arm64e-apple-macos14.0 \
+            -isysroot "$SDK" -O2 -Wall -Wextra -Werror \
+            -framework IOKit -framework CoreFoundation \
+            tools/nm-abi-probe/abi_probe.c \
+            -o build/nm-abi-probe/nm-abi-probe
+          codesign --force --sign - --identifier org.erhai.nm-abi-probe \
+            --timestamp=none build/nm-abi-probe/nm-abi-probe
+          file build/nm-abi-probe/nm-abi-probe
+          codesign -dv build/nm-abi-probe/nm-abi-probe 2>&1 | head -8
+          xcrun size -m build/nm-abi-probe/nm-abi-probe
+
+      - name: Upload probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: nm-abi-probe-arm64e
+          path: build/nm-abi-probe/nm-abi-probe
+          retention-days: 1
+          if-no-files-found: error
