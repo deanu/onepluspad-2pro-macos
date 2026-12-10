@@ -1497,7 +1497,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         /* Route 3 (stage 1.3): selector 17 carries DisplayHold's 16-byte record or the ABI's 8-byte SetPriority, so its size check is
          * variable and run() separates them; 18-20 are the ABI's Note, SubmitManifest and GetSurfaceGen. */
-        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiDisplayHoldReply)},
+        {&action,0,kIOUCVariableStructureSize,0,kIOUCVariableStructureSize},
         {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
         {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
         {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)}};
