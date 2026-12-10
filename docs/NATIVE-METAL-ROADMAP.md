@@ -127,7 +127,7 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 |---|---|---|---|
 | 1.1 | ABI 头：method 17–20、`NativeAbiNote`(30 words)、`NativeAdrenoSharedStatus` | Adreno740 `NativeAdrenoABI.h` | ✅ `047a27d` 结构 static_assert 通过 |
 | 1.2 | STAT 状态页：`IOConnectMapMemory64` type `'STAT'`、magic `'ADRS'` v1 | 同上 | 用户态 `poll_status` 可读 |
-| 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ABI 单测通过 |
+| 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ✅ `test_userclient` 22 blocks（含 7 个畸形 manifest 拒绝） |
 | 1.4 | `Vm.cpp`：manifest 的 scoped 维护（`publishMappedScoped` / `acquireImportedScoped` / `needsAcquireWork`） | Adreno740 + 本机超集 | ✅ `test_p1vm` 78 checks；`test_vm` 零回归 |
 | 1.4b | cpu_tag 跳过（OBS-3）与 `hasPinnedConflict` | Adreno740 | 待 NativeMetal 真的发 cpu_tag 后再做 |
 | 1.5 | `Preempt.cpp` 回移（230 行） | Adreno740 | 抢占状态机单测 |
@@ -141,6 +141,13 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 真的开始发 tag 之后再做——现在做只是空转。
 
 **硬约束**：每步都跑 Turnip 老路径零回归测试。这是并行路线的生命线。
+
+**selector 17 冲突（阶段 1.3 发现，必须记住）**：本分支的 `AGXDeviceUserClient::run()` 早把
+selector 17 截给了 DisplayHold（16 B 记录、uid 0/88），而 Route 3 的 ABI method 17 是
+SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可变长度，`run()` 按
+`input_size` 分流：16 B → DisplayHold，8 B → SetPriority。18/19/20 是新增表项，不与任何
+私有方法号冲突。DisplayHold 在仓库里没有用户态客户端，所以这个折中是安全的；等阶段 3
+拿到 NativeMetal 真实调用序列后，如果 SetPriority 根本不被调用，可以再把它收回去。
 
 ### 阶段 2 — 打开 emitter，最小提交闭环（1–2 周）
 

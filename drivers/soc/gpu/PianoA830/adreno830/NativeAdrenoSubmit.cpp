@@ -162,7 +162,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 #ifdef ADRENO830_MACOS
     ,NativeAdrenoSubmitRefusal *refusal
 #endif
-    ,const NativeAdrenoStatus *owner)
+    ,const NativeAdrenoStatus *owner,const NativeAdrenoVmScope *scope)
 {
     if(!fence)return SUBMIT_REFUSE(Other,kIOReturnBadArgument);
     *fence=0;
@@ -213,6 +213,19 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
+    /* Route 3 (stage 1.3): the manifest's accesses are resources of this submission too, so their BOs are held with the IB buffers
+     * (an unmap waits for this fence). Method 19 resolved and validated every entry against the live VM already; the union with the
+     * IB buffers is deduplicated here because a BO is usually both. */
+    if(scope) {
+        for(uint32_t i=0;i<scope->count;++i) {
+            const uint64_t handle=scope->entries[i].handle;
+            bool known=false;
+            for(size_t j=0;j<handle_count;++j)if(handles[j]==handle) {known=true;break;}
+            if(known)continue;
+            if(handle_count>=NativeAdrenoSubmitMaxBuffers)return SUBMIT_REFUSE(Other,kIOReturnNoResources);
+            handles[handle_count++]=handle;
+        }
+    }
     /* A job slot: the range's own one, or (range 0) a shared one. Completed jobs are retired here only when that finds none: the
      * fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs (ARCHITECTURE 5.4). */
     Job *job=slotLocked(range);
@@ -235,8 +248,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         }
         ++stats_.references_held;
     }
-    /* GPU-read-only imports that are not mapped coherent (the maintained list; empty from coherence level 1, ARCHITECTURE 4.14.1). */
-    IOReturn status=vm_->cleanForSubmission();
+    /* GPU-read-only imports that are not mapped coherent (the maintained list; empty from coherence level 1, ARCHITECTURE 4.14.1).
+     * A complete manifest narrows the pass to the ranges it names (NativeAdrenoVm::publishMappedScoped). */
+    IOReturn status=scope?vm_->publishMappedScoped(scope):vm_->cleanForSubmission();
     if(status) {
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);

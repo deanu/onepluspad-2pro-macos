@@ -722,7 +722,10 @@ IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const
     return submit_->issued(fence)?kIOReturnSuccess:kIOReturnBadArgument;
 }
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
-    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *)
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+{return submitScoped(request,nullptr,reply,clock);}
+IOReturn NativeAdrenoUserClient::submitScoped(const NativeAdrenoAbiSubmit *request,const NativeAdrenoVmScope *scope,
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
 {
 #ifdef ADRENO830_MACOS
     submit_refusal_={};submit_refusal_.index=UINT32_MAX;
@@ -760,7 +763,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #ifdef ADRENO830_MACOS
         ,&refused
 #endif
-        ,status_);
+        ,status_,scope);
     if(status==NativeAdrenoSubmitRetry)retry_fence_=retry;
 #ifdef ADRENO830_MACOS
     if(status) {
@@ -775,6 +778,42 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     if(status)return status;
     reply->fence=fence;
     return kIOReturnSuccess;
+}
+/* Route 3 (stage 1.3): method 19, a submission that also names every BO it touches. The base is method 5's request, so the
+ * submission itself is submit()'s; what the manifest adds is (a) the accesses' BOs held with the IB buffers for the fence's life and
+ * (b) the pre-submission maintenance narrowed to the ranges listed, when the COMPLETE bit says nothing is missing. The accesses are
+ * resolved and validated here, before any reference is taken, so a bad entry costs a refusal and no state. cpu_tag is carried by the
+ * ABI and accepted, but this VM has no CPU-generation skip yet (stage 1.4b): a tag changes nothing today. */
+IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManifest *request,
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+{
+#ifdef ADRENO830_MACOS
+    submit_refusal_={};submit_refusal_.index=UINT32_MAX;
+#endif
+    if(!request || !reply)return kIOReturnBadArgument;
+    reply->fence=0;retry_fence_=0;
+    if(!open_)return kIOReturnNotReady;
+    /* Only the flags this kernel understands; a manifest that does not claim to be one is a malformed method 19. */
+    if((request->manifest_flags&~NativeAdrenoManifestFlagKnownMask) || !(request->manifest_flags&NativeAdrenoManifestFlagHasManifest) ||
+        request->access_count>NativeAdrenoAbiMaxManifestAccesses)return kIOReturnBadArgument;
+    for(uint32_t i=0;i<request->access_count;++i) {
+        const NativeAdrenoAbiSubmitAccess &access=request->accesses[i];
+        const uint32_t pages=access.pages_and_flags&NativeAdrenoAccessPageCountMask;
+        const uint8_t kind=uint8_t((access.pages_and_flags>>30)&3u);
+        if(!access.handle || !pages || !kind)return kIOReturnBadArgument;
+        if(access.pages_and_flags&~(NativeAdrenoAccessPageCountMask|NativeAdrenoAccessFlagRead|NativeAdrenoAccessFlagWrite))
+            return kIOReturnBadArgument;
+        const Entry *entry=find(access.handle);
+        if(!entry || !entry->mapped_state)return kIOReturnBadArgument;
+        const uint64_t offset=uint64_t(access.offset_pages)<<12,bytes=uint64_t(pages)<<12;
+        if(offset>entry->memory.bytes() || bytes>entry->memory.bytes()-offset)return kIOReturnBadArgument;
+        manifest_entries_[i]={entry->mapped,offset,bytes,kind};
+    }
+    manifest_scope_.entries=manifest_entries_;
+    manifest_scope_.count=request->access_count;
+    manifest_scope_.complete=(request->manifest_flags&NativeAdrenoManifestFlagComplete)!=0;
+    manifest_scope_.has_cpu_tags=(request->manifest_flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
+    return submitScoped(&request->base,&manifest_scope_,reply,clock);
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {
@@ -1026,11 +1065,9 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         if(!status)memcpy(output,&reply,sizeof(reply));
         break;
     }
-    /* Route 3 methods, stage 1 slice. 17/18 are self-contained (no Vm
-     * dependency) and fully implemented. 19/20 are declared and size-checked
-     * but return unsupported until the scoped-manifest Vm work lands; a native
-     * client must negotiate these bits through Params.flags rather than assume
-     * they exist. */
+    /* Route 3 methods, stage 1. 17, 18 and 19 are implemented: 17 records a priority (advisory), 18 validates a bounded note, 19 is
+     * method 5's submission plus a resolved access manifest. 20 (GetSurfaceGen) still returns unsupported: it needs the per-BO surface
+     * generation the paged VM does not track, so a client must not rely on it (Params.flags negotiation, stage 1.4b). */
     case NativeAdrenoMethodSetPriority: {
         uint32_t request[2]={};
         memcpy(request,input,sizeof(request));
@@ -1043,7 +1080,15 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         status=note(&request);
         break;
     }
-    case NativeAdrenoMethodSubmitManifest:
+    case NativeAdrenoMethodSubmitManifest: {
+        /* The 4080-byte record stays where the caller's copy is: only the resolved entries and the scope are kept, so a client does
+         * not pay 4 KiB of this connection's memory for a field it never reads back. */
+        const auto *request=static_cast<const NativeAdrenoAbiSubmitManifest *>(input);
+        NativeAdrenoAbiSubmitReply reply{};
+        status=submitManifest(request,&reply,clock);
+        if(!status)memcpy(output,&reply,sizeof(reply));
+        break;
+    }
     case NativeAdrenoMethodGetSurfaceGen:
         status=kIOReturnUnsupported;
         break;

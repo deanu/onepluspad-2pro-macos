@@ -3,8 +3,9 @@
 
 Verifies the kernel UserClient's method size tables, dispatch cases, stats
 array bound and the self-contained implementations of methods 17/18, without
-needing an XNU build tree. Method 19/20 are intentionally declared-but-
-unsupported until the scoped-manifest Vm work lands.
+needing an XNU build tree. Method 19 is implemented (stage 1.3: the manifest
+becomes a resolved scope the submit path narrows through); method 20 is still
+declared-but-unsupported because the paged VM tracks no surface generation.
 """
 import re
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CPP = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.cpp"
+SUBMIT = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoSubmit.cpp"
 HDR = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.h"
 
 
@@ -50,9 +52,17 @@ def main():
     for method in ("SetPriority", "Note", "SubmitManifest", "GetSurfaceGen"):
         check(f"dispatch has case {method}",
               f"case NativeAdrenoMethod{method}:" in disp)
-    check("manifest methods return unsupported for now",
-          disp.count("case NativeAdrenoMethodSubmitManifest:") >= 1 and
+    # Stage 1.3: 19 is implemented (it resolves the manifest into a scope and submits it); 20 is the only one still refused, because
+    # the paged VM tracks no per-BO surface generation.
+    check("method 19 resolves a manifest scope and submits it",
+          "submitManifest(request,&reply,clock)" in disp and "NativeAdrenoUserClient::submitManifest(" in cpp)
+    check("method 19 validates the manifest before any reference",
+          "NativeAdrenoManifestFlagKnownMask" in cpp and "NativeAdrenoAbiMaxManifestAccesses" in cpp)
+    check("method 20 still returns unsupported", "case NativeAdrenoMethodGetSurfaceGen:" in disp and
           "status=kIOReturnUnsupported;" in disp)
+    check("submit() keeps its whole-list path", "submitScoped(request,nullptr,reply,clock)" in cpp)
+    check("the submit path narrows through the scope",
+          "vm_->publishMappedScoped(scope)" in SUBMIT.read_text())
 
     for name in ("setPriority", "note"):
         check(f"declares {name}()", f"IOReturn {name}(" in hdr)

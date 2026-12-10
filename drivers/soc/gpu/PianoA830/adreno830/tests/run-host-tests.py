@@ -60,7 +60,9 @@ KNOWN = {
         'render server\'s reserve (mapping records, table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
         'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
-        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object', 'M7/M9/M10'),
+        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, method 19\'s manifest submission (a COMPLETE '
+        'access list is accepted and its BOs held with the IB buffers; 7 malformed records and an out-of-range access are refused '
+        'before any reference), teardown past a refused object', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '
