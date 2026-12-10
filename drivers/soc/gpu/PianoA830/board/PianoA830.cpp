@@ -1528,6 +1528,14 @@ bool gpuMemPagedArg()
   if (!PE_parse_boot_argn("piano-gpu-mem", value, sizeof value - 1)) return false;
   return !strncmp(value, "paged", sizeof value);
 }
+// Route 3 (stage 1.4, adreno830/NativeAdrenoVm.h): piano-gpu-maint=scoped lets a submit that carries a COMPLETE method 19 manifest
+// maintain only the ranges it lists; anything else (the default) keeps the whole-list per-submission pass.
+bool gpuMaintScopedArg()
+{
+  char value[16] = {};
+  if (!PE_parse_boot_argn("piano-gpu-maint", value, sizeof value - 1)) return false;
+  return !strncmp(value, "scoped", sizeof value);
+}
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -2198,6 +2206,7 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
   __atomic_store_n(&native_adreno_gpu_mem_cap_mib, bootArg("piano-gpu-mem-cap-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("piano-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("piano-gpu-pt-audit", 0), __ATOMIC_RELEASE);
+  __atomic_store_n(&native_adreno_vm_scoped, gpuMaintScopedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
     uint32_t workers = bootArg("piano-gpu-wire-workers", 0);
     if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;

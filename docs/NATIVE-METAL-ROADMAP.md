@@ -125,12 +125,20 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 
 | # | 任务 | 参考 | 验收 |
 |---|---|---|---|
-| 1.1 | ABI 头：method 17–20、`NativeAbiNote`(30 words)、`NativeAdrenoSharedStatus` | Adreno740 `NativeAdrenoABI.h` | 结构 static_assert 通过 |
+| 1.1 | ABI 头：method 17–20、`NativeAbiNote`(30 words)、`NativeAdrenoSharedStatus` | Adreno740 `NativeAdrenoABI.h` | ✅ `047a27d` 结构 static_assert 通过 |
 | 1.2 | STAT 状态页：`IOConnectMapMemory64` type `'STAT'`、magic `'ADRS'` v1 | 同上 | 用户态 `poll_status` 可读 |
 | 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ABI 单测通过 |
-| 1.4 | `Vm.cpp`：scoped imports（160 buffer、`0x8000_0000`）、租约/驻留 | Adreno740 + 本机超集 | scoped 校验通过 |
+| 1.4 | `Vm.cpp`：manifest 的 scoped 维护（`publishMappedScoped` / `acquireImportedScoped` / `needsAcquireWork`） | Adreno740 + 本机超集 | ✅ `test_p1vm` 78 checks；`test_vm` 零回归 |
+| 1.4b | cpu_tag 跳过（OBS-3）与 `hasPinnedConflict` | Adreno740 | 待 NativeMetal 真的发 cpu_tag 后再做 |
 | 1.5 | `Preempt.cpp` 回移（230 行） | Adreno740 | 抢占状态机单测 |
 | 1.6 | method 21（可选，最后做） | 无公开实现 | 不实现则确认回落 19 正常 |
+
+**1.4 的取舍**：Adreno740 的 scoped 路径建立在一套 `care_` 兴趣位 + `work` 位掩码 + `kind` 统计上，
+本机 VM 是另一套结构（paged 别名索引 + 只挂 GPU-只读 import 的 maintained 链表）。逐行照搬会
+把两套记账混在一起，所以这里按本机结构实现同一语义：manifest 带 COMPLETE 位时只维护它点名的范围，
+其余情况一律退回整表遍历。门禁 `piano-gpu-maint=scoped` 默认关闭，因此现网 Turnip 路径
+（从不调用 scoped）与本机 method 1–16 的行为完全不变。cpu_tag 跳过（OBS-3）留到 NativeMetal
+真的开始发 tag 之后再做——现在做只是空转。
 
 **硬约束**：每步都跑 Turnip 老路径零回归测试。这是并行路线的生命线。
 
