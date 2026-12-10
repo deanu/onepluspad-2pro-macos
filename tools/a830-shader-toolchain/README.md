@@ -145,3 +145,39 @@ not reconstruct (driver-param allocation / preamble constants / CP shader
 state), which is formal native-port development rather than smoke-test scope.  The
 GLSL->SPIR-V->IR3 compile path above remains fully working and is the supported
 deliverable.
+
+## A830-native VS/FS compile fix + triangle attempt (2026-12-10)
+
+VS/FS compilation previously crashed in ir3's `setup_output()` /
+`setup_input()` (`ir3_context_error` -> `ralloc_free`). Root cause: the
+standalone pipeline did not assign `driver_location` on shader in/out
+variables before `ir3_nir_lower_io`. Added in `run_mesa_nir_lowering_for_ir3`:
+
+```cpp
+nir_assign_io_var_locations(nir, nir_var_shader_in);
+nir_assign_io_var_locations(nir, nir_var_shader_out);
+ir3_nir_lower_io(nir);
+```
+
+(matches turnip's `tu_lower_nir`). After this, both VS and FS compile to valid
+A830 IR3:
+- VS (`tri2_vs.vert`: position attribute -> gl_Position): 128B IR3,
+  `input VERT_ATTRIB_GENERIC0 -> r0.x`, `output VARYING_SLOT_POS`.
+- FS (`tri_fs.frag`: constant green): 128B IR3, `output FRAG_RESULT_DATA0`.
+
+A device smoke test (`tools/nm-pm4-smoke/` triangle test, `build_triangle.sh`)
+submits the A830-native VS/FS pair with a sysmem RT and reads back pixels.
+Result (real A830 tablet):
+- Submit + fence fault-free (`faults=0/suspends=0`).
+- With the F2/A740-style VFD fetch encodings, the GPU **did rasterize 189
+  non-background pixels** into the RT (bbox y=61..63, colors resembling vertex
+  data) — i.e. the A830-native shader executed and produced draw output.
+- The pixels are not the expected triangle at the expected place/color: they
+  are squeezed to the bottom rows and carry wrong colors. With the
+  "textbook" `FMT6_32_32_32_32_FLOAT` VFD fetch config the RT is again all
+  background. This points to a remaining gen8 VFD-format / VS output-linkage /
+  FS-output-linkage mismatch that needs further characterization.
+
+So the triangle question "can it produce pixels?" is answered **yes — the
+A830-native shader rasterizes pixels**, but a correct triangle (position +
+color) is not yet achieved; that is the next concrete debugging target.

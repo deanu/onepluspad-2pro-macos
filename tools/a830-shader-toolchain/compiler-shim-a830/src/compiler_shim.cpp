@@ -376,6 +376,12 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
     // shader in/out and the AIR path already builds intrinsics directly, so
     // running this only when !io_lowered is safe for both paths.
     if (!nir->info.io_lowered) {
+        // Assign driver_location on shader in/out variables first (turnip does
+        // this right before ir3_nir_lower_io). Without it the store_output /
+        // load_input offsets are non-constant and ir3's setup_input /
+        // setup_output asserts (ir3_context_error -> ralloc_free crash).
+        nir_assign_io_var_locations(nir, nir_var_shader_in);
+        nir_assign_io_var_locations(nir, nir_var_shader_out);
         ir3_nir_lower_io(nir);
     }
 
