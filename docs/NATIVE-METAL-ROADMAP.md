@@ -1,0 +1,207 @@
+# A830 原生 Metal（Route 3）迁移路线图
+
+分支：`nm-native-a830`。策略：**前期 Turnip / Route 3 并行，长期转向原生 Metal**。
+本分支由维护者自行维护，不与上游 `dev` 对齐，也不以性能对比作为前置条件。
+
+本文所有事实来自 2026-12-10 在本机（OPD2413 / erhai / SM8750 / Adreno 830
+`0x44050001` / macOS 27.3 `26C5035r`）的实测与对公开源码的逐项核对。
+
+---
+
+## 1. 为什么现在可以做
+
+### 1.1 用户态栈已经基本就绪
+
+`native-metal-port/NativeMetal-a8xx` 是一份接近完整的 Route 3 用户态实现，
+不是从零开始：
+
+| 组件 | 现状 |
+|---|---|
+| `cpp/pm4-a830` | `A830IbBuilder`、gen8 描述符、A830 host 测试齐全 |
+| `cpp/air-to-nir` | AIR → NIR → IR3，29 个文件 |
+| `cpp/compiler-shim` | 已修 bindless lowering（见下），4 个文件 |
+| `rust/metal-plan` / `rust/backend-xnu-adreno` | 16 / 5 个文件 |
+| `objc/NativeAdrenoMetalV2` | `NMAdrenoMetalDevice` 插件前端，6 个文件 |
+| ABI 结构 | method 17–21 的 `#[repr(C)]` 结构齐全（`abi.rs`）：scoped max=160、`0x8000_0000`、`NOTE_WORDS=30`、STATUS_PAGE=32 / FLEX=64 |
+| A830 profile | gen1 参数已全部正确：`sub_gen=1`、GMEM 12 MiB、`A8XX_GEN1_SYSMEM`、`supports_double_threadsize=false`、`qctdd10982019_double_pvtmem_size=true`、`reg_size_vec4=96` |
+
+**唯一的用户态开关**是 `rust/backend-xnu-adreno/src/chip.rs` 的
+`ADRENO830_PROFILE.pm4_backend_ready`（当前 `false`）。FFI 在
+`rust/native-metal-v2-ffi/src/lib.rs:8272` 据此拒绝 A830 的 live emitter；
+A840 已经是 `true`。
+
+### 1.2 底层提交能力已经真机证明
+
+本分支（提交 `a6d884e` / `f4f6319`）已在真机跑通：
+
+- `TEST COMPUTE_CS_A830: PASS` — IR3 compute shader，`out[0]=0xCAFEBABE`，`faults=0`
+- `TEST TRIANGLE_A830_NATIVE: PASS` — 原生三角形，`exact_green=1682`，`faults=0`
+- 根因修复：SSBO 访问必须用 `nir_address_format_vec2_index_32bit_offset`，
+  否则 `stib`/`ldib` 的 BINDLESS 位（bit 8）为 0，硬件走未编程的
+  `SP_CS_UAV_BASE`，读写被静默丢弃、零 fault。
+
+### 1.3 内核缺口有公开参考
+
+本机内核 ABI 只到 method 16（`Query=1 … BoImport=16`）。Route 3 需要
+17–20（+ 可选 21）、STAT 状态页、scoped imports、抢占。
+
+公开参考：`UniXNU/Adreno740`（MIT）有完整实现：
+
+| 文件 | Adreno740 | 本机 PianoA830 | 判断 |
+|---|---|---|---|
+| `NativeAdrenoABI.h` | 260 行 | 193 行 | 补 method 17–20 + 状态页 |
+| `NativeAdrenoVm.cpp` | 1782 | **1828** | 本机已是超集，补增量 |
+| `NativeAdrenoSubmit.cpp` | **1766** | 621 | 主要缺口（manifest 路径） |
+| `NativeAdrenoPreempt.cpp` | 230 | 无 | 需回移 |
+
+method 21 `SubmitManifestFlex` **无公开内核实现**，但它是可选的
+（`params.flags & 64` 才启用），不实现则回落 method 19，不阻塞路线。
+
+### 1.4 并行加载机制已经确认
+
+`nmm5` 源码注释确认：内核按进程名决定插件——`agx-nmv2=nmm5` 时
+`AGXAccelerator` 只对 `nmm5` 回答 `MetalPluginName=NMAdrenoMetal` /
+`MetalPluginClassName=NMAdrenoMetalDevice`。其它进程（含 WindowServer）
+继续用现装的 `NativeAdrenoMetal`。这使两栈可以在同一台设备上并存验收，
+无需替换现网插件。
+
+---
+
+## 2. 阶段路线图
+
+### 阶段 0 — 并行分支与开关（1 周）
+
+**目标**：建立可切换的构建，默认行为不变。
+
+| # | 任务 | 交付物 | 验收 |
+|---|---|---|---|
+| 0.1 | 自建分支 `nm-native-a830` | ✅ 已完成（本分支） | `git branch` 显示 |
+| 0.2 | 加启动参数 `native-gpu-backend=turnip\|native`（默认 `turnip`） | 内核/配置改动 | 默认启动行为与现网一致 |
+| 0.3 | 把 `NativeMetal-a8xx` 作为受控依赖纳入本分支 | 导入目录 + provenance/license | 不依赖 `/tmp` 可复现构建 |
+| 0.4 | native bundle 构建脚本（参考 `nm.yml`） | 一键构建 | pinned commit + SHA-256 + tree id 校验 |
+| 0.5 | 参考材料入库 | ✅ 已完成（`499bca5`） | `references/iceland-route3/` |
+
+### 阶段 1 — 内核 ABI 回移（3–5 周，最大块）
+
+**目标**：内核提供 Route 3 需要的全部 ABI 能力。
+
+| # | 任务 | 参考 | 验收 |
+|---|---|---|---|
+| 1.1 | ABI 头：method 17–20、`NativeAbiNote`(30 words)、`NativeAdrenoSharedStatus` | Adreno740 `NativeAdrenoABI.h` | 结构 static_assert 通过 |
+| 1.2 | STAT 状态页：`IOConnectMapMemory64` type `'STAT'`、magic `'ADRS'` v1 | 同上 | 用户态 `poll_status` 可读 |
+| 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ABI 单测通过 |
+| 1.4 | `Vm.cpp`：scoped imports（160 buffer、`0x8000_0000`）、租约/驻留 | Adreno740 + 本机超集 | scoped 校验通过 |
+| 1.5 | `Preempt.cpp` 回移（230 行） | Adreno740 | 抢占状态机单测 |
+| 1.6 | method 21（可选，最后做） | 无公开实现 | 不实现则确认回落 19 正常 |
+
+**硬约束**：每步都跑 Turnip 老路径零回归测试。这是并行路线的生命线。
+
+### 阶段 2 — 打开 emitter，最小提交闭环（1–2 周）
+
+**目标**：Route 3 路径能在真机上提交并取回正确结果。
+
+| # | 任务 | 验收 |
+|---|---|---|
+| 2.1 | `chip.rs:228` `pm4_backend_ready: true`；同步修 `lib.rs:9582` 断言 | cargo 测试全绿 |
+| 2.2 | 复用 `nm_pm4_cs` / `nm_pm4_triangle` 作闭环判据 | native 路径下 `faults=0`、`out[0]=cafebabe` |
+| 2.3 | 接 `air-to-nir`，验证 shader `.base0` / BINDLESS bit8=1 | 自动断言（见 §4.2） |
+| 2.4 | 对照 `a8xx-host-tests.txt` 的 A830 golden 值校验 emitter | words 数 / wait 计数一致 |
+
+**注意**：2.1 可以提前做，不必等阶段 1 全部完成——直接 ABI 路径（我们的 smoke）
+不依赖 manifest，可以先点亮 emitter。
+
+### 阶段 3 — 接上 Metal 前端，第一帧（2–4 周）
+
+**目标**：完整 Route 3 栈端到端出图。
+
+| # | 任务 | 验收 |
+|---|---|---|
+| 3.1 | 从源码构建 `NMAdrenoMetal.bundle`，独立目录安装（不覆盖原装） | bundle id 正确、codesign 通过 |
+| 3.2 | 从 `references/iceland-route3/clients/nmm5.m` 构建 nmm5（MIT） | ad-hoc 签名、4 KiB pages |
+| 3.3 | 用 `agx-nmv2=nmm5` 让内核只对 nmm5 回答 native 插件 | device step PASS，名字为 A830 |
+| 3.4 | 跑 nmm5 全项 | device / buffer / blit / compute / queue / px 全 PASS |
+| 3.5 | 接 WindowServer 合成（单独进程白名单） | 桌面出图、`gpu_fault_reset=0`、无 CB 错误 |
+
+### 阶段 4 — 并行稳定（持续）
+
+- 两栈并存：Turnip 作基线回退，native 逐步默认开启
+- 长时间稳定性、fault 计数、GPU 重启恢复数据
+- 回移 iceland 的实战修复（MIT，见 §4.3）：
+  - patch #30：编译缓存 key 包含 patch 系列 hash（防旧缓存命中）
+  - patch #21：fence wait 超时后轮询共享状态页（诊断 + 代次同步）
+  - patch #67：sparse `PlannedOp` discriminant（避免 PAC trampoline 踩 x16）
+  - patch #15：gen8 用 `CACHE_CLEAN` 而非 `CACHE_FLUSH7`（本分支已独立验证）
+  - patch #16：`CP_WAIT_FOR_ME` before `CP_MEMCPY`
+  - patch #18：接受 ir3 branchstack 64
+  - patch #61：undef-phi/alu 环折叠
+
+### 阶段 5 — 默认切换
+
+- native 稳定后把默认 backend 改为 `native`
+- Turnip 保留为可切换回退，源码快照不删
+- 最终视情况决定是否移除 Turnip 路径
+
+---
+
+## 3. 工期汇总
+
+| 阶段 | 工期 | 性质 |
+|---|---|---|
+| 0 | 1 周 | 已部分完成 |
+| 1 | 3–5 周 | 硬骨头，动内核 submit/VM 核心 |
+| 2 | 1–2 周 | 可提前部分进行 |
+| 3 | 2–4 周 | 集成验收 |
+| 4 | 持续 | 并行稳定 |
+| 5 | — | 默认切换 |
+
+单人估约 **2–3 个月**（比 issue #162 原估乐观，因为用户态已就绪、A830 底层已证明、
+a8xx 后端有 MIT 公开来源）。
+
+---
+
+## 4. 从 iceland 借鉴的三件事
+
+### 4.1 构建门禁（直接抄）
+
+- 所有第三方源按 40 字符 commit pin，构建前校验
+- patch 系列先核 SHA-256，应用后核 **Git tree id**（不是 commit）
+- hygiene：静态扫 forbidden libs（`vulkan`/`turnip`/`llvm`）与符号（`vk*`/`tu_*`/LLVM）
+- PAC rewrite 后断言 `0 x30 left`
+- `codesign --verify --strict`
+
+### 4.2 IR3 产物的自动断言（最高优先级）
+
+这次的根因（BINDLESS bit8 为 0）**没有被任何检查捕获**——所有"逐字段核对"
+都只看了 isaspec 的 bitset 名字 `stib.b`。借鉴 `shader-check.yml` 的 golden 思路：
+对每条生成的 `stib`/`ldib` 解码二进制 bit 8，断言为 1 且反汇编带 `.base0`。
+这样能永久防住同类回归。
+
+### 4.3 编译缓存 key
+
+参考 patch #30：把整个 compiler patch 系列的 sha256-12 编进 revision，
+加载端校验 header，不匹配则重编（不删旧）。本地 `spirv2ir3_a830` 有同样隐患——
+shim 刚改过，旧缓存可能产出 BINDLESS=0 的 shader。
+
+---
+
+## 5. 风险与边界
+
+1. **两栈不能同时加载**。必须经 `native-gpu-backend` 二选一；同时加载会争
+   `AGXAccelerator` user client 与 BO 池。
+2. **内核 ABI 回移必须零回归**。阶段 1 的每一步都带 Turnip 测试。
+3. **method 21 无公开实现**。先回落 19；若确实需要再自行实现。
+4. **不要覆盖设备现装插件**。它是 `org.droidvm.NativeAdrenoMetal`，12/12 PASS。
+   native bundle 是另一套 id，独立安装。
+5. **A830 是 gen1，不要照搬 A840 的 gen2 规则**（VSC binning、sysmem-first、
+   MSAA D/S resolve、LRZ tiling flush）。以 Turnip 的 `A8XX` 分支为准。
+
+---
+
+## 6. 参考
+
+- `references/iceland-route3/` — 本仓库内的 pinned 参考材料（MIT）
+- `UniXNU/Adreno740` — 内核 ABI 17–20 + STAT + scoped + Preempt 的 MIT 公开实现
+- `mzakamin-hub/iceland-gpu-userland@nm-a840-up12` — 67 个 NativeMetal patch + 103 个 Mesa patch、CI 门禁、shader-check
+- `issues/162`（upstream）— 路线对比与 owner 决策背景
+
+最后更新：2026-12-10
