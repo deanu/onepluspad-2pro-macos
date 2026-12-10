@@ -87,6 +87,12 @@ def main():
           "publishStatusPage()" in fence and "NativeAdrenoStatusIrqRetire" in fence)
     check("the legacy fence page is still mapped read-only",
           "*options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;" in publish)
+    check("selector 17 accepts both record sizes in and out",
+          "{&action,0,kIOUCVariableStructureSize,0,kIOUCVariableStructureSize}" in publish)
+    probe = (ROOT / "tools/nm-abi-probe/stage1_probe.c").read_text()
+    check("the stage 1 device probe covers both pages and methods 17-20",
+          all(t in probe for t in ("NM_STAT_TYPE", "NM_FN_TYPE", "kNmMethodSubmitManifest",
+                                   "kNmMethodGetSurfaceGen", "kNmMethodSetPriority")))
 
     # Stage 1.5: staged module, not shipped until the A830 CP_CONTEXT_SWITCH offsets are probed on the device.
     build = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/scripts/build-adreno830.py").read_text()

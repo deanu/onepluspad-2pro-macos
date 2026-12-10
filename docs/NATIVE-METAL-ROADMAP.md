@@ -264,6 +264,17 @@ queue/queue-one/queue-split/queue-serial）。注意这验证的是**设备当�
    不得 panic/卡死），确认 `IOConnectCallMethod` 的 selector 17/18/19 不再返回 `Unsupported`；
 4. 确认 selector 17 的 16 B DisplayHold 调用仍走 DisplayHold（没被 SetPriority 吃掉）。
 
+探针已写好：`tools/nm-abi-probe/stage1_probe.c`。设备上 `clang -O2 -Wall -Wextra -o
+/tmp/stage1_probe stage1_probe.c && sudo /tmp/stage1_probe`，8 项全 OK、退出 0 才算通过。
+它只映射共享页、只调不排队 IO 的方法（method 19 用零 IB 的合法信封，预期由 Count 拒绝），
+不会触发 PM4。写探针时发现并修了一个真实缺陷：selector 17 的外表条目此前只把**输入**
+改成可变长度，输出仍是 DisplayHold 的 8 B，于是 8 B 输入的 SetPriority 会被 IOKit 的
+出参大小检查挡掉；现在输入输出都可变，`run()` 仍按输入长度分流。该项已加静态回归检查。
+
+`gpu_fault_reset` 不是 sysctl 名，实际用 `sysctl kern.boottime` 判断是否意外复位，
+再用 `log show --last 10m --style compact --predicate 'eventMessage CONTAINS[c] "gpu" OR
+eventMessage CONTAINS[c] "adreno"'` 查 fault/recovery/CB 记录。
+
 ### 3.2 阶段 2 — emitter
 
 | 验证 | 命令 / 动作 | 通过判据 |
