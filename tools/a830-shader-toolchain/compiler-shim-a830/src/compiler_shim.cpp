@@ -286,8 +286,8 @@ static bool lower_ssbo_ubo_bindless_intr(nir_builder *b,
         return false;
     }
     const unsigned set = nir_scalar_as_uint(set_scalar);
-    nir_def *desc_offset = nir_channel(b, handle, 1);
     b->cursor = nir_before_instr(&intr->instr);
+    nir_def *desc_offset = nir_channel(b, handle, 1);
     struct _nir_bindless_resource_ir3_indices idx{};
     idx.desc_set = set;
     nir_def *bindless = _nir_build_bindless_resource_ir3(b, 32, desc_offset, idx);
@@ -353,9 +353,22 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
         NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                  nir_address_format_32bit_offset);
     }
+    // Must match turnip (tu_shader.cc):
+    //   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
+    //            nir_address_format_vec2_index_32bit_offset);
+    // The address format decides the shape of the buffer operand that
+    // lower_ssbo_ubo_bindless_intr() sees:
+    //   32bit_index_offset      -> addr_to_index() = nir_channel(addr, 0)  => SCALAR
+    //   vec2_index_32bit_offset -> addr_to_index() = nir_trim_vector(addr,2) => VEC2(set, index)
+    // With the scalar form the `num_components == 1` guard in
+    // lower_ssbo_ubo_bindless_intr() bails out, no bindless_resource_ir3 is
+    // ever built, ir3_handle_bindless_cat6() never sets IR3_INSTR_B, and the
+    // emitted stib/ldib comes out with BINDLESS (bit 8) == 0 -- i.e. a
+    // non-bindless UAV access against SP_CS_UAV_BASE, which is never programmed.
+    // That is exactly what made every store silently vanish on the device.
     NIR_PASS(_, nir, nir_lower_explicit_io,
              static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_ubo),
-             nir_address_format_32bit_index_offset);
+             nir_address_format_vec2_index_32bit_offset);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
              nir_address_format_32bit_offset);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant_intr,
