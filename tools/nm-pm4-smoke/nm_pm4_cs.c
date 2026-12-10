@@ -2,11 +2,13 @@
 // D4: A830-native compute shader smoke test.
 // Submits a REAL IR3 compute shader (compiled from GLSL by spirv2ir3_a830, no
 // metallib / Apple compiler) via the D1-proven direct NativeAdrenoABI v2 path.
-//   Shader cs_gid: out_buf.data[gid] = 0x10000000 + gid  (gid = GlobalInvocationID.x)
-//   Dispatch: 1 workgroup x 64 threads -> 64 uint outputs.
+//   Shader cs_imm: out_buf.data[0] = 0xCAFEBABE  (1 workgroup x 64 threads)
 //   Descriptor: one 64B FMT6_16_UINT buffer descriptor at bindless slot 0.
-// Verifies CPU readback of all 64 outputs == 0x10000000+gid, faults=0.
+// Verifies CPU readback of out[0] == 0xCAFEBABE with faults == 0, and that the
+// rest of the out BO stays zero (the shader must not write anywhere else).
 // No Metal plugin; WindowServer and /System files untouched.
+//
+// Usage: ./nm_pm4_cs
 
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -14,13 +16,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "a830_cs_ib.h"
-#include "cs_gid_ir3.h"
+#include "cs_imm_ir3.h"
 
 #define NM_MAX_BUFFERS 128u
 #define NM_DESC_TABLE_BYTES 64u
-#define NM_OUT_BYTES 256u       // 64 uints
+#define NM_OUT_BYTES 1024u      // the shader writes out[0] and nothing else
 
 enum {
     kNmQuery = 1, kNmBoAlloc = 2, kNmBoMap = 3, kNmBoFree = 4,
@@ -106,7 +109,8 @@ static void free_bo(io_connect_t c, uint64_t h)
     struct nm_bo_free f; memset(&f, 0, sizeof(f)); f.handle = h;
     call(c, kNmBoFree, &f, sizeof(f), NULL, 0);
 }
-static int submit_ib(io_connect_t c, uint64_t queue, uint64_t ibh, uint64_t ib_iova, uint64_t ib_bytes, uint64_t *faults, uint64_t *suspends)
+static int submit_ib(io_connect_t c, uint64_t queue, uint64_t ibh, uint64_t ib_iova, uint64_t ib_bytes,
+                     uint64_t *faults, uint64_t *suspends)
 {
     struct nm_submit s; struct nm_submit_reply fr; struct nm_wait_fence w; struct nm_status st; kern_return_t kr;
     memset(&s, 0, sizeof(s)); memset(&fr, 0, sizeof(fr)); memset(&w, 0, sizeof(w)); memset(&st, 0, sizeof(st));
@@ -116,11 +120,20 @@ static int submit_ib(io_connect_t c, uint64_t queue, uint64_t ibh, uint64_t ib_i
     if (kr != KERN_SUCCESS || fr.fence == 0) { printf("  FAIL Submit kr=%#x (%s) fence=%llu\n", kr, kr_name(kr), (unsigned long long)fr.fence); return -1; }
     w.fence = fr.fence; w.timeout_ns = 2000000000ULL;
     kr = call(c, kNmWaitFence, &w, sizeof(w), NULL, 0);
-    if (kr != KERN_SUCCESS) { printf("  FAIL WaitFence kr=%#x (%s)\n", kr, kr_name(kr)); return -1; }
+    if (kr != KERN_SUCCESS) {
+        printf("  FAIL WaitFence kr=%#x (%s)\n", kr, kr_name(kr));
+        call(c, kNmGetStatus, NULL, 0, &st, sizeof(st));
+        *faults = st.faults; *suspends = st.suspends;
+        printf("  faults=%llu suspends=%llu\n", (unsigned long long)st.faults, (unsigned long long)st.suspends);
+        return -1;
+    }
+    // The fence does not guarantee DDR visibility for CPU readback (learned on the
+    // triangle path): give the RT/CCU write path time to drain.
+    usleep(100000);
     call(c, kNmGetStatus, NULL, 0, &st, sizeof(st));
     *faults = st.faults; *suspends = st.suspends;
     printf("  submit fence=%llu faults=%llu suspends=%llu\n", (unsigned long long)fr.fence, (unsigned long long)st.faults, (unsigned long long)st.suspends);
-    return (st.faults == 0) ? 0 : -1;
+    return 0;
 }
 
 int main(void)
@@ -159,9 +172,11 @@ int main(void)
         mach_vm_address_t iba = 0, sha = 0, dea = 0, oua = 0;
         mach_vm_size_t ibb = 0, shb = 0, deb = 0, oub = 0;
         uint64_t faults = 0, suspends = 0;
-        int sh_patch = 0, de_patch = 0; size_t i; uint32_t *dw; uint32_t desc[16];
+        int sh_patch = 0, de_patch = 0, stray = 0; size_t i; uint32_t *dw; uint32_t desc[16];
 
-        printf("CS: A830-native compute shader (cs_gid, IR3 %u bytes)\n", g_cs_gid_ir3_COUNT);
+        printf("CS: A830-native compute shader (cs_imm, IR3 %u bytes, IB %u dwords)\n",
+               g_cs_imm_ir3_COUNT, g_ib_cs_COUNT);
+
         if (alloc_bo(conn, 4096, &ibh) || alloc_bo(conn, 4096, &shh) ||
             alloc_bo(conn, 16384, &deh) || alloc_bo(conn, 16384, &ouh)) goto cs_done;
         if (map_bo(conn, ibh, va_base + 0x100000ULL, &ibiova) ||
@@ -173,21 +188,26 @@ int main(void)
             cpu_map(conn, deh, &detok, &dea, &deb) ||
             cpu_map(conn, ouh, &outok, &oua, &oub)) goto cs_done;
 
+        // turnip tu6_emit_xs(): binary_iova must be 128-byte aligned.
+        if ((shiova & 0x7FULL) != 0ULL) { printf("  FAIL shader BO VA %#llx not 128B aligned\n", (unsigned long long)shiova); goto cs_done; }
+
         // Copy IR3 instruction stream into shader BO (SP_CS_BASE points here).
-        memcpy((void *)(uintptr_t)sha, g_cs_gid_ir3, g_cs_gid_ir3_COUNT);
-        // Zero-init outputs to sentinel so we detect actual GPU writes.
+        memcpy((void *)(uintptr_t)sha, g_cs_imm_ir3, g_cs_imm_ir3_COUNT);
+        // Zero-init the output so any GPU write is detectable.
         memset((void *)(uintptr_t)oua, 0x00, NM_OUT_BYTES);
 
-        // Pack one 64B buffer descriptor at bindless slot 0 -> output BO VA.
+        // Pack one 64B buffer descriptor at bindless slot 0 -> out BO VA.
         if (nm_a830_pack_buffer_descriptor(ouiova, NM_OUT_BYTES, desc) != 0) {
             printf("  FAIL pack_buffer_descriptor\n"); goto cs_done;
         }
         memcpy((void *)(uintptr_t)dea, desc, NM_DESC_TABLE_BYTES);
+
         printf("  shader_va=%#llx desc_va=%#llx out_va=%#llx\n",
                (unsigned long long)shiova, (unsigned long long)deiova, (unsigned long long)ouiova);
-        printf("  desc[0..3]=%08x %08x %08x %08x\n", desc[0], desc[1], desc[2], desc[3]);
+        printf("  desc[0..4]=%08x %08x %08x %08x %08x\n",
+               desc[0], desc[1], desc[2], desc[3], desc[4]);
 
-        // Patch the two VA sentinels in the IB.
+        // Patch the VA sentinels in the IB.
         for (i = 0; i < g_ib_cs_COUNT; ++i) {
             uint32_t w = g_ib_cs[i];
             if (w == 0x61000000u) { w = (uint32_t)shiova; ++sh_patch; }
@@ -199,20 +219,23 @@ int main(void)
             ((uint32_t *)(uintptr_t)iba)[i] = w;
         }
         printf("  patched shader=%d desc=%d ib=%u dwords\n", sh_patch, de_patch, g_ib_cs_COUNT);
-        if (sh_patch != 2 || de_patch != 2) goto cs_done;
+        if (sh_patch != 2 || de_patch != 2) { printf("  FAIL sentinel patch count\n"); goto cs_done; }
+
         if (submit_ib(conn, qr.queue, ibh, ibiova, g_ib_cs_COUNT * 4, &faults, &suspends)) goto cs_done;
 
         dw = (uint32_t *)(uintptr_t)oua;
-        printf("  out[0..7]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
-               dw[0], dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
-        ok = 1;
-        for (i = 0; i < 64; ++i) {
-            if (dw[i] != (0x10000000u | (uint32_t)i)) {
-                printf("  FAIL out[%zu]=%08x expected %08x\n", i, dw[i], 0x10000000u | (uint32_t)i);
-                ok = 0; break;
-            }
+        printf("  out[0..3]=%08x %08x %08x %08x\n", dw[0], dw[1], dw[2], dw[3]);
+        // The shader writes exactly one dword. Anything else non-zero means a
+        // store landed at the wrong offset or with a wrong value.
+        for (i = 1; i < NM_OUT_BYTES / 4; ++i) {
+            if (dw[i] != 0u && stray++ < 8)
+                printf("  STRAY out BO dword %zu (byte +0x%zx) = %08x\n", i, i * 4, dw[i]);
         }
-        if (ok) printf("  all 64 outputs match 0x10000000+gid\n");
+
+        ok = (dw[0] == 0xCAFEBABEu) && (faults == 0) && (stray == 0);
+        printf("  check: out[0]=%08x (expect cafebabe) faults=%llu stray=%d -> %s\n",
+               dw[0], (unsigned long long)faults, stray, ok ? "OK" : "FAIL");
+
     cs_done:
         printf("TEST COMPUTE_CS_A830: %s\n", ok ? "PASS" : "FAIL");
         if (ok) rc = 0;

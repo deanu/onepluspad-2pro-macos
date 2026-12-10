@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 /out/
 /cache/
+# Cross-compiled device binaries and captured run output (build_*.sh output).
+/build/
 __pycache__/
 *.pyc
