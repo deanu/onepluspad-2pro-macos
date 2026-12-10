@@ -1,0 +1,944 @@
+PASS: batch1 D24S8/X24S8 + ASTC LDR/sRGB/HDR + ETC2/EAC + BGR10_XR descriptors (gen8 route)
+PASS: batch2 8x MSAA layouts/descriptor (gen8 route)
+PASS: batch3 P010/420F descriptors + custom border colour (gen8 route)
+PASS: A7XX routing identical; 14 A8XX textures equal the pm4-a830 packer; 3D / mip array / YCbCr / texbuf / BC / GMEM / UBWC checks; 59 texture + 3 sampler descriptors -> /Users/runner/work/_temp/a8xx-host/desc.rd
+A8XX sysmem 3392x2400 load    branchstack 64: rc=0
+A8XX sysmem 3392x2400 load    branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A8XX sysmem 3392x2400 clear   branchstack 64: rc=0
+A8XX sysmem 3392x2400 clear   branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A8XX gmem 3392x219 clear      branchstack 64: rc=0
+A8XX gmem 3392x219 clear      branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A8XX SDS compile branchstack 64: rc=0 words=224
+A7XX sysmem 3392x2400 load    branchstack 64: rc=0
+A7XX sysmem 3392x2400 load    branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A7XX sysmem 3392x2400 clear   branchstack 64: rc=0
+A7XX sysmem 3392x2400 clear   branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A7XX gmem 3392x219 clear      branchstack 64: rc=0
+A7XX gmem 3392x219 clear      branchstack 66: rc=-1 site=sysmem_3d.cpp:2153,fs_branchstack=66>64 ci=1 op=42
+A7XX SDS compile branchstack 64: rc=0 words=216
+PASS: branchstack 64 binds in sysmem and GMEM passes and compiles to SDS on A840 and A740; 66 is refused with the check, value and BIND command named
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain on: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first on: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip on: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent on: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules on: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 528x512 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 1024x768 1 draw clear     gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws      mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1007
+A840 linear 3392x2400 scissored    mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1007
+A840 depth 1024x768 6 draws        mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1143
+A840 fetch pass unscissored        mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1632
+A840 fetch pass scissored          mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1662
+A840 sysmem asked 3392x2400        mode=0 first=0 scis=0 gmem=0 sysmem=1 words=1011
+A830 linear 3392x2400 9 draws      mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A840 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 1008x600            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 3392x2400           words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 3392x2400 2 MiB     words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1049 (no LRZ config 1049) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1060 (no LRZ config 1060) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 linear, GMEM asked            GMEM (the rules are off)
+A840 UBWC, GMEM asked              GMEM (the rules are off)
+A840 linear+depth, GMEM asked      GMEM (the rules are off)
+A840 UBWC+depth, GMEM asked        GMEM (the rules are off)
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 linear+depth, sysmem asked    sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC, sysmem asked            sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 D24S8 depth, GMEM asked       GMEM (the rules are off)
+A840 UBWC depth, sysmem asked      sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC depth, GMEM asked        GMEM (the rules are off)
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 3
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 3
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first off: off: no pass is taken by it (NATIVE_METAL_A840_SYSMEM_FIRST=0, the stream before 0041)
+PASS: GMEM scissor clip off: every GMEM pass replays every tile
+PASS: A840 sysmem clear extent off: every sysmem pass clears the whole target (the upstream stream)
+PASS: A840 pass-mode rules off: no pass is taken by an A840 rule; FastSync: every barrier waits twice (NATIVE_METAL_DISABLE_FAST_SYNC=1); LRZ: no stream differs from the one without LRZ config
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=1 first=1 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=1 first=1 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain comp-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first comp-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip comp-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent comp-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules comp-off: no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC too) go to sysmem; scissored passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 1008x600            words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 3392x2400           words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1052 (no LRZ config 1052) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain lrz-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first lrz-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip lrz-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent lrz-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules lrz-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: no stream differs from the one without LRZ config
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC, GMEM asked              sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 linear+depth, GMEM asked      sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 linear+depth, sysmem asked    sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC, sysmem asked            sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC depth, sysmem asked      sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 UBWC depth, GMEM asked        sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain clear-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first clear-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip clear-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent clear-off: every sysmem pass clears the whole target (the upstream stream)
+PASS: A840 pass-mode rules clear-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 3
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 3
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain clip-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first clip-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip clip-off: every GMEM pass replays every tile
+PASS: A840 sysmem clear extent clip-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules clip-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fsync-on: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first fsync-on: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fsync-on: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fsync-on: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fsync-on: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1011
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1007
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1094
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1632
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1662
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1011
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A840 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1049 (no LRZ config 1049) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1103 (no LRZ config 1060) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fsync-refused: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first fsync-refused: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fsync-refused: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fsync-refused: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fsync-refused: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: every barrier waits twice (NATIVE_METAL_DISABLE_FAST_SYNC=1); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1011
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1007
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1094
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1632
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1662
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1011
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A840 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1145 (no LRZ config 1100) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1049 (no LRZ config 1049) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1103 (no LRZ config 1060) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fsync-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first fsync-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fsync-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fsync-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fsync-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: every barrier waits twice (NATIVE_METAL_DISABLE_FAST_SYNC=1); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=4 drained=4 fbd=4 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=4 drained=4 fbd=4 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fbd-all: every draw of an A840 sysmem pass with a reading pipeline is drained; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first fbd-all: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fbd-all: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fbd-all: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fbd-all: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=3
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=3
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fbd-spm: each A840 sysmem draw of a reading pipeline is drained, no other; sysmem feedback passes use FLUSH_PER_OVERLAP
+PASS: A840 sysmem-first fbd-spm: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fbd-spm: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fbd-spm: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fbd-spm: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 512x512 4 draws scissored gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 UBWC 256x256 scissored    gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=1 first=1 scis=0
+A840 UBWC 1024x768 scissored   gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=1 first=1 scis=0
+A840 UBWC 3392x2400 scissored  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=1 first=1 scis=0
+A840 linear 3392x2400 9 draws      mode=2 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=2 first=1 scis=0 gmem=0 sysmem=1 words=1040
+A840 depth 1024x768 6 draws        mode=2 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=2 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=2 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=2 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=2 first=0 scis=0 gmem=1 sysmem=0 words=1126
+PASS: A840 sysmem-first first-2: every A840 pass no other rule takes goes to sysmem, scissored ones too; fetch passes and the A830 keep GMEM
+PASS: air-to-nir refuses to compile without a 12-hex build tag
+rev air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-aaaaaaaaaaaa
+KEY 072f622272078d043dea4906c08c314881d9fb40f70964326f920446e1ee045b
+rev air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-bbbbbbbbbbbb
+check: keys differ; the other tag's file under its key: MISMATCH; this tag's key: MISS
+PASS: another build tag gives another key, and a file written under tag A is refused under tag B
+rev air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-aaaaaaaaaaaa
+same: keys equal; load HIT; bytes equal
+PASS: the same build tag reads its own entry back
+PASS: metal-plan serialized CommandBatch (1824 bytes, 11 cmds incl. auto-barriers) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_sample_batch.batch
+PASS: metal-plan serialized Sysmem 3D CommandBatch (3296 bytes) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_sysmem_3d_batch.batch
+PASS: metal-plan serialized Layer 2 GMEM 3D CommandBatch (4016 bytes) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_gmem_3d_batch.batch
+PASS: metal-plan serialized Layer 3 UBWC 4.0 + GMEM CommandBatch (3200 bytes) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_ubwc4_batch.batch
+PASS: metal-plan serialized Layer 4+5 MSAA4x+Resolve+16VP+Present CommandBatch (4880 bytes) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_msaa4x_vp16_batch.batch
+PASS: metal-plan serialized Layer 6+7 Indirect+MipGen+Events+MRT4 CommandBatch (3600 bytes) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_layer6_7_batch.batch
+PASS: emit_cp_packets_batch (1488 bytes, 9 cmds) -> /Users/runner/work/_temp/a8xx-host/0x43050a01/emit_cp_packets_batch.batch
+emit_cp_packets_batch      words=566 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_cp_packets_batch.rd
+emit_gmem_3d_batch         words=1584 ib2_words=315 segments=1 ib2_patches=3 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_gmem_3d_batch.rd
+emit_layer6_7_batch        words=1675 ib2_words=316 segments=1 ib2_patches=3 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_layer6_7_batch.rd
+emit_layer8a_batch         words=1931 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_layer8a_batch.rd
+emit_msaa4x_vp16_batch     words=1780 ib2_words=621 segments=1 ib2_patches=4 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_msaa4x_vp16_batch.rd
+emit_sample_batch          words=555 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_sample_batch.rd
+emit_sysmem_3d_batch       words=1101 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_sysmem_3d_batch.rd
+emit_ubwc4_batch           words=1121 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x43050a01/a740-emit_ubwc4_batch.rd
+PASS: live route chip 0x43050a01 (A7XX instance): 8 batches borrowed == owned == validating emit, with and without GMEM_IB2 (3 used IB2), 11565 words
+PASS: metal-plan serialized CommandBatch (1824 bytes, 11 cmds incl. auto-barriers) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_sample_batch.batch
+PASS: metal-plan serialized Sysmem 3D CommandBatch (3296 bytes) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_sysmem_3d_batch.batch
+PASS: metal-plan serialized Layer 2 GMEM 3D CommandBatch (4016 bytes) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_gmem_3d_batch.batch
+PASS: metal-plan serialized Layer 3 UBWC 4.0 + GMEM CommandBatch (3200 bytes) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_ubwc4_batch.batch
+PASS: metal-plan serialized Layer 4+5 MSAA4x+Resolve+16VP+Present CommandBatch (4880 bytes) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_msaa4x_vp16_batch.batch
+PASS: metal-plan serialized Layer 6+7 Indirect+MipGen+Events+MRT4 CommandBatch (3600 bytes) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_layer6_7_batch.batch
+PASS: emit_cp_packets_batch (1488 bytes, 9 cmds) -> /Users/runner/work/_temp/a8xx-host/0x44050a31/emit_cp_packets_batch.batch
+emit_cp_packets_batch      words=558 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_cp_packets_batch.rd
+border-base emit words=564 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-borderbase.rd
+emit_gmem_3d_batch         words=1799 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_gmem_3d_batch.rd
+emit_layer6_7_batch        words=1631 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_layer6_7_batch.rd
+emit_layer8a_batch         words=1961 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_layer8a_batch.rd
+emit_msaa4x_vp16_batch     words=2319 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_msaa4x_vp16_batch.rd
+emit_sample_batch          words=563 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_sample_batch.rd
+emit_sysmem_3d_batch       words=1149 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_sysmem_3d_batch.rd
+emit_ubwc4_batch           words=1264 ib2_words=0 segments=1 ib2_patches=0 -> /Users/runner/work/_temp/a8xx-host/out-0x44050a31/a840-emit_ubwc4_batch.rd
+PASS: live route chip 0x44050a31 (A8XX instance): 8 batches borrowed == owned == validating emit, with and without GMEM_IB2 (0 used IB2), 11244 words; 0x44050a21 / 0x44050a01 refused by A8XX, A840 refused by A7XX
+PASS lines: 91
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 528x512 1 draw load       gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A840 1024x768 1 draw clear     gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=0 sysmem=1 a840_small=0 a840_comp=0 a840_ubwc=0 first=1 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=1
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=1
+A840 linear 3392x2400 9 draws      mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1010
+A840 linear 3392x2400 scissored    mode=1 first=0 scis=1 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=1 first=1 scis=0 gmem=0 sysmem=1 words=1092
+A840 fetch pass unscissored        mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=1 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=1 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=0 drained=0 fbd=0 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain fbd-off: no draw is drained (NATIVE_METAL_FB_FETCH_DRAIN=0, the stream before 0038); GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first fbd-off: unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM
+PASS: GMEM scissor clip fbd-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent fbd-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules fbd-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
+A840 256x256 1 draw load       gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 0 draws clear     gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws load      gmem=0 sysmem=1 a840_small=1 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 5 draws load      gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 528x512 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 1024x768 1 draw clear     gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A830 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 256x256 1 draw load       gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 3392x2400 9 draws    gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 1 clear     gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 UBWC 256x256 1 draw       gmem=0 sysmem=1 a840_small=0 a840_comp=1 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A740 linear 1024x768 9 draws   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 256x256 1 draw scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 512x512 4 draws scissored gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=0 first=0 scis=0
+A840 UBWC 256x256 scissored    gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 1024x768 scissored   gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 UBWC 3392x2400 scissored  gmem=1 sysmem=0 a840_small=0 a840_comp=0 a840_ubwc=1 first=0 scis=0
+A840 linear 3392x2400 9 draws      mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1006
+A840 linear 3392x2400 scissored    mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1006
+A840 depth 1024x768 6 draws        mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1142
+A840 fetch pass unscissored        mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1631
+A840 fetch pass scissored          mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1661
+A840 sysmem asked 3392x2400        mode=0 first=0 scis=0 gmem=0 sysmem=1 words=1010
+A830 linear 3392x2400 9 draws      mode=0 first=0 scis=0 gmem=1 sysmem=0 words=1126
+A840 sysmem 256x256          words=976 wait_for_idle=4 one-wait=1 two-wait=0 a840_fsync=1
+A840 GMEM 1024x768           words=1108 wait_for_idle=5 one-wait=1 two-wait=0 a840_fsync=1
+A830 sysmem 256x256          words=977 wait_for_idle=5 one-wait=0 two-wait=1 a840_fsync=0
+A830 GMEM 1024x768           words=1109 wait_for_idle=6 one-wait=0 two-wait=1 a840_fsync=0
+A840 depth 1024x768            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 1008x600            words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400           words=1143 (no LRZ config 1098) lrz_clear=1 lrz_flush=1 a840_lrz=1
+A840 depth 3392x2400 2 MiB     words=1098 (no LRZ config 1098) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A840 colour only 1024x768      words=1047 (no LRZ config 1047) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A830 depth 1024x768            words=1100 (no LRZ config 1100) lrz_clear=0 lrz_flush=0 a840_lrz=0
+A740 depth 1024x768            words=1095 (no LRZ config 1052) lrz_clear=1 lrz_flush=1 a840_lrz=0
+A840 depth load, slot reused   lrz_clear=0 lrz_flush=1 a840_lrz=1
+A840 linear, GMEM asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, GMEM asked              sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, GMEM asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 scissored, GMEM asked         GMEM (scissored)
+A840 linear, sysmem asked          sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 linear+depth, sysmem asked    sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC, sysmem asked            sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC+depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, sysmem asked     sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 D24S8 depth, GMEM asked       sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, sysmem asked      sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 UBWC depth, GMEM asked        sysmem clear BR=(30,28) window BR=(30,28): beyond-halo wrong=0 halo_clear=0
+A840 64x64 full area               sysmem clear BR=0x003f003f window BR=0x003f003f
+A830 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+A740 linear, sysmem asked          sysmem clear BR=(63,63) window BR=(30,28): beyond-halo wrong=3072 halo_clear=125 (whole target cleared: the ubpx1 failure)
+PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)
+A840 linear 3392x2400          tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 UBWC 3392x2400            tiles replayed: whole-target scissor 3, 64x64 corner scissor 1
+A840 sysmem fetch pass         draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem fetch scissored    draws=4 drains=2 drained=2 fbd=2 fetch_draws=2 passes=1 spm=1
+A840 sysmem plain pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=0
+A840 GMEM fetch pass           draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+A830 sysmem fetch pass         draws=4 drains=0 drained=0 fbd=0 fetch_draws=0 passes=0 spm=-1
+PASS: A840 framebuffer-fetch drain first-off: each A840 sysmem draw of a reading pipeline is drained, no other; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept
+PASS: A840 sysmem-first first-off: off: no pass is taken by it (NATIVE_METAL_A840_SYSMEM_FIRST=0, the stream before 0041)
+PASS: GMEM scissor clip first-off: a corner-scissored A840 GMEM pass replays fewer tiles
+PASS: A840 sysmem clear extent first-off: A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); the A830 and the A740 clear the whole target
+PASS: A840 pass-mode rules first-off: unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first unless it is off; scissored, A830 and A740 passes keep GMEM; FastSync: A840 barriers wait once, A830 barriers twice (built in); LRZ: A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth target reuses its slot; the A830, colour-only passes and targets too large for a slot do not
