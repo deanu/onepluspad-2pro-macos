@@ -1341,7 +1341,13 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         adreno830_status_frontend(&frontend);
         return kIOReturnSuccess;
     }
-    if(method==17u)return displayHoldCall(input,input_size,output,output_size);
+    /* Selector 17 is shared on this branch: DisplayHold's record (16 bytes, uid 0/88) and the Route 3 ABI's SetPriority (two u32).
+     * The dispatch entry accepts either size and the record's own length tells them apart, so neither caller changes; selectors 18-20
+     * are the ABI's Note, SubmitManifest and GetSurfaceGen, added in stage 1.3. */
+    if(method==17u) {
+        if(input_size==sizeof(NativeAdrenoAbiDisplayHold))return displayHoldCall(input,input_size,output,output_size);
+        if(input_size!=8 || output_size)return kIOReturnBadArgument;
+    }
     if(handoffOnly_)return kIOReturnUnsupported;   /* a hand-off connection mounts no GPU core */
 #ifndef ADRENO830_MACOS
     if(method==NativeAdrenoMethodBoImport)return importBo(input,input_size,output,output_size);
@@ -1476,7 +1482,12 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
-        {&action,0,sizeof(NativeAdrenoAbiDisplayHold),0,sizeof(NativeAdrenoAbiDisplayHoldReply)}};
+        /* Route 3 (stage 1.3): selector 17 carries DisplayHold's 16-byte record or the ABI's 8-byte SetPriority, so its size check is
+         * variable and run() separates them; 18-20 are the ABI's Note, SubmitManifest and GetSurfaceGen. */
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiDisplayHoldReply)},
+        {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
+        {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     native_adreno_metal_diag.ext_selector=selector;

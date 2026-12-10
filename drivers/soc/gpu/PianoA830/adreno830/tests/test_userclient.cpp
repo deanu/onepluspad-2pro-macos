@@ -973,6 +973,47 @@ int main()
         complete(1);
         wait.timeout_ns=UINT64_C(1000000);
         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnSuccess);
+        /* Route 3 (stage 1.3) method 19: method 5's submission plus an access manifest. Its BOs are held with the IB buffers and only a
+         * COMPLETE manifest narrows the maintenance; every malformed record is refused before a reference is taken. */
+        {
+            NativeAdrenoAbiSubmitManifest manifest{};
+            manifest.base.buffer_count=1;manifest.base.buffers[0]={allocated.handle,Base,2048};
+            manifest.manifest_flags=NativeAdrenoManifestFlagHasManifest|NativeAdrenoManifestFlagComplete;
+            manifest.manifest_seq=1;manifest.access_count=1;
+            manifest.accesses[0]={allocated.handle,0,1u|NativeAdrenoAccessFlagRead,0};
+            NativeAdrenoAbiSubmitReply scoped{};
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&manifest,sizeof(manifest),&scoped,sizeof(scoped),&ringclock)==
+                kIOReturnSuccess && scoped.fence==reply.fence+1);
+            complete(scoped.fence);
+            NativeAdrenoAbiSubmitManifest bad=manifest;
+            bad.manifest_flags=manifest.manifest_flags|(1u<<16);   /* a bit outside the known mask */
+            NativeAdrenoAbiSubmitReply refused{};
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument && !refused.fence);
+            bad=manifest;bad.manifest_flags=NativeAdrenoManifestFlagComplete;   /* no HAS bit */
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            bad=manifest;bad.access_count=NativeAdrenoAbiMaxManifestAccesses+1;
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            bad=manifest;bad.accesses[0].pages_and_flags=0;   /* a page count of zero */
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            bad=manifest;bad.accesses[0].pages_and_flags=1;   /* no direction */
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            bad=manifest;bad.accesses[0].handle=allocated.handle+999;
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            bad=manifest;bad.accesses[0].offset_pages=1;bad.accesses[0].pages_and_flags=3u|NativeAdrenoAccessFlagWrite;
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&bad,sizeof(bad),&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);   /* 12 KiB from offset 4 KiB in an 8 KiB BO */
+            CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,&manifest,sizeof(manifest)-1,&refused,sizeof(refused),&ringclock)==
+                kIOReturnBadArgument);
+            NativeAdrenoAbiSurfaceGenQuery gen{allocated.handle};NativeAdrenoAbiSurfaceGenReply genReply{};
+            CHECK(p.client.dispatch(NativeAdrenoMethodGetSurfaceGen,&gen,sizeof(gen),&genReply,sizeof(genReply),&ringclock)==
+                kIOReturnUnsupported);
+        }
         NativeAdrenoAbiBoFree released{allocated.handle};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoFree,&released,sizeof(released),nullptr,0,&ringclock)==kIOReturnSuccess);
         CHECK(p.client.dispatch(NativeAdrenoMethodBoFree,&released,sizeof(released),nullptr,0,&ringclock)==kIOReturnBadArgument);
@@ -1718,7 +1759,9 @@ int main()
         "maintenance, M9 scanout import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no "
         "Memory lock outside the pool), "
         "dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous fallback, poisoned commit, "
-        "CPU leases, queues, connection bytes by kind, teardown past a refused object\n",blocks);
+        "CPU leases, queues, connection bytes by kind, method 19's manifest submission (a COMPLETE access list is accepted and its "
+        "BOs held with the IB buffers; 7 malformed records and an out-of-range access are refused before any reference), teardown "
+        "past a refused object\n",blocks);
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched); counted with or without the

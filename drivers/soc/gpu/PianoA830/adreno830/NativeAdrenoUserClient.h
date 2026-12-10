@@ -179,6 +179,10 @@ class NativeAdrenoUserClient final {
     /* Route 3 diagnostics (method 17/18). 0xff means "never set", the same
      * sentinel the upstream uses for an un-prioritized client. */
     uint32_t priority_foreground_=0xff,priority_background_=0xff;
+    /* Route 3 (stage 1.3, method 19): the manifest's accesses resolved to VM map handles and byte ranges, and the scope the submit
+     * path takes. Members rather than locals: 40 entries are 1.3 KiB, which the kernel stack does not owe a submission. */
+    NativeAdrenoVmScopeEntry manifest_entries_[NativeAdrenoAbiMaxManifestAccesses]{};
+    NativeAdrenoVmScope manifest_scope_{};
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
     Entry *free();
@@ -288,6 +292,12 @@ public:
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    /* submit()'s body with an optional manifest scope (null: method 5's whole-list path, byte for byte). */
+    IOReturn submitScoped(const NativeAdrenoAbiSubmit *,const NativeAdrenoVmScope *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    /* Route 3 (stage 1.3): method 19. The manifest's base is method 5's request, so the submission is exactly submit()'s, plus the
+     * accesses' BOs held with the IB buffers and the pre-submission maintenance narrowed to their ranges. */
+    IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
     uint32_t retryFence() const {return retry_fence_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */
     IOReturn validateWaitFence(uint64_t fence) const;

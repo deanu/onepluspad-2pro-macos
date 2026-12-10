@@ -201,7 +201,10 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        ,const NativeAdrenoStatus *owner=nullptr);
+        ,const NativeAdrenoStatus *owner=nullptr
+        /* Route 3 (stage 1.3): a method 19 manifest's resolved scope. Its BOs are held with the IB buffers (an unmap waits for this
+         * fence) and the pre-submission clean narrows to the ranges it names; null is method 5's whole-list path, unchanged. */
+        ,const NativeAdrenoVmScope *scope=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook
