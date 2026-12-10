@@ -126,7 +126,7 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 | # | 任务 | 参考 | 验收 |
 |---|---|---|---|
 | 1.1 | ABI 头：method 17–20、`NativeAbiNote`(30 words)、`NativeAdrenoSharedStatus` | Adreno740 `NativeAdrenoABI.h` | ✅ `047a27d` 结构 static_assert 通过 |
-| 1.2 | STAT 状态页：`IOConnectMapMemory64` type `'STAT'`、magic `'ADRS'` v1 | 同上 | 用户态 `poll_status` 可读 |
+| 1.2 | STAT 状态页：`IOConnectMapMemory64` type `'STAT'`、magic `'ADRS'` v1 | 同上 | ✅ `test_a830fence`：IRQ 退休同步、seqlock 读、故障 epoch；与 `'FN'` 并存 |
 | 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ✅ `test_userclient` 22 blocks（含 7 个畸形 manifest 拒绝） |
 | 1.4 | `Vm.cpp`：manifest 的 scoped 维护（`publishMappedScoped` / `acquireImportedScoped` / `needsAcquireWork`） | Adreno740 + 本机超集 | ✅ `test_p1vm` 78 checks；`test_vm` 零回归 |
 | 1.4b | cpu_tag 跳过（OBS-3）与 `hasPinnedConflict` | Adreno740 | 待 NativeMetal 真的发 cpu_tag 后再做 |
