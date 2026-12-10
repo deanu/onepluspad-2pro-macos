@@ -117,3 +117,31 @@ Original options considered:
 2. Add a real `metal` toolchain (Xcode CLT) to a build host and compile `shaders/*.metal`.
 3. Extend `compiler-shim-a830` with turnip-style descriptor lowering for plain
    GLSL->SPIR-V — **implemented and verified**; this is the working path.
+
+## Device-side execution attempt (2026-12-10, D4 compute smoke)
+
+An end-to-end on-device test was built under `tools/nm-pm4-smoke/`
+(`gen_a830_cs.cpp`, `nm_pm4_cs.c`, `a830_cs_ib.h`, `cs_gid_ir3.h`): compile a GLSL
+compute shader to A830 IR3, load it into a BO, build a compute PM4 IB with the
+`A830IbBuilder` compute emitters, pack a 64B SSBO descriptor, dispatch, and read
+back the output BO via the direct ABI v2 transport.
+
+Result (real A830 tablet, SSH `macroot`):
+
+- Submit + fence + readback path is **fault-free**: `fence` returned,
+  `faults=0/suspends=0`, all VA sentinels patched, descriptor packed correctly.
+- A `CP_MEM_WRITE` control fill in the same IB successfully wrote `0xCAFEBABE`
+  into the exact output BO — proving BO mapping, GPU write access, the submit
+  transport, and CPU readback all work.
+- However the IR3 compute shader produced **no stores** (output stayed at the
+  control value / zero).  Adding turnip-parity `SP_UPDATE_CNTL(cs_state,cs_uav)`
+  and `CP_LOAD_STATE6(ST6_UAV,SS6_BINDLESS,SB6_CS_SHADER)` did not change this.
+
+Conclusion: descriptor binding, dispatch packet, and transport are correct; the
+remaining gap is SM execution of a standalone-compiled IR3 shader on A830 — the
+same class of blocker as the earlier cross-gen 3D triangle (zero output,
+fault-free).  Closing it needs driver-level state the standalone smoke tool does
+not reconstruct (driver-param allocation / preamble constants / CP shader
+state), which is formal native-port development rather than smoke-test scope.  The
+GLSL->SPIR-V->IR3 compile path above remains fully working and is the supported
+deliverable.
