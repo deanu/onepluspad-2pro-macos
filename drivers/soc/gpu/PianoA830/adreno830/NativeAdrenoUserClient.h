@@ -176,6 +176,9 @@ class NativeAdrenoUserClient final {
     size_t keep_objects_=0,keep_spans_=0,keep_pool_=0;
     uint64_t next_handle_=1;
     bool open_=false;
+    /* Route 3 diagnostics (method 17/18). 0xff means "never set", the same
+     * sentinel the upstream uses for an un-prioritized client. */
+    uint32_t priority_foreground_=0xff,priority_background_=0xff;
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
     Entry *free();
@@ -314,6 +317,13 @@ public:
     /* This connection's fault/suspend counters (the wrapper mounts one per connection); absent means the status method stays unsupported. */
     IOReturn attachStatus(const NativeAdrenoStatus *);
     IOReturn status(NativeAdrenoAbiStatus *);
+    /* Route 3 methods 17/18 (stage 1). priority is recorded for diagnostics;
+     * this kernel has no Route 3 priority switch yet, so it does not affect
+     * scheduling. Note is a bounded diagnostic ring (no kernel log flood). */
+    IOReturn setPriority(uint32_t foreground,uint32_t background);
+    IOReturn note(const NativeAdrenoAbiNote *);
+    uint32_t priorityForeground() const {return priority_foreground_;}
+    uint32_t priorityBackground() const {return priority_background_;}
     /* Optional constant device facts; absent means the method stays unsupported. */
     IOReturn attachDeviceInfo(const NativeAdrenoAbiDeviceInfo *);
     IOReturn deviceInfo(NativeAdrenoAbiDeviceInfo *);
