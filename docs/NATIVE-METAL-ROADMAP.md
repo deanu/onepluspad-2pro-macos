@@ -165,7 +165,7 @@ SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可�
 |---|---|---|
 | 2.1 | `chip.rs:228` `pm4_backend_ready: true`；同步修 `lib.rs:9582` 断言 | cargo 测试全绿 |
 | 2.2 | 复用 `nm_pm4_cs` / `nm_pm4_triangle` 作闭环判据 | native 路径下 `faults=0`、`out[0]=cafebabe` |
-| 2.3 | 接 `air-to-nir`，验证 shader `.base0` / BINDLESS bit8=1 | 自动断言（见 §4.2） |
+| 2.3 | 接 `air-to-nir`，验证 shader `.base0` / BINDLESS bit8=1 | 自动断言（见 §5.2） |
 | 2.4 | 对照 `a8xx-host-tests.txt` 的 A830 golden 值校验 emitter | words 数 / wait 计数一致 |
 
 **注意**：2.1 可以提前做，不必等阶段 1 全部完成——直接 ABI 路径（我们的 smoke）
@@ -187,14 +187,14 @@ SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可�
 
 - 两栈并存：Turnip 作基线回退，native 逐步默认开启
 - 长时间稳定性、fault 计数、GPU 重启恢复数据
-- 回移 iceland 的实战修复（MIT，见 §4.3）：
+- 回移 iceland 的实战修复（MIT，见 §5.3）：
   - patch #30：编译缓存 key 包含 patch 系列 hash（防旧缓存命中）
   - patch #21：fence wait 超时后轮询共享状态页（诊断 + 代次同步）
   - patch #67：sparse `PlannedOp` discriminant（避免 PAC trampoline 踩 x16）
   - patch #15：gen8 用 `CACHE_CLEAN` 而非 `CACHE_FLUSH7`（本分支已独立验证）
   - patch #16：`CP_WAIT_FOR_ME` before `CP_MEMCPY`
   - patch #18：接受 ir3 branchstack 64
-  - patch #61：undef-phi/alu 环折叠
+  - patch #61：undef-phi/alu 环折叠（各项回移的判据见 §3.4）
 
 ### 阶段 5 — 默认切换
 
@@ -204,7 +204,106 @@ SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可�
 
 ---
 
-## 3. 工期汇总
+## 3. 分阶段验证计划
+
+**三个执行位置，不要混**：
+
+| 位置 | 能证明什么 | 不能证明什么 |
+|---|---|---|
+| Linux host（`g++ -std=c++23 -DADRENO830_HOST_TEST`） | 数据结构、状态机、寄存器写入顺序、回归 | 真实 GPU 行为、构建、插件加载 |
+| macOS runner（`xcrun clang++`, `cargo test`, `codesign`） | kext/用户态真实编译、签名、Cargo 测试 | 真机 GPU |
+| 设备（ssh `macroot`） | 最终判据：插件路由、出图、fault 计数 | 快速迭代 |
+
+**通用回退门禁**：任何一步如果现装 bundle 的 `nmm5` 不再 12/12、或 `gpu_fault_reset`
+增长、或出现新的 CB 错误，**立即停止并回退该步**，用 `native-gpu-backend=turnip`
+（或不带 `agx-nmv2`）重跑确认基线恢复。不要把"看起来能跑"当成通过。
+
+### 3.0 阶段 0 — 已完成，保留为基线
+
+| 验证 | 命令 / 动作 | 通过判据 |
+|---|---|---|
+| 后端开关 | `python3 tools/tests/gpu_backend_switch_test.py` | 10 用例 + 3 构建检查 PASS |
+| vendor 快照 | `python3 tools/tests/nativemetal_vendor_test.py` | 227 文件 SHA-256 全 OK，源 HEAD/tree pin 一致 |
+| 构建脚手架 | `python3 tools/native-bundle/preflight.py`、`bash -n tools/native-bundle/build-native-bundle.sh` | 全 PASS；PAC `0 x30 left`、arm64e、minos 27.0 |
+| 设备基线 | 现装插件跑 `nmm5` | 12/12 PASS，`MTLCreateSystemDefaultDevice()` 名字 `Adreno (TM) 830` |
+| 启动参数 | `nvram boot-args` / `sysctl kern.bootargs` | `native-gpu-backend`、`agx-nmv2` 两个 token 存活（CommandLine head） |
+
+### 3.1 阶段 1 — 已完成主机部分，**真机回归待执行**
+
+主机测试（macOS 用 `drivers/.../adreno830/tests/run-host-tests.py`；Linux 用同样的
+`-DADRENO830_HOST_TEST` + kit 桩头手工编译，见工作日志）：
+
+| 切片 | 测试 | 判据 |
+|---|---|---|
+| 1.1 ABI 头 | `gpu_abi_header_test.py` | static_assert 全过；4080/64/128/24 结构尺寸；legacy submit 3104 B 不变 |
+| 1.2 STAT | `test_a830fence` 的 statusPage 段 | magic/version、IRQ 退休同步、fault epoch、20000 次写下的 seqlock 读者；`'FN'` 页不变 |
+| 1.3 method 19 | `test_userclient`、`gpu_abi_methods_test.py` | COMPLETE manifest 提交成功；7 个畸形记录 + 越界 access 全拒绝；method 20 仍 Unsupported |
+| 1.4 scoped | `test_p1vm`（78 checks）、`test_vm` | 收窄范围、跳过未命名项、范围裁剪；live-kit VM 零回归 |
+| 1.5 preempt | `test_preempt`（37 checks） | 记录布局、keepalive 时序、STOP 握手、timeout/restart；模块在 `EXCLUDED`，不进 kext |
+
+**已知环境限制**：`test_a830fence` 全量在本 Linux 主机会在 `watchdogHang` 的时序断言失败，
+未加新段的原始版本同样失败；这是主机调度问题，macOS 的 xcrun runner 才是权威。
+
+**阶段 1 的真机门禁（进入阶段 2 之前必须做一次）**：
+
+1. 用现装 bundle + **默认 turnip** 启动，`nmm5` 12/12 PASS、`gpu_fault_reset=0`；
+2. 复验 `IOConnectMapMemory64` 的 `'FN'` 仍可读（ABI v2 布局未变）；
+3. 用一个一次性探针调 method 17/18/19（19 用空 IB + 0 access 也应被结构校验接受或明确拒绝，
+   不得 panic/卡死），确认 `IOConnectCallMethod` 的 selector 17/18/19 不再返回 `Unsupported`；
+4. 确认 selector 17 的 16 B DisplayHold 调用仍走 DisplayHold（没被 SetPriority 吃掉）。
+
+### 3.2 阶段 2 — emitter
+
+| 验证 | 命令 / 动作 | 通过判据 |
+|---|---|---|
+| Cargo 静态 | `cargo test --workspace`（在 `NativeMetal-a8xx` 源树） | 全绿；`pm4_backend_ready=true` 后 FFI 不再拒绝 A830 |
+| host golden | `a8xx-host-tests.txt` 对应的 host 测试 | A830 256×256 / 3392×2400 words 数、wait 计数与 golden 一致 |
+| shader 断言 | 对生成的每条 `stib`/`ldib` 解码二进制 bit 8（见 §5.2） | BINDLESS=1 且 ir3 反汇编带 `.base0` |
+| 设备 smoke 1 | `nm_pm4_cs`（唯一远端文件名 `nm_cs_$(date +%s)`） | `TEST COMPUTE_CS_A830: PASS`、`out[0]=cafebabe`、`faults=0` |
+| 设备 smoke 2 | `nm_pm4_triangle` | `TEST TRIANGLE_A830_NATIVE: PASS`、`exact_green=1682`、`faults=0` |
+| 回退 | 把 `pm4_backend_ready` 改回 `false` 重新构建 | smoke 回到 Turnip 结果，faults=0 |
+
+**注意**：shake 类 GPU hang 之后 IOKit 记住进程签名，重跑同名文件会报 `0xe00002e2`；
+每次必须用唯一远端文件名。读回 fence 后 `usleep(100000)` 再读，避免 DDR 可见性假阴性。
+
+### 3.3 阶段 3 — 前端与第一帧
+
+| 验证 | 命令 / 动作 | 通过判据 |
+|---|---|---|
+| bundle 构建门禁 | `tools/native-bundle/preflight.py` + `codesign --verify --strict` | forbidden libs/syms 为 0；PAC `0 x30 left`；签名通过；bundle id 是 native 的，不是 `org.droidvm` |
+| 安装隔离 | scp 到设备 `/Library/GPUBundles/` | 现装 `/System/Library/Extensions/NativeAdrenoMetal.bundle` 的 SHA-256 不变 |
+| nmm5 编译 | 从 `references/iceland-route3/clients/nmm5.m` 构建 | ad-hoc 签名、4 KiB pages |
+| 插件路由 | `native-gpu-backend=native agx-nmv2=nmm5` 启动，跑 nmm5 device step | 返回 `NativeBridgeMetalDevice` 且名字 `Adreno (TM) 830`；另一个未列入白名单的进程仍拿到现装插件 |
+| nmm5 全项 | device / buffer / blit / compute / queue / px | 6 类全 PASS，与 Turnip 基线的 12/12 对照 |
+| 桌面 | 把 WindowServer 加入白名单后重启 GUI | 出图、`gpu_fault_reset=0`、无 CB 错误、30 分钟无明显掉帧 |
+| 回退 | 启动参数去掉 `agx-nmv2` 或设 `turnip` | 桌面与 nmm5 回到基线，现装插件 SHA 不变 |
+
+### 3.4 阶段 4 — 并行稳定
+
+- **8 小时 soak**：native 与 turnip 各跑一轮，记录 `gpu_fault_reset`、CB 错误、恢复次数；
+  要求 native 不比 turnip 差（现阶段不以性能为指标）。
+- **故障恢复**：人为触发一次 GPU 重启（仅在测试设备），确认 fence/SMMU/BO 引用恢复，
+  `nmm5` 重跑 12/12。
+- **patch 回移逐项验收**（每一项单独提交、单独回退）：
+  | patch | 判据 |
+  |---|---|
+  | #30 缓存 key | 改 patch 后旧缓存不再命中，触发重编 |
+  | #21 状态页轮询 | fence timeout 后能从 `'STAT'` 读到推进，不再假超时 |
+  | #67 sparse discriminant | PAC trampoline 不再踩 x16，签名门禁全绿 |
+  | #15 CACHE_CLEAN | emitter 序列里无 `CACHE_FLUSH7(50)`，只有 `CACHE_CLEAN(49)` |
+  | #16 CP_WAIT_FOR_ME | `CP_MEMCPY` 前存在该 wait |
+  | #18 / #61 | 编译不再拒绝 branchstack 64 / 环折叠用例 |
+
+### 3.5 阶段 5 — 默认切换
+
+- 默认 backend 改为 `native`，保留 `native-gpu-backend=turnip` 作为回退；
+- 全量重跑 §3.3 的所有项 + §3.4 的 8 小时 soak；
+- 在至少两台设备/两个系统版本上重复（当前只有 27.3 一台，这是已知的覆盖不足）；
+- 观察一周无 `gpu_fault_reset` 增长后再考虑删除 Turnip 快照（**默认不删**）。
+
+---
+
+## 4. 工期汇总
 
 | 阶段 | 工期 | 性质 |
 |---|---|---|
@@ -220,9 +319,9 @@ a8xx 后端有 MIT 公开来源）。
 
 ---
 
-## 4. 从 iceland 借鉴的三件事
+## 5. 从 iceland 借鉴的三件事
 
-### 4.1 构建门禁（直接抄）
+### 5.1 构建门禁（直接抄）
 
 - 所有第三方源按 40 字符 commit pin，构建前校验
 - patch 系列先核 SHA-256，应用后核 **Git tree id**（不是 commit）
@@ -230,14 +329,14 @@ a8xx 后端有 MIT 公开来源）。
 - PAC rewrite 后断言 `0 x30 left`
 - `codesign --verify --strict`
 
-### 4.2 IR3 产物的自动断言（最高优先级）
+### 5.2 IR3 产物的自动断言（最高优先级）
 
 这次的根因（BINDLESS bit8 为 0）**没有被任何检查捕获**——所有"逐字段核对"
 都只看了 isaspec 的 bitset 名字 `stib.b`。借鉴 `shader-check.yml` 的 golden 思路：
 对每条生成的 `stib`/`ldib` 解码二进制 bit 8，断言为 1 且反汇编带 `.base0`。
 这样能永久防住同类回归。
 
-### 4.3 编译缓存 key
+### 5.3 编译缓存 key
 
 参考 patch #30：把整个 compiler patch 系列的 sha256-12 编进 revision，
 加载端校验 header，不匹配则重编（不删旧）。本地 `spirv2ir3_a830` 有同样隐患——
@@ -245,7 +344,7 @@ shim 刚改过，旧缓存可能产出 BINDLESS=0 的 shader。
 
 ---
 
-## 5. 风险与边界
+## 6. 风险与边界
 
 1. **两栈不能同时加载**。必须经 `native-gpu-backend` 二选一；同时加载会争
    `AGXAccelerator` user client 与 BO 池。
@@ -258,7 +357,7 @@ shim 刚改过，旧缓存可能产出 BINDLESS=0 的 shader。
 
 ---
 
-## 6. 参考
+## 7. 参考
 
 - `references/iceland-route3/` — 本仓库内的 pinned 参考材料（MIT）
 - `UniXNU/Adreno740` — 内核 ABI 17–20 + STAT + scoped + Preempt 的 MIT 公开实现
