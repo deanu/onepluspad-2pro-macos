@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "a830_triangle_ib.h"
 #include "tri2_vs_ir3.h"
@@ -202,6 +203,10 @@ int main(void)
         printf("  lo_patch=%d hi_patch=%d ib=%u dwords\n", pl, ph, g_ib_triangle_native_COUNT);
         if (pl != 5 || ph != 5 || submit_ib(conn, qr.queue, ibh, ibiova, g_ib_triangle_native_COUNT * 4, &faults, &suspends)) goto tri_done;
 
+        // The ABI fence signals command completion, not DDR visibility of
+        // GPU RT writes; give the shader/CCU writes time to land before CPU
+        // readback. Without this, the RT reads back as stale background.
+        usleep(100000);
         px = (const unsigned char *)(uintptr_t)ra;
         printf("  RT row32:");
         for (i = 16; i < 28; ++i) printf(" %02x", px[32*256 + i]);
@@ -219,7 +224,15 @@ int main(void)
             }
             printf("  scan: nonbg=%d bbox=(%d,%d)-(%d,%d) greenish=%d\n",
                    nonbg, minx, miny, maxx, maxy, greenish);
-            ok = (greenish > 100);
+            // Pass only when the triangle interior is the exact FS color:
+            // BGRA green = bytes (0x00,0xff,0x00,0xff).
+            int exact_green = 0;
+            for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                const unsigned char *c = px + y*256 + x*4;
+                if (c[0]==0x00 && c[1]==0xff && c[2]==0x00 && c[3]==0xff) ++exact_green;
+            }
+            printf("  exact_green=%d\n", exact_green);
+            ok = (nonbg > 1000 && exact_green > 1000);
         }
     tri_done:
         printf("TEST TRIANGLE_A830_NATIVE: %s\n", ok ? "PASS" : "FAIL");

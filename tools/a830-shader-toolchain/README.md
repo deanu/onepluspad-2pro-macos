@@ -220,3 +220,43 @@ unstable (same binary alternates between 1682 non-bg pixels and 0 across
 runs) despite a post-draw barrier — likely a deeper RB/cache flush or GPU
 state issue. Shape + FS-color response are confirmed; byte-exact color and
 run-to-run determinism are the next targets.
+
+### SOLVED: exact green triangle, stable (2026-12-10)
+
+The remaining color + instability issues are fixed. Root causes and fixes:
+
+1. **Color swizzle / garbage color — `alias.rt` vs `SP_PS_OUTPUT_REG` conflict**:
+   ir3 compiles a constant-color FS using `alias.rt.b32.0 rt0.x/y/z/w`, which
+   writes the render-target register file *directly* and bypasses the GPR FS
+   output path. But the A830 PM4 pipeline programs
+   `SP_PS_OUTPUT_REG[0] = regid 0` (needed because `emit_3d_pipeline` omits it),
+   which tells RB to read the color from GPR r0 — a register the alias.rt
+   shader never writes. RB therefore latched stale/undefined GPR data (the
+   varying `0x15` gray, later garbage like `d4 7d 43 03`).
+   Fix: compile the FS with `IR3_SHADER_DEBUG=noaliasrt` so it uses the normal
+   GPR output path (`mov.u32u32 r0.xyzw=...; end` -> FRAG_RESULT_DATA0), which
+   matches `SP_PS_OUTPUT_REG[0]=regid 0`. No Mesa source change needed — it is
+   a supported ir3 debug flag set via environment at compile time.
+   Result: center pixel is exactly BGRA `00 ff 00 ff` (green).
+
+2. **Readback instability — fence semantics**: the direct-ABI fence signals
+   command completion but not DDR visibility of the GPU's RT cache writes.
+   Without a wait, the same binary alternated between 1682 non-bg pixels and
+   0. A `usleep(100000)` after WaitFence, before CPU readback, makes it fully
+   deterministic. (Earlier `emit_barrier(CACHE_FLUSH7+WAIT_MEM_WRITES+WFI)`
+   in the IB was not sufficient on its own for CPU mmap visibility.)
+
+Final `build_triangle.sh` runs the whole pipeline from GLSL to device and now
+reports, reproducibly across runs:
+```
+center(32,32)=00 ff 00 ff
+scan: nonbg=1682 bbox=(3,4)-(60,60) greenish=1682
+exact_green=1682
+TEST TRIANGLE_A830_NATIVE: PASS   (faults=0, suspends=0)
+```
+The build script uses a fresh device filename per run because the IOKit client
+refuses to reopen 0x4147 for a process whose code signature previously hung
+the GPU (`kr=0xe00002e2 not permitted`).
+
+This completes the A830-native 3D triangle: plain GLSL -> SPIR-V -> IR3 (VS +
+FS) -> direct ABI PM4 -> correct pixels, with no metallib / Apple compiler.

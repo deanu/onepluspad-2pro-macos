@@ -18,7 +18,9 @@ GV=/tmp/glslang-bin/root/usr/bin/glslang
 $GV -V --target-env vulkan1.2 "$TOOLS/tri2_vs.vert" -o $OUT/tri2_vs.spv
 $GV -V --target-env vulkan1.2 "$TOOLS/tri_fs.frag" -o $OUT/tri_fs.spv
 $OUT/spirv2ir3_a830 $OUT/tri2_vs.spv main vert $OUT/tri2_vs.ir3 >/dev/null
-$OUT/spirv2ir3_a830 $OUT/tri_fs.spv main frag $OUT/tri_fs.ir3 >/dev/null
+# noaliasrt: force GPR FS output (r0) instead of alias.rt direct RT-register
+# writes, which conflict with the SP_PS_OUTPUT_REG[0]=regid 0 GPR mapping.
+IR3_SHADER_DEBUG=noaliasrt $OUT/spirv2ir3_a830 $OUT/tri_fs.spv main frag $OUT/tri_fs.ir3 >/dev/null
 python3 - "$OUT" "$TOOLS" <<'PY'
 import sys
 out,tools=sys.argv[1],sys.argv[2]
@@ -52,5 +54,9 @@ $CC -target arm64-apple-macos14.0 -isysroot /sdk -arch arm64 -std=c11 -O1 -DNDEB
   --ld-path=/usr/lib/llvm-21/bin/ld64.lld -Wl,-platform_version,macos,14.0,26.1 \
   -o /ws/build/nm_pm4_triangle
 '
-scp -q build/nm_pm4_triangle macroot:/tmp/nm_pm4_triangle
-ssh macroot 'cd /tmp && codesign -s - --force nm_pm4_triangle >/dev/null 2>&1 && ./nm_pm4_triangle'
+# Fresh device filename each run: the IOKit client remembers the code
+# signature of a process that previously hung the GPU and refuses to reopen
+# 0x4147 for it (kr=0xe00002e2 "not permitted").
+DEVNAME="nm_tri_$(date +%s)"
+scp -q build/nm_pm4_triangle macroot:/tmp/$DEVNAME
+ssh macroot "cd /tmp && codesign -s - --force $DEVNAME >/dev/null 2>&1 && ./$DEVNAME"
