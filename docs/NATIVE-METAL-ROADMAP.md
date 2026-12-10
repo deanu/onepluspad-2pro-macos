@@ -69,17 +69,33 @@ method 21 `SubmitManifestFlex` **无公开内核实现**，但它是可选的
 
 ## 2. 阶段路线图
 
-### 阶段 0 — 并行分支与开关（1 周）
+### 阶段 0 — 并行分支与开关（1 周）✅ 已完成
 
 **目标**：建立可切换的构建，默认行为不变。
 
 | # | 任务 | 交付物 | 验收 |
 |---|---|---|---|
-| 0.1 | 自建分支 `nm-native-a830` | ✅ 已完成（本分支） | `git branch` 显示 |
-| 0.2 | 加启动参数 `native-gpu-backend=turnip\|native`（默认 `turnip`） | 内核/配置改动 | 默认启动行为与现网一致 |
-| 0.3 | 把 `NativeMetal-a8xx` 作为受控依赖纳入本分支 | 导入目录 + provenance/license | 不依赖 `/tmp` 可复现构建 |
-| 0.4 | native bundle 构建脚本（参考 `nm.yml`） | 一键构建 | pinned commit + SHA-256 + tree id 校验 |
-| 0.5 | 参考材料入库 | ✅ 已完成（`499bca5`） | `references/iceland-route3/` |
+| 0.1 | 自建分支 `nm-native-a830` | ✅ `76f367f` 之前建立 | `git branch` 显示 |
+| 0.2 | 加启动参数 `native-gpu-backend=turnip\|native`（默认 `turnip`） | ✅ `76f367f` | `tools/tests/gpu_backend_switch_test.py`：10 用例 + 3 构建检查全 PASS |
+| 0.3 | 把 `NativeMetal-a8xx` 作为受控依赖纳入本分支 | ✅ `db12b82` | `third_party/nativemetal/`：227 文件、`SHA256SUMS` 全 OK、`PROVENANCE.md` |
+| 0.4 | native bundle 构建脚本（参考 `nm.yml`） | ✅ `1c365db` | `preflight.py` 全 PASS；`bash -n` 通过；完整构建待 macOS runner |
+| 0.5 | 参考材料入库 | ✅ `499bca5` | `references/iceland-route3/` |
+
+**实现要点（与最初设想的差异）**：
+
+- `native-gpu-backend` 是**字符串**参数，用 `PE_parse_boot_arg_str` 读取（不是整数）；
+  `agx-nmv2=<name>[,…]` 限定哪些进程拿到 native 插件，其余进程（含 WindowServer）
+  保持现网插件。插件名在 `AGXAccelerator::copyProperty()` 的三个重载里替换，
+  只改 `MetalPluginName` / `MetalPluginClassName`，其它属性原样透传。
+- 两个 token 加入 `USERLAND_BOOT_PREFIXES` 以保留在 CommandLine head，
+  因此老内核的 `kern.bootargs` 回退也能读到。0066/0076 补丁自动携带新 token，
+  **无需新增内核启动参数补丁**。
+- `NativeMetal-a8xx` 领先公开 upstream **55 个提交**（含 A830 支持，公开 upstream
+  根本没有 `cpp/pm4-a830`），所以**不能用 git submodule**，改为 vendor 精确快照：
+  源 HEAD `5de5cba7…`、tree `f657970c…`、upstream base `e6fc480…`，227 文件 + SHA-256 清单。
+- iPadOS/staged 的 `NativeAdrenoAccelerator.cpp` 不参与本 macOS kext 构建，未改。
+- 构建脚手架刻意**不**在 vendor 代码里翻 `pm4_backend_ready`——那是阶段 2 的工作，
+  在源树 `NativeMetal-a8xx` 做，然后重新切快照。
 
 ### 阶段 1 — 内核 ABI 回移（3–5 周，最大块）
 
