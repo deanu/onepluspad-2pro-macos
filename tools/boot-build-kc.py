@@ -57,6 +57,10 @@ USERLAND_BOOT_PREFIXES = (
     "piano-rotate",
     "sm8750-bt",
     "piano-usb-shell",
+    # Phase 0.2: keep the backend selector in the head so the legacy
+    # kern.bootargs fallback (as well as kern.piano_bootargs) can read it.
+    "native-gpu-backend",
+    "agx-nmv2",
 )
 
 

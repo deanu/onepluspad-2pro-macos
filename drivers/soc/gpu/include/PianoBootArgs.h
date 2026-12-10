@@ -54,4 +54,22 @@ pianoBootArgValue(const char *args, const char *name, size_t *length)
     return value;
 }
 
+/* Phase 0.2: true when native-gpu-backend=native was given. The kernel's
+ * AGXAccelerator::copyProperty() uses the same token to choose the Metal plugin
+ * (see docs/NATIVE-METAL-ROADMAP.md). Default is the Turnip route. */
+static inline int
+pianoGpuBackendIsNative(const char *args)
+{
+    size_t length = 0;
+    const char *value = pianoBootArgValue(args, "native-gpu-backend", &length);
+    return value && length == 6 && !memcmp(value, "native", 6);
+}
+
+/* The agx-nmv2=<name>[,<name>...] process whitelist, or NULL when unrestricted. */
+static inline const char *
+pianoGpuNativeProcesses(const char *args, size_t *length)
+{
+    return pianoBootArgValue(args, "agx-nmv2", length);
+}
+
 #endif /* PIANO_BOOT_ARGS_H */

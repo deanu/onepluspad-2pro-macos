@@ -255,6 +255,79 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return value;
 }
 
+// Phase 0.2 of docs/NATIVE-METAL-ROADMAP.md: select the Metal plugin backend.
+//
+// native-gpu-backend=native  enables the Route 3 (NMAdrenoMetal) plugin. The default,
+//                            and any other value, keeps today's NativeAdrenoMetal.
+// agx-nmv2=<name>[,<name>...] restricts Route 3 to those process names. With the list
+//                            empty, every process gets native (useful once phase 5 flips
+//                            the default); nmm5 passes agx-nmv2=nmm5 so WindowServer and
+//                            the rest of the desktop stay on Turnip during the parallel
+//                            phase. This mirrors iceland's mechanism documented in
+//                            references/iceland-route3/clients/nmm5.m.
+//
+// A string boot arg needs PE_parse_boot_arg_str, not PE_parse_boot_argn (the latter only
+// parses integers). Both tokens are picked up by the ADT-tail merge in kernel patch 0066
+// and exported to userland as kern.piano_bootargs by 0076; no new sysctl is needed.
+namespace {
+enum GpuBackend { kGpuBackendTurnip, kGpuBackendNative };
+
+GpuBackend gpuBackend()
+{
+  // Resolved once: boot args never change after PE_init_platform, and the plugin
+  // name is read by several processes at startup.
+  static const GpuBackend backend = [] {
+    char value[32] = {};
+    if (PE_parse_boot_arg_str("native-gpu-backend", value, sizeof value) && !strcmp(value, "native"))
+      return kGpuBackendNative;
+    return kGpuBackendTurnip;
+  }();
+  return backend;
+}
+
+bool gpuBackendWantsNative(const char *process)
+{
+  if (gpuBackend() != kGpuBackendNative) return false;
+  static char names[256] = {};
+  static const bool namesGiven = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names) && names[0];
+  if (!namesGiven) return true;
+  if (!process || !process[0]) return false;
+  // Comma-separated list, exact match, with surrounding spaces tolerated.
+  for (const char *start = names;;) {
+    while (*start == ' ' || *start == ',') ++start;
+    if (!*start) break;
+    const char *end = start;
+    while (*end && *end != ',') ++end;
+    size_t length = static_cast<size_t>(end - start);
+    while (length && start[length - 1] == ' ') --length;
+    if (length == strlen(process) && !strncmp(start, process, length)) return true;
+    if (!*end) break;
+    start = end + 1;
+  }
+  return false;
+}
+
+// Only MetalPluginName / MetalPluginClassName change; every other property is passed
+// through untouched so the plugin contract beyond the class name is unchanged.
+OSObject *backendProperty(const char *key, OSObject *value)
+{
+  if (!key || !value) return value;
+  const bool isPluginName = !strcmp(key, "MetalPluginName");
+  const bool isPluginClass = !strcmp(key, "MetalPluginClassName");
+  if (!isPluginName && !isPluginClass) return value;
+  const OSString *string = OSDynamicCast(OSString, value);
+  if (!string) return value;
+
+  char process[32] = {};
+  proc_selfname(process, sizeof process);
+  if (!gpuBackendWantsNative(process)) return value;
+
+  const char *replacement = isPluginName ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
+  if (!strcmp(string->getCStringNoCopy(), replacement)) return value;
+  return OSString::withCString(replacement);
+}
+}  // namespace
+
 const char *stageName(unsigned stage)
 {
   static const char *const names[] = {"S0 inputs", "S1 power", "S2 secure CX", "S3 SMMU", "S4 firmware memory", "S5 GMU/HFI",
@@ -2449,15 +2522,19 @@ static OSObject *notePropertyRead(const char *key, OSObject *value)
 
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const OSString *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
-  return notePropertyRead(key, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key, backendProperty(key, IORegistryEntry::copyProperty(key)));
 }

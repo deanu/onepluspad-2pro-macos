@@ -1298,6 +1298,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                 'vm_compression_limit=1572864 vm_compressor=2 '
                 'piano-usb=2 piano-usb-net=1 piano-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 union-hide-lower=1 piano-gpu=2 piano-gpu-user-vm=1 '
+                # Phase 0.2: Turnip stays the default. The native (Route 3) plugin is
+                # opt-in via native-gpu-backend=native, optionally restricted to given
+                # processes with agx-nmv2=<name>[,<name>...]. Both are read by
+                # PianoA830.cpp::backendProperty(); see docs/NATIVE-METAL-ROADMAP.md.
+                'native-gpu-backend=turnip '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
