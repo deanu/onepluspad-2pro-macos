@@ -250,7 +250,13 @@ manifest，可以先点亮 emitter；但 2.2 的设备 smoke 仍要先做 §3.1 
 **已知环境限制**：`test_a830fence` 全量在本 Linux 主机会在 `watchdogHang` 的时序断言失败，
 未加新段的原始版本同样失败；这是主机调度问题，macOS 的 xcrun runner 才是权威。
 
-**阶段 1 的真机门禁（进入阶段 2 之前必须做一次）**：
+**真机检查记录（2026-12-10 20:00）**：设备可达，macOS 27.3，`/Library/GPUBundles/` 为空
+（native bundle 未安装），现装 `/tmp/nmm5` 跑出 **8 PASS, 0 FAIL**（device/buffer/blit/compute/
+queue/queue-one/queue-split/queue-serial）。注意这验证的是**设备当前运行的旧内核**，
+我们阶段 1 改的 kext 还没有构建/安装到设备，所以它**不能**代替下面的阶段 1 真机门禁。
+`nmm5` 的实际输出是 8 步而不是早先记的 12 项，以退出码和 FAIL 数为准。
+
+**阶段 1 的真机门禁（进入 2.2 之前必须做一次）**：
 
 1. 用现装 bundle + **默认 turnip** 启动，`nmm5` 12/12 PASS、`gpu_fault_reset=0`；
 2. 复验 `IOConnectMapMemory64` 的 `'FN'` 仍可读（ABI v2 布局未变）；
