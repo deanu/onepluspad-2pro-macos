@@ -1,8 +1,8 @@
 # A830 (gen8, 0x44050001) Shader Compiler Toolchain
 
-Status (2026-12-10): **toolchain built and verified; final IR3 emission blocked on a
-`.metallib` input containing real shader entry points** (no `metal` compiler available
-on host / container / device).
+Status (2026-12-10): **GLSL -> SPIR-V -> A830 IR3 path is WORKING** (option 3 below
+implemented and verified). The AIR/`.metallib` path remains blocked on a metallib with
+real entry points, but is no longer required for producing A830 IR3 binaries.
 
 ## What works
 
@@ -53,26 +53,67 @@ bash air-to-nir-a830/build_linux.sh        # -> /tmp/a830shader/test_air_a830_li
 # compile_any_a830 built via the command recorded in memory/notes
 ```
 
-## The remaining blocker
+## GLSL -> SPIR-V -> IR3 (option 3, DONE)
 
-Real IR3 codegen requires a `.metallib` containing vertex/fragment/compute **entry
-functions** (e.g. the iceland suite functions `a830_compute_fp16_fma`,
-`a830_vertex_lit`, ...). Neither host, container (`gunyahvm-macos-kit-build`), nor
-device has a working Apple `metal` compiler:
-- host: no `metal`/`xcrun`;
-- container: only clang/ld64.lld (and ld64.lld cannot link the arm64e ptrauth Mesa libs);
-- device: `xcrun` present but `xcode-select` has no active developer dir, no `metal` binary.
+`compiler-shim-a830` now lowers the Vulkan descriptor intrinsics emitted by
+`spirv_to_nir` into ir3 `bindless_resource_ir3` handles, so a plain GLSL shader can be
+compiled straight to an A830 IR3 binary with **no AIR / metallib / Apple `metal`
+compiler required**. Changes in `compiler-shim-a830/src/compiler_shim.cpp`:
 
-SDK `.metallib` files (`CoreImage.framework/.../CoreImage.metallib`, 47 KB) contain only
-`!air.visible`/helper functions (no entry metadata), so `nm_air_compile` rejects them
-(`AIR entry metadata not found`).
+- `spirv_opts.ubo_addr_format` / `ssbo_addr_format` set to
+  `nir_address_format_vec2_index_32bit_offset` (matches turnip's `tu_spirv_options`;
+  the zero-init default produced a scalar index that ir3 could not lower).
+- New `lower_vulkan_descriptors()` pass (run after `nir_lower_explicit_io`, before
+  `ir3_optimize_loop`) lowering:
+  - `vulkan_resource_index` -> `vec3(set, binding + idx, 0)`,
+  - `vulkan_resource_reindex` -> in-place vec3 adjustment,
+  - `load_vulkan_descriptor` -> `vec3` with shift cleared,
+  - `load_ssbo`/`store_ssbo`/`load_ubo`/`get_ssbo_size`/`ssbo_atomic*` buffer operand
+    rewritten to `bindless_resource_ir3(set, desc_offset)`.
+  The descriptor layout is intentionally flat (one descriptor per binding,
+  set from the intrinsic): a standalone compiler has no Vulkan pipeline layout.
+  Adapted from Mesa `tu_shader.cc`.
+- Compute system values lowered with non-null options
+  (`has_base_workgroup_id=true`), folding `load_base_global_invocation_id` (which
+  ir3 does not implement) to zero.
+- `ir3_nir_lower_io()` called for vertex/fragment stages to resolve shader in/out
+  variable derefs (`info.io_lowered`).
 
-## Options to finish IR3 emission
+Verified end-to-end on Linux (glslang -> SPIR-V -> `spirv2ir3_a830`, chip
+`0x44050001`), all exit 0 with valid IR3 binaries and clean disassembly:
 
-1. Obtain the iceland `a830_suite.metallib` (the one used by `test_air_a830.cpp`) from
-   the asset owner / golden-capture archive, drop it in, run `test_air_a830_linux`.
-2. Add a real `metal` toolchain (Xcode Command Line Tools with `metal`) to any build
-   host, compile the iceland `shaders/*.metal` into a suite `.metallib`.
-3. Extend `compiler-shim-a830` with turnip-style `lower_vulkan_resource_index` /
-   `lower_load_vulkan_descriptor` (descriptor-set-layout aware) so plain GLSL->SPIR-V
-   works without AIR/metallib. Higher effort; needs descriptor layout plumbing.
+| Shader | Result |
+| --- | --- |
+| constant SSBO vec4 store (`simple.comp`) | OK, 128 B IR3, `stib.b.untyped.1d.u32.4.imm` |
+| dynamic-index SSBO store via `gl_GlobalInvocationID` | OK, 128 B IR3 |
+| fp16/fma loop + UBO + SSBO (`fma`) | OK, 768 B IR3, fmad/loop/branchstack=1 |
+| GLSL 460 compute (`simple_gl`) | OK, 128 B IR3 |
+
+Known limit: full vertex/fragment shaders reach `ir3_nir_lower_io()` cleanly
+(`io_lowered: true`, `load_input`/`store_output` produced) but still hit an ir3
+`setup_input()` error path — standalone compilation does not run turnip's
+`ir3_nir_scan_driver_consts` / driver-param allocation that VS attribute setup
+needs. Compute shaders are the supported, verified path; VS/FS need that driver
+param plumbing as a follow-up.
+
+Build + run:
+
+```bash
+bash compiler-shim-a830/build_linux.sh   # -> /tmp/a830shader/spirv2ir3_a830
+glslang -V --target-env vulkan1.2 shader.comp -o shader.spv
+/tmp/a830shader/spirv2ir3_a830 shader.spv main comp shader.ir3
+```
+
+## The AIR / metallib path (still blocked on input material)
+
+Real IR3 codegen from AIR requires a `.metallib` with vertex/fragment/compute **entry
+functions** (e.g. `a830_compute_fp16_fma`, `a830_vertex_lit`). No host/container/device
+has a working Apple `metal` compiler, and SDK `.metallib` files contain only
+`!air.visible` helpers. This path is intact (unaffected by the shim changes) but is no
+longer on the critical path now that option 3 works.
+
+Original options considered:
+1. Obtain the iceland `a830_suite.metallib` from the asset owner / golden-capture archive.
+2. Add a real `metal` toolchain (Xcode CLT) to a build host and compile `shaders/*.metal`.
+3. Extend `compiler-shim-a830` with turnip-style descriptor lowering for plain
+   GLSL->SPIR-V — **implemented and verified**; this is the working path.

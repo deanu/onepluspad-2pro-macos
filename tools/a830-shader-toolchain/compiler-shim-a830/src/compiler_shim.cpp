@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "compiler_shim/compiler_shim_cabi.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -182,6 +183,131 @@ static bool lower_push_constant_intr(nir_builder *b, nir_intrinsic_instr *intr, 
     return true;
 }
 
+// Turnip-style descriptor lowering for the plain GLSL -> SPIR-V path.
+//
+// spirv_to_nir(NIR_SPIRV_VULKAN) emits a (set, binding, array-index) descriptor
+// chain as three intrinsics that the ir3 backend does not understand:
+//   vulkan_resource_index     -> vec3(set, base + (idx << shift), shift)
+//   vulkan_resource_reindex   -> vec3 in-place index adjustment
+//   load_vulkan_descriptor    -> vec3 with shift cleared (no-op for ir3)
+// The SSBO/UBO buffer operand is that vec3; ir3 needs a single
+// bindless_resource_ir3(set, desc_offset) handle instead (exactly what the AIR
+// path builds directly).  We use a flat identity descriptor layout where each
+// binding occupies one descriptor slot: base=binding, stride=1, shift=0, set
+// comes from the intrinsic.  A real Vulkan pipeline layout is not available in
+// this standalone compiler, and the flat mapping is sufficient because GLSL
+// shaders reach descriptors only through their declared binding numbers.
+//
+// Adapted from Mesa tu_shader.cc (lower_vulkan_resource_index,
+// lower_vulkan_resource_reindex, lower_load_vulkan_descriptor,
+// lower_ssbo_ubo_intrinsic).
+
+static bool lower_vulkan_resource_index_intr(nir_builder *b,
+                                             nir_intrinsic_instr *intr,
+                                             void * /*data*/) {
+    if (intr->intrinsic != nir_intrinsic_vulkan_resource_index) {
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    const unsigned set = nir_intrinsic_desc_set(intr);
+    const unsigned binding = nir_intrinsic_binding(intr);
+    nir_def *vulkan_idx = intr->src[0].ssa;
+    // Flat layout: base = binding, stride = 1 => shift = 0.
+    nir_def *index = nir_iadd_imm(b, vulkan_idx, static_cast<int>(binding));
+    nir_def *handle = nir_vec3(b, nir_imm_int(b, static_cast<int>(set)), index,
+                               nir_imm_int(b, 0));
+    nir_def_replace(&intr->def, handle);
+    return true;
+}
+
+static bool lower_vulkan_resource_reindex_intr(nir_builder *b,
+                                               nir_intrinsic_instr *intr,
+                                               void * /*data*/) {
+    if (intr->intrinsic != nir_intrinsic_vulkan_resource_reindex) {
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *old_index = intr->src[0].ssa;
+    nir_def *delta = intr->src[1].ssa;
+    nir_def *shift = nir_channel(b, old_index, 2);
+    nir_def *new_index = nir_vec3(b, nir_channel(b, old_index, 0),
+                                  nir_iadd(b, nir_channel(b, old_index, 1),
+                                           nir_ishl(b, delta, shift)),
+                                  shift);
+    nir_def_replace(&intr->def, new_index);
+    return true;
+}
+
+static bool lower_load_vulkan_descriptor_intr(nir_builder *b,
+                                              nir_intrinsic_instr *intr,
+                                              void * /*data*/) {
+    if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor) {
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *old_index = intr->src[0].ssa;
+    // Loading the descriptor is part of the load/store instruction; clearing
+    // the shift is the only transformation turnip performs here.
+    nir_def *new_index = nir_vec3(b, nir_channel(b, old_index, 0),
+                                  nir_channel(b, old_index, 1),
+                                  nir_imm_int(b, 0));
+    nir_def_replace(&intr->def, new_index);
+    return true;
+}
+
+static bool lower_ssbo_ubo_bindless_intr(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         void * /*data*/) {
+    unsigned buffer_src;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_store_ssbo:
+        buffer_src = 1; // value first
+        break;
+    case nir_intrinsic_load_ssbo:
+    case nir_intrinsic_load_ubo:
+    case nir_intrinsic_get_ssbo_size:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+        buffer_src = 0;
+        break;
+    default:
+        return false;
+    }
+    nir_def *handle = intr->src[buffer_src].ssa;
+    // A scalar buffer operand is either already a bindless handle or a driver
+    // param UBO; leave it alone (matches turnip's guard).
+    if (handle->num_components == 1) {
+        return false;
+    }
+    nir_scalar set_scalar = nir_scalar_resolved(handle, 0);
+    if (!nir_scalar_is_const(set_scalar)) {
+        // Non-constant descriptor set needs an if-chain over sets; standalone
+        // GLSL always uses constant set numbers, so reject rather than misemit.
+        return false;
+    }
+    const unsigned set = nir_scalar_as_uint(set_scalar);
+    nir_def *desc_offset = nir_channel(b, handle, 1);
+    b->cursor = nir_before_instr(&intr->instr);
+    struct _nir_bindless_resource_ir3_indices idx{};
+    idx.desc_set = set;
+    nir_def *bindless = _nir_build_bindless_resource_ir3(b, 32, desc_offset, idx);
+    nir_src_rewrite(&intr->src[buffer_src], bindless);
+    return true;
+}
+
+static bool lower_vulkan_descriptors(nir_shader *nir) {
+    bool progress = false;
+    progress |= nir_shader_intrinsics_pass(nir, lower_vulkan_resource_index_intr,
+                                           nir_metadata_all, nullptr);
+    progress |= nir_shader_intrinsics_pass(nir, lower_vulkan_resource_reindex_intr,
+                                           nir_metadata_all, nullptr);
+    progress |= nir_shader_intrinsics_pass(nir, lower_load_vulkan_descriptor_intr,
+                                           nir_metadata_all, nullptr);
+    progress |= nir_shader_intrinsics_pass(nir, lower_ssbo_ubo_bindless_intr,
+                                           nir_metadata_all, nullptr);
+    return progress;
+}
+
 // Full Mesa SPIR-V/AIR -> NIR lowering pipeline required before ir3_shader_from_nir
 // (derived from Mesa 85fda3b36405 freedreno/vulkan/tu_shader.cc:73-345 & :3300-3445).
 void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *nir) {
@@ -214,7 +340,14 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, nullptr);
     NIR_PASS(_, nir, nir_lower_system_values);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
-        NIR_PASS(_, nir, nir_lower_compute_system_values, nullptr);
+        // Match turnip: non-null options make nir_lower_system_values fold
+        // load_base_global_invocation_id (unsupported by ir3) to zero.
+        const nir_lower_compute_system_values_options compute_sysval_options = {
+            .has_base_workgroup_id = true,
+            // has_base_global_invocation_id stays false: fold it to zero,
+            // matching turnip (ir3 has no base global invocation id sysval).
+        };
+        NIR_PASS(_, nir, nir_lower_compute_system_values, &compute_sysval_options);
         NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                  glsl_get_natural_size_align_bytes);
         NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
@@ -229,6 +362,22 @@ void run_mesa_nir_lowering_for_ir3(struct ir3_compiler *compiler, nir_shader *ni
              nir_metadata_control_flow, nullptr);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
              nir_address_format_64bit_global);
+
+    // 4b. Lower Vulkan descriptor intrinsics left by spirv_to_nir (SPIR-V path
+    // only; no-op for AIR-built NIR). Must run after explicit_io has turned the
+    // deref chain into load_ssbo/store_ssbo with the vec3 descriptor operand,
+    // and before ir3_optimize_loop lowers those to the ir3-specific variants.
+    lower_vulkan_descriptors(nir);
+
+    // 4c. Lower shader in/out derefs (vertex/fragment stages) into load_input /
+    // store_output intrinsics.  SPIR-V keeps gl_PerVertex, user varyings and
+    // attributes as variable derefs; ir3_nir_lower_io is the ir3-standard pass
+    // that resolves them and marks info.io_lowered.  Compute stages have no
+    // shader in/out and the AIR path already builds intrinsics directly, so
+    // running this only when !io_lowered is safe for both paths.
+    if (!nir->info.io_lowered) {
+        ir3_nir_lower_io(nir);
+    }
 
     // 5. Gather final shader info and run ir3 optimization + finalization passes.
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -416,6 +565,13 @@ NmCompilerStatus nm_compiler_compile_spirv_to_ir3(NmCompilerContext *ctx,
     spirv_opts.environment = NIR_SPIRV_VULKAN;
     spirv_opts.mediump_16bit_alu = (req->flags & NM_COMPILE_FLAG_ALLOW_FP16) != 0;
     spirv_opts.capabilities = &spirv_caps;
+    // Use the same vec3 (set, index, shift) descriptor address format as
+    // turnip's tu_spirv_options.  This makes vulkan_resource_index produce a
+    // vec3 that our lower_vulkan_descriptors pass can convert to an ir3
+    // bindless_resource_ir3 handle.  Leaving these zero-initialized yields a
+    // scalar index that ir3 cannot lower.
+    spirv_opts.ubo_addr_format = nir_address_format_vec2_index_32bit_offset;
+    spirv_opts.ssbo_addr_format = nir_address_format_vec2_index_32bit_offset;
 
     struct nir_spirv_specialization *spec = nullptr;
     if (req->specialization_count > 0 && req->specializations) {
@@ -441,6 +597,11 @@ NmCompilerStatus nm_compiler_compile_spirv_to_ir3(NmCompilerContext *ctx,
     }
     if (!nir) {
         return NM_COMPILER_ERR_SPIRV_TO_NIR_FAILED;
+    }
+
+    if (std::getenv("NM_DUMP_NIR")) {
+        std::fprintf(stderr, "=== NIR after spirv_to_nir ===\n");
+        nir_print_shader(nir, stderr);
     }
 
     return compile_lowered_nir_to_ir3(ctx, nir, req->stage, req->flags, out_shader);
