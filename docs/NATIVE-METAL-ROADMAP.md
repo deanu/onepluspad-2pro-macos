@@ -163,13 +163,19 @@ SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可�
 
 | # | 任务 | 验收 |
 |---|---|---|
-| 2.1 | `chip.rs:228` `pm4_backend_ready: true`；同步修 `lib.rs:9582` 断言 | cargo 测试全绿 |
+| 2.1 | `chip.rs:228` `pm4_backend_ready: true`；同步修 `lib.rs` 断言 | ✅ `3a575da`（源树）/ 快照 `3a575da`；cargo 待有 Rust ≥1.85 的环境 |
 | 2.2 | 复用 `nm_pm4_cs` / `nm_pm4_triangle` 作闭环判据 | native 路径下 `faults=0`、`out[0]=cafebabe` |
 | 2.3 | 接 `air-to-nir`，验证 shader `.base0` / BINDLESS bit8=1 | 自动断言（见 §5.2） |
 | 2.4 | 对照 `a8xx-host-tests.txt` 的 A830 golden 值校验 emitter | words 数 / wait 计数一致 |
 
-**注意**：2.1 可以提前做，不必等阶段 1 全部完成——直接 ABI 路径（我们的 smoke）
-不依赖 manifest，可以先点亮 emitter。
+**2.1 的完成边界**：只翻了一个 profile 位并同步了三条断言（含设备实际报告的
+`0x44050001` KGSL 拼写），emitter 本身没动，所以之前真机 smoke 的结果仍然适用。
+本机没有 Rust 工具链（工作区是 edition 2024，需要 ≥1.85；apt 只有 1.75），
+`cargo test` 尚未执行——这是明确的验证缺口，不是"已通过"。已有的静态门禁
+`tools/tests/nativemetal_vendor_test.py` 会校验快照 pin、gate 位和路由断言。
+
+**注意**：2.1 不必等阶段 1 的真机回归——直接 ABI 路径（我们的 smoke）不依赖
+manifest，可以先点亮 emitter；但 2.2 的设备 smoke 仍要先做 §3.1 的阶段 1 真机门禁。
 
 ### 阶段 3 — 接上 Metal 前端，第一帧（2–4 周）
 

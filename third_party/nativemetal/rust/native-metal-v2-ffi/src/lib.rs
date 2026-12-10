@@ -287,7 +287,8 @@ unsafe extern "C" {
 
 /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
 /// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
-/// `pm4_backend_ready` (A840 after M4-lite); other gen8 chips (A830) are refused.
+/// `pm4_backend_ready` (A840 after M4-lite, A830 after the Route 3 device smoke); a gen8 profile
+/// with the bit cleared is still refused, so the gate is a single reversible switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pm4Route {
     A7xx,
@@ -9575,11 +9576,13 @@ mod tests {
         // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
         assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
         assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);
-        // Gen8: A840 (pm4_backend_ready after M4-lite) gets the A8XX instance; A830 stays refused.
+        // Gen8: A840 and A830 both get the A8XX instance now that their profiles are ready. The
+        // 0x4405_0001 (KGSL) spelling is what this device's GetDeviceInfo reports; both ids route.
         assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::A8xx);
-        assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::Refuse);
+        assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::A8xx);
+        assert_eq!(pm4_route_for_chip(0x4405_0001), Pm4Route::A8xx);
         assert!(backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
-        assert!(!backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready);
+        assert!(backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready);
         // Never the 2-slice A840 (0x...a21) or the Linux-reported id (0x44050a01).
         assert_eq!(pm4_route_for_chip(0x4405_0A21), Pm4Route::Refuse);
         assert_eq!(pm4_route_for_chip(0x4405_0A01), Pm4Route::Refuse);
