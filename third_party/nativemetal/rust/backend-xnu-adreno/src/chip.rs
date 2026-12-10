@@ -6,10 +6,12 @@
 //! A830, and our kernel's GetDeviceInfo answer for A840 (kit2-all1 642f4b87 `AGXAccelerator.cpp`
 //! :1506-1516, `hakios_iceland_gpu.c` `hakios_iceland_gpu_agx_facts`).
 //!
-//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740 and A840. A840's
-//! A8XX emitter output passed its first device run (M4-lite on Arch / drm-msm: fence, A2D clear /
-//! fill, CP_MEMCPY, CP_BLIT on the tablet), so the macOS front end submits it live (M5 is the macOS
-//! run); A830 (Elden's chip, never run here) stays refused.
+//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740, A830 and A840.
+//! A840's A8XX emitter output passed its first device run (M4-lite on Arch / drm-msm: fence, A2D
+//! clear / fill, CP_MEMCPY, CP_BLIT on the tablet). A830's emitter was proven on this device with
+//! the compute/triangle smoke (`out[0]=cafebabe`, `faults=0`; green triangle, `faults=0`), so the
+//! Route 3 dev branch enables it here; the check is deliberately a single profile bit so turning
+//! it back off restores the old refusal without touching the emitter.
 
 use native_metal_schema::{
     ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
@@ -225,7 +227,7 @@ pub const ADRENO830_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
         gmem: A8XX_GMEM_MODE,
         has_fs_tex_prefetch: true,
     }),
-    pm4_backend_ready: false,
+    pm4_backend_ready: true,
 };
 
 /// SM8850 / OnePlus Pad 4 Adreno 840: Mesa `a8xx_gen2` + the A840 entry (`freedreno_devices.py`
@@ -347,7 +349,7 @@ mod tests {
         assert!(!p8.supports_double_threadsize);
         assert!(p8.qctdd10982019_double_pvtmem_size);
         assert!(p8.has_salu_int_narrowing_quirk);
-        assert!(!p8.pm4_backend_ready);
+        assert!(p8.pm4_backend_ready, "A830 live A8XX submission");
         assert_eq!(lookup_chip_profile(0xDEAD_BEEF), None);
 
         let info = a830_device_info_stub();

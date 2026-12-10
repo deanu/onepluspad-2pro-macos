@@ -10,13 +10,13 @@ new snapshot with a new provenance record.
 | Field | Value |
 |---|---|
 | Local source tree | `/home/ehai/Desktop/erhai-handover/native-metal-port/NativeMetal-a8xx` |
-| Source HEAD | `5de5cba7a8d7367870c7fcce4ab95bdfe13bd539` |
-| Source tree id | `f657970caaee293ed7b8d12e1dc1a29c2889b0d3` |
+| Source HEAD | `3a575da53b288105b7d0a343c5b1cd00a9d8b354` |
+| Source tree id | `c86cd27e365e9ff095fad232933653829ac55c07` |
 | Upstream base | `UniXNU/NativeMetal` `e6fc48081f8ccf01c17d11fe4aabb98128549158` (public `origin/main`) |
 | Commits ahead of upstream | 55 (A830/A840 gen8 delta + iceland patch series + this project's PM4 fixes) |
 | Export method | `git archive HEAD \| tar -x` (no `.git`, no build artifacts) |
 | File count | 227 |
-| `SHA256SUMS` digest | `5ab3d3521fd6dd0193cf40fb8365b4b2d64401b95aceaca3307c78cd17e91d9e` |
+| `SHA256SUMS` digest | `3b863250edbf37786b10280e30761b631517be6715362cb4a7fc921c02284713` |
 
 Why a snapshot and not a git submodule: the A830 support lives in 55 **local**
 commits that are not on any public remote (`UniXNU/NativeMetal` main has no
@@ -58,9 +58,11 @@ The components needed to build a native A830 Metal stack:
 ## Known state of the snapshot
 
 - `ADRENO830_PROFILE` has the correct gen1 parameters (GMEM 12 MiB,
-  `gen8.sub_gen=1`, `qctdd10982019_double_pvtmem_size=true`, etc.), but
-  **`pm4_backend_ready` is still `false`** — that is stage 2 of the roadmap,
-  intentionally not changed in a vendored snapshot.
+  `gen8.sub_gen=1`, `qctdd10982019_double_pvtmem_size=true`, etc.) and, as of
+  source commit `3a575da53b288105b7d0a343c5b1cd00a9d8b354`, **`pm4_backend_ready` is `true`** (stage 2). The A830
+  emitter itself is unchanged from the earlier snapshot; only the gate and the
+  route assertions moved, so the device smoke results from the earlier commit
+  still apply. Setting the bit back to `false` restores the old refusal.
 - `rust/backend-xnu-adreno/src/abi.rs` already has the method 17–21 structs
   needed by the kernel ABI backport (stage 1).
 

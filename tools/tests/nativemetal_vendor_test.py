@@ -44,8 +44,8 @@ def main():
 
     text = PROVENANCE.read_text()
     required = [
-        "5de5cba7a8d7367870c7fcce4ab95bdfe13bd539",
-        "f657970caaee293ed7b8d12e1dc1a29c2889b0d3",
+        "3a575da53b288105b7d0a343c5b1cd00a9d8b354",
+        "c86cd27e365e9ff095fad232933653829ac55c07",
         "e6fc48081f8ccf01c17d11fe4aabb98128549158",
         "SPDX-License-Identifier: MIT",
     ]
@@ -64,11 +64,24 @@ def main():
             return 1
     print("PASS  key Route 3 components present")
 
+    # Stage 2: the device-proven A830 emitter is enabled in this vendored snapshot. The gate is
+    # still a single bit, so a future snapshot with it cleared is not a silent regression here.
     src = (VENDOR / "rust/backend-xnu-adreno/src/chip.rs").read_text()
-    if "pm4_backend_ready: false" not in src:
-        print("FAIL  A830 profile gate changed in the vendored snapshot")
+    if "pm4_backend_ready: false" in src:
+        print("FAIL  vendored A830 profile gate is closed again")
         return 1
-    print("PASS  vendored A830 profile keeps pm4_backend_ready=false (stage 2 work)")
+    if "pm4_backend_ready: true" not in src or "A830 live A8XX submission" not in src:
+        print("FAIL  A830 profile gate or its invariant is missing")
+        return 1
+    print("PASS  vendored A830 profile has pm4_backend_ready=true and asserts it")
+    ffi = (VENDOR / "rust/native-metal-v2-ffi/src/lib.rs").read_text()
+    for token in ("assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::A8xx)",
+                  "assert_eq!(pm4_route_for_chip(0x4405_0001), Pm4Route::A8xx)",
+                  "assert!(backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready)"):
+        if token not in ffi:
+            print(f"FAIL  route assertion missing: {token}")
+            return 1
+    print("PASS  both A830 chip ids route to the A8XX emitter")
 
     print("TEST NATIVEMETAL_VENDOR: PASS")
     return 0

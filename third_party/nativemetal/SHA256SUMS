@@ -154,7 +154,7 @@ ca5d82a09a62c6b9d3cecfe915e566a3fb27c7cea341b6d2c2c66b31f9df4eff  ./rust/backend
 028cbaca31c97cd29172bd67fe264211683343c46a22c9f1faf81c909452af9c  ./rust/backend-linux-msm/src/sysfs.rs
 8b99273e358e930393490e34dd0e694fa2320f3e809b56aae80528d7e9f945fe  ./rust/backend-xnu-adreno/Cargo.toml
 980732e206c076d8e4a39e097e1bac7a04c74aeaf62bf0e15b83d6a593a6d3bb  ./rust/backend-xnu-adreno/src/abi.rs
-687a2d7e835b8eeb50a3592f3e6f58c347b0f2f0a4b3fd3f40944bea51fd8e78  ./rust/backend-xnu-adreno/src/chip.rs
+a4046d790beaddd1db31d04436150a4da301922e5b0cfa7f1866bd0809f8c177  ./rust/backend-xnu-adreno/src/chip.rs
 75bc86b64b0f7b6bd2531bbd296f2abb4e042d7fbf73d16be9ef135691c311f2  ./rust/backend-xnu-adreno/src/lib.rs
 ecbf46bf0b1712d87e40cd2d588dbf57732a788c39bd6f5c249f1fdfd339a22b  ./rust/backend-xnu-adreno/src/transport.rs
 fefb265b9f99aba8a47a08869aa86a79edcb3c2bf121422d21166780fb895007  ./rust/harness-host/assets/frame2_v6/f2_cs_long_instrlen_gt127.ir3.bin
@@ -192,7 +192,7 @@ bbb50cbc0a4425d4bf45cda915a729231bd158d005e09183835077cf39d19371  ./rust/metal-p
 eeb64c1845cb0e35da852c662bd2fb79d9bd573fc03b4ef02580fad721ee03fa  ./rust/metal-plan/src/resource.rs
 7e1eab256ffbdeaef9c6f10a2dc5cd2ec275e316e378d10d1202ffa5ec0f5816  ./rust/metal-plan/src/sync.rs
 cdba7e9293b7929ac9825494abab077898a0695046bd87c963f0bbb1ce73f890  ./rust/native-metal-v2-ffi/Cargo.toml
-9e391972b1f488e02a4d241a72b898164b3b913809094bbdb414a670f41a5f41  ./rust/native-metal-v2-ffi/src/lib.rs
+23ef647a5f284ded895e2f66fbd71ae7ceff92e2f5b600086002dba640d1ac6e  ./rust/native-metal-v2-ffi/src/lib.rs
 ffe6a1aef2ff44627608d9c959d8858cc763e9ebb23bfa88aa3438dfc6be65c2  ./rust/runner-tablet/Cargo.toml
 61cbeb8011d5c8a17a9d720ae3387deceb6bcb8c5e4088db9c9c793b191257be  ./rust/runner-tablet/src/main.rs
 419bc461f40becbbdba917c00bf6c52ccf8938ba7c4490301c231ad94c26496e  ./schema/command_batch.schema
