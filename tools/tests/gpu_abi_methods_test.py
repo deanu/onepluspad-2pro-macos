@@ -78,6 +78,16 @@ def main():
     missing = [n for n in legacy if f"NativeAdrenoMethod{n}" not in inp]
     check("all legacy methods 1..16 still in inputSize", not missing, str(missing))
 
+    # Stage 1.2: a second user-mapped page, 'STAT', beside the untouched 'FN' fence page.
+    publish = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoPublish.cpp").read_text()
+    fence = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/A830Fence.cpp").read_text()
+    check("clientMemoryForType maps 'FN' and 'STAT' separately",
+          "if(type==NativeAdrenoFencePageType)" in publish and "if(type==NativeAdrenoStatusPageType)" in publish)
+    check("the IRQ fence path publishes the status page",
+          "publishStatusPage()" in fence and "NativeAdrenoStatusIrqRetire" in fence)
+    check("the legacy fence page is still mapped read-only",
+          "*options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;" in publish)
+
     print(f"\nTEST GPU_ABI_METHODS: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 

@@ -719,9 +719,52 @@ void retireKickWhileIrqOff()
 }
 }
 
+/* Route 3 (stage 1.2): the separate 'STAT' page. It is written by the same publication path as 'FN', so an IRQ retirement moves both
+ * in one go; a seqlock reader never sees a half-written record, and a fault moves the epoch. */
+void statusPage()
+{
+    Rig *rig=fresh();
+    volatile NativeAdrenoSharedStatus page{};
+    volatile uint32_t suspends=0,recovery=0;
+    rig->fence.setSharedStatus(&page,&suspends,&recovery);
+    EXPECT(page.magic==NativeAdrenoStatusPageMagic && page.version==NativeAdrenoStatusPageVer &&
+           !(page.seq&1u) && page.submitted==0 && page.global_retired==0 && page.fault_epoch==0);
+    A830WaitStats s{};
+    const uint32_t seq0=page.seq;
+    rig->fence.submitted(11);   /* the submit path hands the seqno to the fence before the CP sees it */
+    complete(rig,11);           /* the CP's fence interrupt publishes both pages */
+    EXPECT(rig->fence.wait(11,0,&s)==kIOReturnSuccess && page.submitted==11 && page.global_retired==11 &&
+           page.ring_retired[0]==11 && page.ring_retired[1]==0 && (page.flags&NativeAdrenoStatusIrqRetire) &&
+           !(page.flags&NativeAdrenoStatusPoisoned) && page.seq>seq0 && !(page.seq&1u));
+    rig->fence.markLost();
+    EXPECT((page.flags&NativeAdrenoStatusPoisoned) && page.fault_epoch==1 && !(page.seq&1u));
+    rig->fence.noteStatusFault();
+    EXPECT(page.fault_epoch==2);
+    suspends=3;recovery=4;
+    rig->fence.syncSharedStatus();
+    EXPECT(page.suspends==3 && page.recovery_epoch==4 && !(page.seq&1u));
+    /* a reader racing a writer: the two seqlock samples must agree and both be even */
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {for(unsigned i=0;i<20000;++i)rig->fence.syncSharedStatus();stop.store(true);});
+    unsigned bad=0;
+    while(!stop.load()) {
+        const uint32_t before=page.seq;
+        if(before&1u)continue;              /* a writer is inside: a seqlock reader retries */
+        const uint32_t submitted=page.submitted,retired=page.global_retired,epoch=page.fault_epoch;
+        const uint32_t after=page.seq;
+        if(after==before && !(after&1u) && (submitted!=11 || retired!=11 || epoch!=2))++bad;
+        /* after != before: the record was updated while reading, so these fields are not a snapshot; retry. */
+    }
+    writer.join();
+    EXPECT(!bad);
+    rig->fence.clearLost();
+    rig->fence.stopWatchdog();
+}
+
 int main()
 {
     basics();
+    statusPage();
     racingWakeups();
     noMmioWhileWaiting();
     lateWithoutInterrupt();
@@ -754,6 +797,7 @@ int main()
                 "ones counted, recovery skips, the accountant's second pass with a fresh clock for a completion that came during "
                 "its pass, 20000 completions raced by three accountants with nobody calling after the last)\n",queueCases);
     std::printf("PASS: A830Fence %u checks: 3000 racing interrupt wakeups without a lost one, timeout, interrupted -> Timeout, "
-                "closing -> Aborted, lost -> NotResponding, no MMIO while waiting, watchdog hang/progress/disarm, recovery\n",checks);
+                "closing -> Aborted, lost -> NotResponding, no MMIO while waiting, watchdog hang/progress/disarm, recovery, "
+                "the Route 3 'STAT' page following the IRQ retirement under a seqlock reader\n",checks);
     return 0;
 }

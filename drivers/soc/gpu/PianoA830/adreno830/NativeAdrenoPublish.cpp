@@ -225,6 +225,10 @@ IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 IOBufferMemoryDescriptor *gFencePageDesc=nullptr;
 volatile NativeAdrenoAbiFencePage *gFencePage=nullptr;
+/* Route 3 (stage 1.2): the separate read-only 'STAT' page. A second selector on the same client; 'FN' stays byte for byte the same. */
+IOBufferMemoryDescriptor *gStatusPageDesc=nullptr;
+volatile NativeAdrenoSharedStatus *gStatusPage=nullptr;
+volatile uint32_t gStatusSuspends=0,gStatusRecoveryEpoch=0;
 bool gPollerStarted=false,gMailboxMapped=false;
 uint32_t gMailboxDoorbell;   /* event only */
 #ifdef ADRENO830_MACOS
@@ -259,6 +263,7 @@ void syncFencePageState()
 }
 void bumpFencePageEpoch()
 {
+    __atomic_fetch_add(&gStatusRecoveryEpoch,1u,__ATOMIC_RELEASE);
     if(!gFencePage)return;
     uint32_t next=__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
     if(next==0u)__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
@@ -904,6 +909,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         if(!live_ || !gFencePageDesc)return kIOReturnNotReady;
         gFencePageDesc->retain();
         *memory=gFencePageDesc;
+        *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
+        return kIOReturnSuccess;
+    }
+    if(type==NativeAdrenoStatusPageType) {
+        if(!live_ || !gStatusPageDesc)return kIOReturnNotReady;
+        gStatusPageDesc->retain();
+        *memory=gStatusPageDesc;
+        /* This page is polled by a client thread: cacheable, like 'FN', with the seqlock in its first 64 bytes. */
         *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
         return kIOReturnSuccess;
     }
@@ -2012,6 +2025,7 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause)
 #endif
     IOLockLock(g.lock);
     forEachBox([](unsigned,CoreBox *box) {box->status.noteSuspend();});
+    __atomic_fetch_add(&gStatusSuspends,1u,__ATOMIC_RELEASE);
     g.submit->resume();
     (void)g.gate.reopen([] {
         if(A830Fence *fence=A830Fence::instance())fence->clearLost();
@@ -2254,6 +2268,23 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                 gFencePage=static_cast<volatile NativeAdrenoAbiFencePage *>(bytes);
             }
         }
+    }
+    /* Route 3 (stage 1.2): a second, read-only page for clients that want submitted/retired fences, faults and suspension in one
+     * seqlock record. It is separate from 'FN' and Turnip never maps it. A830Fence writes it from the same IRQ path as 'FN'. */
+    if(!gStatusPageDesc) {
+        gStatusPageDesc=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+        if(gStatusPageDesc) {
+            if(void *bytes=gStatusPageDesc->getBytesNoCopy()) {
+                memset(bytes,0,4096);
+                gStatusPage=static_cast<volatile NativeAdrenoSharedStatus *>(bytes);
+            }
+        }
+    }
+    if(gStatusPage) {
+        __atomic_store_n(&gStatusPage->magic,NativeAdrenoStatusPageMagic,__ATOMIC_RELEASE);
+        __atomic_store_n(&gStatusPage->version,NativeAdrenoStatusPageVer,__ATOMIC_RELAXED);
+        if(A830Fence *fence=A830Fence::instance())
+            fence->setSharedStatus(gStatusPage,&gStatusSuspends,&gStatusRecoveryEpoch);
     }
     if(gFencePage) {
         if(A830Fence *fence=A830Fence::instance()) {
