@@ -130,7 +130,7 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 | 1.3 | `Submit.cpp`：method 19 manifest 提交路径（40 access、4080 B） | Adreno740 `Submit.cpp` | ✅ `test_userclient` 22 blocks（含 7 个畸形 manifest 拒绝） |
 | 1.4 | `Vm.cpp`：manifest 的 scoped 维护（`publishMappedScoped` / `acquireImportedScoped` / `needsAcquireWork`） | Adreno740 + 本机超集 | ✅ `test_p1vm` 78 checks；`test_vm` 零回归 |
 | 1.4b | cpu_tag 跳过（OBS-3）与 `hasPinnedConflict` | Adreno740 | 待 NativeMetal 真的发 cpu_tag 后再做 |
-| 1.5 | `Preempt.cpp` 回移（230 行） | Adreno740 | 抢占状态机单测 |
+| 1.5 | `Preempt.cpp` 回移（230 行） | Adreno740 | ✅ `test_preempt` 37 checks；模块 **EXCLUDED**，见下 |
 | 1.6 | method 21（可选，最后做） | 无公开实现 | 不实现则确认回落 19 正常 |
 
 **1.4 的取舍**：Adreno740 的 scoped 路径建立在一套 `care_` 兴趣位 + `work` 位掩码 + `kind` 统计上，
@@ -139,6 +139,14 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 其余情况一律退回整表遍历。门禁 `piano-gpu-maint=scoped` 默认关闭，因此现网 Turnip 路径
 （从不调用 scoped）与本机 method 1–16 的行为完全不变。cpu_tag 跳过（OBS-3）留到 NativeMetal
 真的开始发 tag 之后再做——现在做只是空转。
+
+**1.5 的关键限制**：Adreno740 的 `NativeAdrenoPreempt` 用的是 A6XX/A7XX 的
+`CP_CONTEXT_SWITCH_*`（0x08a0/0x08a1/0x08a3）、`RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE`
+（0x8e50）和 GMU keepalive（0x1f8c4）。**A830（chip_id 0x44050001, a8xx_gen1）上这些偏移
+没有任何本机寄存器定义或真机探测证据**。所以本阶段只做源码回移 + 37 项主机单测，
+并在 `scripts/build-adreno830.py` 的 `EXCLUDED` 里显式标注原因：它不进 kext、没有任何调用方。
+把双 ring 抢占真正接进内核之前，必须先在设备上读这些寄存器确认行为；否则写 STOP 位
+可能直接把 GPU 挂住。`ring_retired[1]` 也保持 0 直到那时。
 
 **硬约束**：每步都跑 Turnip 老路径零回归测试。这是并行路线的生命线。
 
