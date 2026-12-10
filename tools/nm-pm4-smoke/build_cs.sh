@@ -43,5 +43,8 @@ $CXX -target arm64-apple-macos14.0 -isysroot /sdk -arch arm64 \
 echo "=== device binary ==="
 file build/nm_pm4_cs
 echo "=== run on device ==="
-scp -q build/nm_pm4_cs macroot:/tmp/nm_pm4_cs
-ssh macroot 'cd /tmp && codesign -s - --force nm_pm4_cs >/dev/null 2>&1 && ./nm_pm4_cs'
+# Unique remote name: after a GPU hang IOKit remembers the process signature and
+# re-running the same file name can fail with 0xe00002e2.
+REMOTE=nm_cs_$(date +%s)
+scp -q build/nm_pm4_cs macroot:/tmp/$REMOTE
+ssh macroot "cd /tmp && codesign -s - --force $REMOTE >/dev/null 2>&1 && ./$REMOTE; echo 'exit='\$?"

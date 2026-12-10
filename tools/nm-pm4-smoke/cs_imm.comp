@@ -1,0 +1,4 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer OutBuf { uint data[]; } out_buf;
+void main() { out_buf.data[0] = 0xCAFEBABEu; }
