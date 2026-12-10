@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Stage 1 method dispatch checks for the Route 3 ABI additions.
+
+Verifies the kernel UserClient's method size tables, dispatch cases, stats
+array bound and the self-contained implementations of methods 17/18, without
+needing an XNU build tree. Method 19/20 are intentionally declared-but-
+unsupported until the scoped-manifest Vm work lands.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CPP = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.cpp"
+HDR = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.h"
+
+
+def count_block(text, start_marker):
+    i = text.index(start_marker)
+    j = text.index("\n}", i)
+    return text[i:j]
+
+
+def main():
+    ok = True
+
+    def check(label, cond, detail=""):
+        nonlocal ok
+        print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+        if not cond:
+            ok = False
+
+    cpp = CPP.read_text()
+    hdr = HDR.read_text()
+
+    # Stats array must cover method 20 (the old [20] overflowed at index 20).
+    m = re.search(r"native_adreno_method_stats\[(\d+)\]\[3\]", cpp)
+    check("method stats array covers 0..20", m is not None and int(m.group(1)) >= 21,
+          f"size={m.group(1) if m else 'missing'}")
+    check("stats guard uses < 21", "if(method<21)" in cpp or "if(method<20)" not in cpp)
+
+    inp = count_block(cpp, "size_t NativeAdrenoUserClient::inputSize")
+    out = count_block(cpp, "size_t NativeAdrenoUserClient::outputSize")
+    for method in ("SetPriority", "Note", "SubmitManifest", "GetSurfaceGen"):
+        token = f"NativeAdrenoMethod{method}"
+        check(f"inputSize handles {method}", token in inp)
+        check(f"outputSize handles {method}", token in out)
+
+    disp = count_block(cpp, "IOReturn NativeAdrenoUserClient::dispatch")
+    for method in ("SetPriority", "Note", "SubmitManifest", "GetSurfaceGen"):
+        check(f"dispatch has case {method}",
+              f"case NativeAdrenoMethod{method}:" in disp)
+    check("manifest methods return unsupported for now",
+          disp.count("case NativeAdrenoMethodSubmitManifest:") >= 1 and
+          "status=kIOReturnUnsupported;" in disp)
+
+    for name in ("setPriority", "note"):
+        check(f"declares {name}()", f"IOReturn {name}(" in hdr)
+        check(f"implements {name}()", f"NativeAdrenoUserClient::{name}(" in cpp)
+    check("priority members present",
+          "priority_foreground_=0xff" in hdr and "priority_background_=0xff" in hdr)
+
+    # Turnip path untouched: methods 1..16 still all present.
+    legacy = ["Query", "BoAlloc", "BoMap", "BoFree", "Submit", "WaitFence",
+              "GetTimestamp", "GetStatus", "SetMetadata", "GetMetadata",
+              "CreateQueue", "CloseQueue", "BoCpuMap", "BoCpuUnmap",
+              "GetDeviceInfo", "BoImport"]
+    missing = [n for n in legacy if f"NativeAdrenoMethod{n}" not in inp]
+    check("all legacy methods 1..16 still in inputSize", not missing, str(missing))
+
+    print(f"\nTEST GPU_ABI_METHODS: {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
