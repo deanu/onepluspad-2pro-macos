@@ -88,6 +88,13 @@ def main():
     check("the legacy fence page is still mapped read-only",
           "*options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;" in publish)
 
+    # Stage 1.5: staged module, not shipped until the A830 CP_CONTEXT_SWITCH offsets are probed on the device.
+    build = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/scripts/build-adreno830.py").read_text()
+    module = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoPreempt.cpp").read_text()
+    check("preempt module is EXCLUDED from the kernel archive, not silently linked",
+          "'NativeAdrenoPreempt.cpp': 'Route 3 preempt module staged for host tests; A830 register offsets unverified'" in build)
+    check("the ARM barrier has a host-test path", "#ifdef ADRENO830_HOST_TEST" in module and "dsb sy" in module)
+
     print(f"\nTEST GPU_ABI_METHODS: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
