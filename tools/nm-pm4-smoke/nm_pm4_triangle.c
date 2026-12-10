@@ -119,11 +119,11 @@ static int submit_ib(io_connect_t c, uint64_t queue, uint64_t ibh, uint64_t ib_i
 
 // Three vertices at 40-byte stride (pos vec4 @0, color vec4 @16, uv vec2 @32),
 // matching the T5-proven VFD fetch config. NDC triangle over the 64x64 RT.
-struct nm_tri_vert { float pos[4]; float color[4]; float uv[2]; float pad[2]; };
+struct nm_tri_vert { float pos[4]; float color[4]; float uv[2]; }; // 40B, matches VFD stride
 static const struct nm_tri_vert kVerts[3] = {
-    { { -0.9f, -0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {0,0}, {0,0} },
-    { {  0.9f, -0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {1,0}, {0,0} },
-    { {  0.0f,  0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {0.5f,1}, {0,0} },
+    { { -0.9f, -0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {0,0} },
+    { {  0.9f, -0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {1,0} },
+    { {  0.0f,  0.9f, 0.0f, 1.0f }, { 0,1,0,1 }, {0.5f,1} },
 };
 
 int main(void)
@@ -205,9 +205,6 @@ int main(void)
         px = (const unsigned char *)(uintptr_t)ra;
         printf("  RT row32:");
         for (i = 16; i < 28; ++i) printf(" %02x", px[32*256 + i]);
-        printf("\n");
-        printf("  RT row62:");
-        for (i = 0; i < 20; ++i) printf(" %02x", px[62*256 + i]);
         printf("\n");
         printf("  center(32,32)=%02x %02x %02x %02x\n",
                px[32*256+32*4+0], px[32*256+32*4+1], px[32*256+32*4+2], px[32*256+32*4+3]);

@@ -181,3 +181,42 @@ Result (real A830 tablet):
 So the triangle question "can it produce pixels?" is answered **yes — the
 A830-native shader rasterizes pixels**, but a correct triangle (position +
 color) is not yet achieved; that is the next concrete debugging target.
+
+### VFD-format / VS→FS linkage debugging (follow-up)
+
+Systematic decode + fixes applied to the A830-native triangle smoke:
+
+1. VFD fetch format decoded: `0xc8200000` used by the F2-style config is
+   **exactly** `FMT6_32_32_32_32_FLOAT` with `float=1, unk30=1` — i.e. the
+   format was already correct (verified by round-tripping Mesa's
+   `A6XX_VFD_FETCH_INSTR_INSTR` pack helper). The earlier zero-pixel
+   "textbook float4" variant differed in fetch_cnt (1 vs 3), not format.
+
+2. **Vertex stride bug (root cause of the squeezed triangle)**: the C vertex
+   struct was 48 bytes (pos[4]+color[4]+uv[2]+pad[2]) while the VFD buffer
+   stride was set to 40. Vertex 1/2 therefore read vertex 0's color as their
+   position. Fixing the struct to exactly 40 bytes made the rasterized
+   triangle correct: bbox went from `(0,61)-(63,63)` (3 bottom rows) to
+   `(3,4)-(60,60)` (full-screen triangle), fault-free.
+
+3. VS→VPC linkage set to the harness single-output recipe (for a VS with one
+   `VARYING_SLOT_POS` output): `vs_out_count=1`, `vpc_stride=4`,
+   `SP_VS_OUTPUT_CNTL.out=1`, `SP_VS_OUTPUT_REG[0]=0x00000f00`,
+   `SP_VS_VPC_DEST_REG[0]=0`, `VPC_VS_CNTL=0x00ff0004` (posloc=0, stride=4).
+   Note: posloc=0 with the old 3-output/stride-10 linkage hung the GPU; the
+   full single-output recipe is fault-free.
+
+4. **Missing FS output register**: `A830IbBuilder::emit_3d_pipeline` never
+   programs `SP_PS_OUTPUT_REG` (`0xa98e`), so RB does not know which register
+   carries the FS color; the RT showed a constant gray (`0x15`) regardless of
+   the FS constant. Adding `SP_PS_OUTPUT_REG[0] = regid 0` made the RT color
+   start responding to the FS (green channel tracks the shader constant).
+   Emitting all 8 slots with regid=0xFC for unused ones yielded zero pixels;
+   a single slot is the working form.
+
+Remaining: the exact RGBA swizzle is still off (G channel responds but B/R/A
+do not match the expected `00 ff 00 ff`), and readback is intermittently
+unstable (same binary alternates between 1682 non-bg pixels and 0 across
+runs) despite a post-draw barrier — likely a deeper RB/cache flush or GPU
+state issue. Shape + FS-color response are confirmed; byte-exact color and
+run-to-run determinism are the next targets.

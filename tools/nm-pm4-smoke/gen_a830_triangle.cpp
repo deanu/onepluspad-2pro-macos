@@ -61,13 +61,19 @@ int main()
     A830Pipeline3dDesc p{};
     p.vs_va = shader_va; p.vs_instrlen = 1; p.vs_constlen = 8;
     p.vs_full_regs = 3; p.vs_branchstack = 0; p.vs_attr_in = 3;
-    p.vs_sideband_cnt = 0; p.vs_out_count = 3; p.stride_in_vpc = 10;
+    p.vs_sideband_cnt = 0; p.vs_out_count = 1; p.stride_in_vpc = 4;
     p.ps_va = shader_va + 0x100ULL; p.ps_instrlen = 1; p.ps_constlen = 4;
     p.ps_full_regs = 2; p.ps_half_regs = 0; p.ps_branchstack = 0;
     p.ps_total_in = 4; p.mrt_count = 1;
     p.depth_test_enable = false; p.depth_write_enable = false;
     p.cull_back = false; p.front_cw = false;
     if (ib.emit_3d_pipeline(p, &rt0, 1u) != NM_EMIT_OK) return 24;
+
+    // A830IbBuilder::emit_3d_pipeline does not program SP_PS_OUTPUT_REG; without
+    // it RB does not know which register holds the FS color and writes garbage
+    // (observed 0x15 gray regardless of the FS constant). Point MRT0 at regid 0,
+    // matching the FS's alias.rt.b32.0 output.
+    if (ib.emit_reg32(A6XX_SP_PS_OUTPUT_REG(0u, .regid = 0u, .half_precision = false)) != NM_EMIT_OK) return 25;
 
     // VFD vertex input: one vec4 position attribute at offset 0, stride 16.
     {
@@ -96,11 +102,11 @@ int main()
     if (R(0x9b0cu, 0x00000003u) != NM_EMIT_OK) return 31; // PC_VS_INPUT_CNTL
 
     // VS output linkage: T5-proven values (fault-free on A830).
-    if (R(0xa802u, 0x00000003u) != NM_EMIT_OK) return 32;
-    if (R(0xa803u, 0x03080f04u) != NM_EMIT_OK) return 33;
-    if (R(0xa804u, 0x00000f00u) != NM_EMIT_OK) return 34;
-    if (R(0xa813u, 0x00060400u) != NM_EMIT_OK) return 35;
-    if (R(0x9300u, 0x00ff060au) != NM_EMIT_OK) return 36;
+    if (R(0xa802u, 0x00000001u) != NM_EMIT_OK) return 32;  // SP_VS_OUTPUT_CNTL.out=1
+    if (R(0xa803u, 0x00000f00u) != NM_EMIT_OK) return 33;  // SP_VS_OUTPUT_REG[0] = vs_out_reg0
+    if (R(0xa804u, 0x00000000u) != NM_EMIT_OK) return 34;
+    if (R(0xa813u, 0x00000000u) != NM_EMIT_OK) return 35;  // SP_VS_VPC_DEST_REG[0]
+    if (R(0x9300u, 0x00ff0004u) != NM_EMIT_OK) return 36;  // VPC_VS_CNTL posloc=0, stride=4
     {
         const uint32_t lm[4] = {~0x0fu, ~0u, ~0u, ~0u};
         if (ib.emit_pkt4(0x9252u, lm, 4) != NM_EMIT_OK) return 37;
@@ -111,6 +117,8 @@ int main()
     if (ib.emit_viewport_scissor(0u, 0.f, 0.f, 64.f, 64.f, 0.f, 1.f, 0u, 0u, 64u, 64u) != NM_EMIT_OK) return 40;
     if (ib.emit_draw_direct(DI_PT_TRILIST, 3u, 1u) != NM_EMIT_OK) return 41;
     if (ib.emit_sysmem_pass_end() != NM_EMIT_OK) return 42;
+    // Flush RT writes to DDR before fence completes so CPU readback is stable.
+    if (ib.emit_barrier(true, true, true) != NM_EMIT_OK) return 43;
 
     dump("g_ib_triangle_native", ib);
     return 0;
