@@ -65,6 +65,28 @@ method 21 `SubmitManifestFlex` **无公开内核实现**，但它是可选的
 继续用现装的 `NativeAdrenoMetal`。这使两栈可以在同一台设备上并存验收，
 无需替换现网插件。
 
+### 1.5 bundle 装在哪里（不进 boot add-on，也不进 ESP）
+
+三条路径要分清：
+
+| 机制 | 装什么 | GPU bundle 在不在里面 |
+|---|---|---|
+| 只读 **Project APFS 卷**（`scratch-project.img`，启动时 union 覆盖 `/System/Library/Extensions`） | 现网 `NativeAdrenoMetal.bundle` + `libvulkan_freedreno.dylib` | ✅ 现网插件在这里 |
+| sealed SystemOS（`macos_root`） | GPU 固件 `/System/Library/Firmware/Adreno830/{gen80000_*}` | ❌ |
+| **boot add-on**（`NGPUADD2` / `/chosen/memory-map GpuAddon`） | kext 固件 pin（`EFI/UniXNU/firmware/...`）、传感器 pack | ❌ |
+| **ESP**（`macos_esp`） | `BOOT.BIN`、`VERSION`、`UniXNU.efi`、`unixnu.toml`、`IDENTITY.BIN`、传感器 pack | ❌ |
+
+完整链路：构建产物 `build/graphics/NativeAdrenoMetal.bundle` →
+`tools/build-support/desktop.py:193-195` 写入 Project 卷的
+`System/Library/Extensions/` → 内核 `project-image=1` 在 launchd 前只读叠加到
+sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal.bundle/...`。
+它不是烘焙进 sealed `root.img` 的，所以更新插件不必重做系统映像。
+
+**我们要装的 native bundle 走另一条路**：`/Library/GPUBundles/NMAdrenoMetal.bundle`
+——Data 卷上的独立目录，不打包进任何映像。并行测试只需要 scp 一个 bundle +
+改启动参数（`native-gpu-backend=native agx-nmv2=nmm5`），不覆盖现网插件、
+不动系统映像、不需要重打包。`metal-probe` 已把 `/Library/GPUBundles` 列为候选路径。
+
 ---
 
 ## 2. 阶段路线图
