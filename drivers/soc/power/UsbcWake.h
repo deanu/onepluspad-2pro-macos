@@ -3,6 +3,10 @@
 // word ErhaiPower publishes for PianoDwc3.
 #pragma once
 #include <stdint.h>
+#ifdef KERNEL
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
+#endif
 
 namespace erhaipower {
 
@@ -21,6 +25,19 @@ struct UsbcPresence {
     }
     static uint32_t detaches(uint32_t word) { return word >> 2; }
     static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
+#ifdef KERNEL
+    // A reader's copy of the word: found on IOResources once ErhaiPower's worker has published it (it stays for the boot), read
+    // with acquire against the worker's release store. False and 0 until then, and without ErhaiPower.
+    static bool read(uint32_t *word)
+    {
+        static const volatile uint32_t *published;
+        if (!published)
+            if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(kResource)))
+                if (d->getLength() == sizeof(uint32_t)) published = static_cast<const volatile uint32_t *>(d->getBytesNoCopy());
+        *word = published ? __atomic_load_n(published, __ATOMIC_ACQUIRE) : 0;
+        return published != nullptr;
+    }
+#endif
 };
 
 struct UsbcWakeKey {

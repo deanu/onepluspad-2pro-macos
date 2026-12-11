@@ -1009,11 +1009,8 @@ struct KernelHal {
   // ErhaiPower's word (UsbcPresence), on IOResources once its worker runs: until then, and without it, nothing is known.
   bool usbcEmpty(uint32_t *detaches)
   {
-    static const volatile uint32_t *word;
-    if (!word)
-      if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(erhaipower::UsbcPresence::kResource)))
-        if (d->getLength() == sizeof(uint32_t)) word = static_cast<const volatile uint32_t *>(d->getBytesNoCopy());
-    const uint32_t w = word ? __atomic_load_n(word, __ATOMIC_ACQUIRE) : 0;
+    uint32_t w;
+    erhaipower::UsbcPresence::read(&w);
     *detaches = erhaipower::UsbcPresence::detaches(w);
     return erhaipower::UsbcPresence::empty(w);
   }
