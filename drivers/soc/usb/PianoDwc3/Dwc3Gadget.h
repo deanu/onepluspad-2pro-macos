@@ -375,6 +375,8 @@ public:
       overrideCleared = true;
       reconnects = 0;
       lastSetupUs = h->nowUs();
+      recoveryRow = 0;   // the controller recovery's budget too: it may have run out on the last partner
+      recoveryGaveUp = false;
     }
     if (overrideCleared && !empty && h->sessionOverride(true)) {
       h->note("USB-C port in use or not known (UCSI): VBUS/session override set");
@@ -428,6 +430,12 @@ public:
   // the USB thread runs recover(). The reference's error recovery (Linux dwc3_err_recovery_work: soft disconnect, then soft connect
   // with DCTL.CSFTRST) is the only way out; a replug alone is a disconnect and a bus reset to the core and does not end it.
   static constexpr unsigned kNoProgressMax = 4;
+  // The controller recovery's budget (PianoDwc3's wedgeRecover): at most kRecoveryTries in a row (the reference's DWC3_ERR_RECOVERY_MAX),
+  // then the core is left alone until a host configures the device again or a USB-C detach ends the session (followPort).
+  static constexpr unsigned kRecoveryTries = 3;
+  unsigned recoveryRow = 0;      // recoveries in a row
+  bool recoveryGaveUp = false;   // the budget ran out (logged once)
+  bool recoveryAllowed() const { return recoveryRow < kRecoveryTries; }
   static constexpr uint32_t kSetupNotes = 48;   // SETUP packets logged one by one after a bus reset
   bool wedged() const { return wedged_; }
   const char *wedgeReason() const { return wedgeWhy; }

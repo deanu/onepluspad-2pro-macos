@@ -1081,6 +1081,39 @@ static void portScenario(bool quiet)
   std::printf("USB-C port: a detach ends the session with RUN_STOP left on, the next attach starts one with the reconnect budget back\n");
 }
 
+// The controller recovery's budget across a detach: run out on one partner (PianoDwc3's wedgeRecover leaves the core alone), a USB-C
+// detach gives it back, so a wedge with the next host is recovered again instead of waiting for a reboot.
+static void recoveryAcrossDetach(bool quiet)
+{
+  FakeHal h;
+  h.quiet = quiet;
+  G g{};
+  g.bind(&h, 2, kProduct, 0, false);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  CHECK(g.init() && g.run(10));
+  uint32_t waited = 0;
+  auto wedgeRecover = [&] {   // PianoDwc3's wedgeRecover: one recovery while the budget lasts, else given up
+    if (!g.recoveryAllowed()) {
+      g.recoveryGaveUp = true;
+      return false;
+    }
+    ++g.recoveryRow;
+    return g.recover(true, &waited);
+  };
+  for (unsigned i = 0; i <= G::kRecoveryTries; ++i) {
+    g.markWedged("a charger's data lines", i);
+    CHECK(wedgeRecover() == (i < G::kRecoveryTries));
+  }
+  CHECK(g.wedged() && g.recoveryGaveUp && h.softResets == G::kRecoveryTries);
+  h.detaches = 1;
+  h.portEmpty = true;
+  step(g);
+  h.portEmpty = false;
+  step(g);
+  CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp && h.softResets == G::kRecoveryTries + 1);
+  std::printf("controller recovery: given up on one partner, tried again after a detach\n");
+}
+
 // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state
 // machine (fsm): energy-e4's stale requests after a kept sleep, chg-fix1's lost SET_ADDRESS at a bus reset, a SETUP_PENDING data stage,
 // a bus reset in the middle of a transfer, a command that never completes (the recovery), a silent wedge.
@@ -1451,6 +1484,7 @@ int main(int argc, char **argv)
   hostRoleRefused();
   sleepCycle(argc < 2);
   portScenario(argc < 2);
+  recoveryAcrossDetach(argc < 2);
   wedgeScenarios(argc < 2);
   acmRxScenarios(argc < 2);
   goldenDescriptors();

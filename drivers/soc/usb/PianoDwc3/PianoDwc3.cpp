@@ -1723,11 +1723,12 @@ bool coldDecide(uint32_t sim)
 uint32_t gLastDsts = ~0u;
 
 // The controller recovery (Dwc3Gadget.h recover(), USB-WEDGE.md): at most kWedgeTries in a row (the reference's DWC3_ERR_RECOVERY_MAX),
-// the count reset once a host has configured the device again; then the core is left alone, as before. gWedgeSimAtMs: the test hook's
-// moment (piano-usb-wedge-sim).
-constexpr unsigned kWedgeTries = 3;
-unsigned gWedgeRow, gWedgeTotal;
-bool gWedgeGaveUp;
+// the count reset once a host has configured the device again or a USB-C detach ended the session (the gadget's budget, so followPort
+// gives it back); then the core is left alone, as before. gWedgeSimAtMs: the test hook's moment (piano-usb-wedge-sim).
+constexpr unsigned kWedgeTries = Gadget<KernelHal>::kRecoveryTries;
+unsigned &gWedgeRow = gGadget.recoveryRow;
+bool &gWedgeGaveUp = gGadget.recoveryGaveUp;
+unsigned gWedgeTotal;
 uint64_t gWedgeSimAtMs;
 
 // coldStart: UsbCold.h's c1..c5 first (power, stop, rails, repeater, M31 PHY), instead of trusting what the firmware left.
@@ -2276,7 +2277,7 @@ bool coldRestart(uint32_t sim, const char *why)
 bool wedgeRecover()
 {
   using namespace dwc3;
-  if (gWedgeRow >= kWedgeTries) {
+  if (!gGadget.recoveryAllowed()) {
     if (!gWedgeGaveUp) {
       gWedgeGaveUp = true;
       gHal.note("wedge: %u recoveries in a row without a host configuring the device: given up; the controller is left as it is (DSTS %08x "
