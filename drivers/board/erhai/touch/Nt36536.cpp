@@ -17,12 +17,12 @@
 // IRQ and recovery facts: linux-sm8750@91cf63eb6f80c6dec942f7bdc95cb6b031677387,
 // arch/arm64/boot/dts/qcom/sm8750-erhai.dts and drivers/input/touchscreen/nt36536.
 #include "../../../common/tlmm/Sm8750TlmmIrq.h"
+#include "../../../common/privilege/CallerPrivilege.h"
 #include <PianoDisplayFollow.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -746,8 +746,7 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
     if(dict && dict->getObject("ErhaiPenScan")){
         auto *enabled=OSDynamicCast(OSBoolean,dict->getObject("ErhaiPenScan"));
         if(!enabled || dict->getCount()!=1)return kIOReturnBadArgument;
-        if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess &&
-           IOUserClient::clientHasPrivilege(current_task(),"console")!=kIOReturnSuccess)return kIOReturnNotPrivileged;
+        if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
         __atomic_store_n(&penWanted,enabled->isTrue()?1u:0u,__ATOMIC_RELEASE);
         kickWorker();
         return kIOReturnSuccess;
@@ -756,9 +755,7 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
     if (!value) return IOService::setProperties(properties);
     auto *number = OSDynamicCast(OSNumber, value);
     if (!number || dict->getCount() != 1) return kIOReturnBadArgument;
-    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
-        IOUserClient::clientHasPrivilege(current_task(), "console") != kIOReturnSuccess)
-        return kIOReturnNotPrivileged;
+    if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
     return requestRotation(number->unsigned64BitValue());
 }
 

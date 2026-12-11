@@ -465,6 +465,11 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/charge.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-controls"
+paths = ["drivers/soc/power/", "drivers/common/privilege/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-reserve"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"
@@ -763,6 +768,11 @@ if [ -f "$FONT" ] && [ "$(sha256sum "$FONT" | awk '{print $1}')" = "$PIN_SHA" ] 
   python3 tools/gen-picker-assets.py --check
 fi
 '''
+
+[[test]]
+name = "caller-privilege"
+paths = ["drivers/common/privilege/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/privilege/tests/host drivers/common/privilege/tests/caller.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "boot-mailbox-inventory"

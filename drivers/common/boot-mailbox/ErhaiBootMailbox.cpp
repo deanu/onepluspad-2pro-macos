@@ -10,12 +10,12 @@
 //
 // Actions via IORegistryEntrySetCFProperties:
 //   - "request-next" = "macos" | "linux" | "android" | "menu" | "none"
-//     (kIOClientPrivilegeAdministrator or "console"): rejects OS targets not
+//     (root or the console user, CallerPrivilege.h): rejects OS targets not
 //     present in installed-os, writes the Stage 0 one-shot request to PMIC
 //     SDAM2 via serialized kernel SPMI helpers and clears the guard, or clears
 //     the one-shot request when given "none".
-//   - "clear-attempts" = true (kIOClientPrivilegeAdministrator or "console"
-//     for the LoginWindow/Aqua LaunchAgent, matching Nt36536.cpp): clears the
+//   - "clear-attempts" = true (root or the console user, for the
+//     LoginWindow/Aqua LaunchAgent): clears the
 //     SDAM2 attempt counters once macOS reaches the login window or desktop.
 //
 // Read-only IORegistry properties:
@@ -28,7 +28,6 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -37,6 +36,7 @@
 
 #include "../../../boot/stage0/handoff.h"
 #include "BootInventory.h"
+#include "../privilege/CallerPrivilege.h"
 
 extern "C" {
 int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
@@ -220,10 +220,7 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
     if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
     if (!fLock || fSdamPpid == 0 || fSdamOffset == 0) return kIOReturnNotReady;
 
-    const bool isAdmin =
-        IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
-    const bool isConsole =
-        isAdmin || IOUserClient::clientHasPrivilege(current_task(), "console") == kIOReturnSuccess;
+    const bool isConsole = callerPrivilege(current_task()) != CallerPrivilege::None;
 
     if (OSObject *reqObj = dict->getObject("request-next")) {
         if (!isConsole) return kIOReturnNotPrivileged;

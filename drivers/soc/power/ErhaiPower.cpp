@@ -8,6 +8,7 @@
 #include "PortEvents.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#include "ChargeControls.h"
 #include "PumpLink.h"
 #include "UsbcWake.h"
 #include <libkern/c++/OSData.h>
@@ -813,20 +814,17 @@ public:
         if (!dict) return kIOReturnBadArgument;
         OSObject *limitObj = dict->getObject("erhai-charge-limit");
         OSObject *suspendObj = dict->getObject("erhai-input-suspend");
-        if (!limitObj && !suspendObj) return kIOReturnBadArgument;
-        if (limitObj) {
-            OSNumber *n = OSDynamicCast(OSNumber, limitObj);
-            if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::kLimitMax ||
-                !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
-                return kIOReturnBadArgument;
-            __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
+        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
+        erhaipower::ControlRequest r;
+        r.limit = limitObj; r.limitNumber = limit; r.limitValue = limit ? limit->unsigned64BitValue() : 0;
+        r.suspend = suspendObj; r.suspendNumber = suspend; r.suspendValue = suspend ? suspend->unsigned64BitValue() : 0;
+        switch (erhaipower::judgeControls(r, callerPrivilege(current_task()))) {
+        case erhaipower::ControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
+        case erhaipower::ControlAnswer::BadArgument: return kIOReturnBadArgument;
+        case erhaipower::ControlAnswer::Apply: break;
         }
-        if (suspendObj) {
-            OSNumber *n = OSDynamicCast(OSNumber, suspendObj);
-            if (!n || n->unsigned64BitValue() > 1)
-                return kIOReturnBadArgument;
-            __atomic_store_n(&erhaipower::inputSuspend, n->unsigned32BitValue() != 0, __ATOMIC_RELAXED);
-        }
+        if (r.limit) __atomic_store_n(&erhaipower::chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
+        if (r.suspend) __atomic_store_n(&erhaipower::inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
         erhaipower::wakeWorker();
         return kIOReturnSuccess;
     }

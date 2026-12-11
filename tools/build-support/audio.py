@@ -115,6 +115,7 @@ def compiler_inputs(group=None):
         PROJECT / 'tools/xnu-tree',
         *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
         *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/privilege').glob('*.h')),
         PROJECT / 'drivers/common/network/include',
     ]
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
