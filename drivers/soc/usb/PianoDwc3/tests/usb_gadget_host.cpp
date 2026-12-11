@@ -159,6 +159,18 @@ struct FakeHal {
   }
   void netRxDone() { ++netDone; }
   void netLink(bool up, uint32_t bps) { linkUp = up; linkBps = bps; ++linkEvents; }
+  // The USB-C port as ErhaiPower publishes it (nothing known by default, as without UCSI) and the glue's VBUS/session override.
+  uint32_t detaches = 0;
+  bool portEmpty = false, overrideOn = true, awake = true;
+  unsigned overrideWrites = 0;
+  bool usbcEmpty(uint32_t *d) { *d = detaches; return portEmpty; }
+  bool sessionOverride(bool on)
+  {
+    if (!awake) return false;
+    overrideOn = on;
+    ++overrideWrites;
+    return true;
+  }
   void note(const char *fmt, ...)
   {
     if (quiet) return;
@@ -940,6 +952,7 @@ static void scenario(unsigned P, bool net, bool quiet)
     CHECK(c1.size() == 9 + 66 && uint8_t(c1[4]) == 2 && fnv(c1) == goldenConfig(1, true, 2));
   }
   CHECK(g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0);
+  CHECK(h.overrideWrites == 0);   // nothing known of the port (no UCSI): the override is the takeover's alone, as before
   std::printf("%u ports%s: %u events, %u setups, %u stalls, %llu bytes in, %llu out", P, net ? " + network" : "", g.stats.events,
               g.stats.setups, g.stats.stalls, (unsigned long long)g.stats.inBytes, (unsigned long long)g.stats.outBytes);
   if (net)
@@ -995,6 +1008,77 @@ static void sleepCycle(bool quiet)
   CHECK(g.configured() && g.stats.address == 6 && g.stats.resets == resets + 1);
   CHECK(g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0);
   std::printf("sleep cycle: disconnected, connected again, enumerated afresh\n");
+}
+
+// The USB-C port across a detach (followPort, Linux's dwc3-qcom role switch): a host that addressed the device and went quiet has
+// spent the reconnect budget; UCSI's detach clears the override with RUN_STOP left on and no soft reset, and gives the budget back;
+// the next attach, or nothing known, sets the override again; a detach and an attach between two passes still end the session.
+static void portScenario(bool quiet)
+{
+  FakeHal h;
+  h.quiet = quiet;
+  G g{};
+  g.bind(&h, 2, kProduct, 0, false);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  CHECK(g.init() && g.run(10));
+  auto quietHost = [&](uint16_t address) {
+    h.devEvent(DEVT_RESET);
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0x00, 5, address, 0, 0));
+  };
+  quietHost(5);
+  for (unsigned i = 0; i < 4; ++i) {
+    h.now += 11000000;
+    step(g);
+  }
+  CHECK(g.stats.reconnects == 3 && h.overrideWrites == 0);
+  const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
+  h.detaches = 1;
+  h.portEmpty = true;
+  step(g);
+  CHECK(!h.overrideOn && h.overrideWrites == 1);
+  CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.softResets == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);
+  h.devEvent(DEVT_DISCONNECT);   // the core sees the session end
+  step(g);
+  step(g);   // a refresh: the same word
+  CHECK(!g.configured() && h.overrideWrites == 1);
+  h.portEmpty = false;   // the Mac
+  step(g);
+  CHECK(h.overrideOn && h.overrideWrites == 2);
+  quietHost(6);
+  h.now += 11000000;
+  step(g);
+  CHECK(g.stats.reconnects == 1);   // the budget back: the watchdog reconnects again
+  h.devEvent(DEVT_RESET);
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0x00, 5, 7, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  CHECK(g.configured());
+  h.detaches = 2;   // a detach and an attach between two passes
+  step(g);
+  CHECK(h.overrideOn && h.overrideWrites == 4);
+  h.detaches = 3;
+  h.portEmpty = true;
+  step(g);
+  h.portEmpty = false;   // then UCSI gone: nothing known
+  step(g);
+  CHECK(h.overrideOn && h.overrideWrites == 6);
+  h.awake = false;   // a sleep's kept state: the detach waits for the wake
+  h.detaches = 4;
+  h.portEmpty = true;
+  step(g);
+  CHECK(h.overrideOn && h.overrideWrites == 6);
+  h.awake = true;
+  step(g);
+  CHECK(!h.overrideOn && h.overrideWrites == 7);
+  g.bind(&h, 2, kProduct, 0, false);   // a takeover sets the override; the detach it follows is not acted on again
+  h.overrideOn = true;
+  step(g);
+  CHECK(h.overrideOn && h.overrideWrites == 7);
+  std::printf("USB-C port: a detach ends the session with RUN_STOP left on, the next attach starts one with the reconnect budget back\n");
 }
 
 // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state
@@ -1366,6 +1450,7 @@ int main(int argc, char **argv)
   (void)argv;
   hostRoleRefused();
   sleepCycle(argc < 2);
+  portScenario(argc < 2);
   wedgeScenarios(argc < 2);
   acmRxScenarios(argc < 2);
   goldenDescriptors();

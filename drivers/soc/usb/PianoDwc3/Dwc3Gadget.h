@@ -17,6 +17,9 @@
 //   void rxData(unsigned port, const uint8_t *src, unsigned len);
 //   void lineState(unsigned port, uint16_t state);                  SET_CONTROL_LINE_STATE (bit 0 DTR, bit 1 RTS)
 //   void note(const char *fmt, ...);                                diagnostics
+//   bool usbcEmpty(uint32_t *detaches);                             the USB-C port as UCSI confirms it: the detaches so far, and
+//                                                                   whether it reads empty now (nothing known: 0, false)
+//   bool sessionOverride(bool on);                                  the glue's VBUS/session override; false: not written (asleep)
 // and for the network function (bind(..., net = true); never called without it):
 //   unsigned netTxNext(uint8_t *dst, unsigned room);                the next frame to the host into dst if it has at most room
 //                                                                   bytes (it stays queued otherwise); its length, 0 for none
@@ -93,6 +96,7 @@ public:
     wedgeInfo = 0;
     noProgress = 0;
     setupPending = false;
+    overrideCleared = false;   // the takeover sets the override after this
     fifoPlan = TxFifoPlan{};
     netStats = ncm::NetStats{};
     netStats.ntbInSize = ncm::kNtbMax;
@@ -314,6 +318,7 @@ public:
   // not configured the device: a snapshot every 2 s (at most 30 per bus reset). Nothing while wedged (the USB thread recovers).
   void tick()
   {
+    followPort();
     const uint64_t now = h->nowUs();
     if (!stats.connects || wedged_) return;
     if ((phase == kData || phase == kWaitStatus || phase == kStatus) && now - ep0Since > 1000000) {
@@ -353,6 +358,28 @@ public:
     stats = kept;
     stats.reconnects = reconnects;
     if (!ok || !run(50)) h->note("reconnect: the core did not restart (DSTS %08x)", h->rd(dwc3::DSTS));
+  }
+
+  // A detach UCSI confirmed ends the session as Linux's dwc3-qcom ends it when the role leaves device: the VBUS/session override
+  // cleared and RUN_STOP left as it is (dwc3_qcom_set_role_notifier), so the core sees the session end and the next attach is a new
+  // one; the reconnect watchdog starts over, its budget and its 10 s, so it does not act on the session that ended. A partner, or
+  // nothing known, sets the override again: the default, which every takeover sets (Linux: the role back to device, or run_stop's
+  // pre_run_stop). A write the Hal could not make (asleep) waits for a later pass.
+  void followPort()
+  {
+    uint32_t detaches = 0;
+    const bool empty = h->usbcEmpty(&detaches);
+    if (detaches != detachesSeen && h->sessionOverride(false)) {
+      h->note("USB-C detach %u (UCSI): VBUS/session override cleared, reconnect budget reset", detaches);
+      detachesSeen = detaches;
+      overrideCleared = true;
+      reconnects = 0;
+      lastSetupUs = h->nowUs();
+    }
+    if (overrideCleared && !empty && h->sessionOverride(true)) {
+      h->note("USB-C port in use or not known (UCSI): VBUS/session override set");
+      overrideCleared = false;
+    }
   }
 
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
@@ -476,6 +503,8 @@ private:
   uint64_t ep0Since, lastSnapshot;    // EP0's last progress; the last periodic snapshot
   uint64_t lastSetupUs;               // the last SETUP packet
   uint32_t snapshots, reconnects;
+  uint32_t detachesSeen = 0;          // followPort(): the USB-C detaches acted on
+  bool overrideCleared = false;       // followPort() cleared the override (a takeover sets it)
   bool wedged_ = false;               // markWedged(): no endpoint command until recover()
   const char *wedgeWhy = "";
   uint32_t wedgeInfo = 0;

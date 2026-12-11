@@ -321,10 +321,12 @@ def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('usb'))
-    # The host driver includes the upstream PianoPower and include headers of drivers/soc/power.
+    # The host driver includes the upstream PianoPower and include headers of drivers/soc/power, PianoDwc3 its UsbcWake.h.
     for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/soc/power/PianoPower', REPO / 'drivers/soc/power/include'):
         for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    path = REPO / 'drivers/soc/power/UsbcWake.h'
+    state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
 

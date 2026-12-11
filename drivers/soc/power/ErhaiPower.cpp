@@ -10,6 +10,7 @@
 #include "ChargeModel.h"
 #include "PumpLink.h"
 #include "UsbcWake.h"
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -636,6 +637,22 @@ static void feedPump(uint64_t now) {
     if (changed) wakePump();
 }
 
+// The port for PianoDwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
+// indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
+static void publishPresence() {
+    static uint32_t *word;
+    if (!word) {
+        const uint32_t unknown = 0;
+        OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+        if (!d) return;
+        word = static_cast<uint32_t *>(const_cast<void *>(d->getBytesNoCopy()));
+        IOService::publishResource(UsbcPresence::kResource, d);
+        d->release();
+    }
+    const PianoChargeContract &c = session.contract;
+    __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+}
+
 static void worker(void *, wait_result_t) {
     IOLockLock(runtime.lock);
     while (!runtime.registered) IOLockSleep(runtime.lock, &runtime.registered, THREAD_UNINT);
@@ -675,6 +692,7 @@ static void worker(void *, wait_result_t) {
         uint64_t now = uptimeMs();
         if (ready) pump(now);
         feedPump(now);
+        publishPresence();
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
         if (portEvents && runtime.epoch == session.epoch) {

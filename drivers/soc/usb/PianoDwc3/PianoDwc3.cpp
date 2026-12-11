@@ -78,6 +78,7 @@
 #include "BtRpmh.h"           // package/PianoBluetooth: one VRM transaction on apps DRV-2 (and PianoKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/PianoPower: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "../common/PianoIrq.h"
+#include "../../power/UsbcWake.h"   // ErhaiPower's USB-C presence word
 #include <PianoPowerContract.h>
 #include <PianoSpmi.h>   // the SPMI lock and the transactions every kext shares
 
@@ -286,6 +287,7 @@ UsbSleep gSleep;
 enum : uint32_t { kAskNone = 0, kAskOff = 1, kAskOn = 2 };
 uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
 bool qsWrite(uint32_t offset, uint32_t value);
+bool sessionValid(bool on);
 // The monitor's `usb cold [sim MASK]` for the USB thread (UsbCold.h): bit 31 pending, bits 4:0 the test hook's mask; due at gColdAskAtMs.
 volatile uint32_t gColdAsk;
 uint64_t gColdAskAtMs;
@@ -1004,6 +1006,24 @@ struct KernelHal {
       }
     }
   }
+  // ErhaiPower's word (UsbcPresence), on IOResources once its worker runs: until then, and without it, nothing is known.
+  bool usbcEmpty(uint32_t *detaches)
+  {
+    static const volatile uint32_t *word;
+    if (!word)
+      if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(erhaipower::UsbcPresence::kResource)))
+        if (d->getLength() == sizeof(uint32_t)) word = static_cast<const volatile uint32_t *>(d->getBytesNoCopy());
+    const uint32_t w = word ? __atomic_load_n(word, __ATOMIC_ACQUIRE) : 0;
+    *detaches = erhaipower::UsbcPresence::detaches(w);
+    return erhaipower::UsbcPresence::empty(w);
+  }
+  // Awake only: in a sleep's kept state the change waits for the wake's takeover to have set the override.
+  bool sessionOverride(bool on)
+  {
+    if (gSleep.state() != SleepState::awake) return false;
+    sessionValid(on);
+    return true;
+  }
   // The network function (piano-usb-net=1): PianoUsbNet.cpp's queues and link.
   unsigned netTxNext(uint8_t *dst, unsigned room) { return pianonet::txNext(dst, room); }
   unsigned netRxSpace() { return pianonet::rxSpace(); }
@@ -1387,15 +1407,19 @@ void selectUtmi()
   note("QSCRATCH general %08x: UTMI clock as PIPE clock", rd32(cfg));
 }
 
-// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano).
-bool sessionValid()
+// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). Set by the
+// takeover, cleared and set again as UCSI reports the port (Dwc3Gadget.h followPort), the bits and order of Linux's
+// dwc3_qcom_vbus_override_enable.
+bool sessionValid(bool on)
 {
   using namespace pianohw;
   const uintptr_t hs = gQs.va + kQsHsPhyCtrl, ss = gQs.va + kQsSsPhyCtrl;
-  const uint32_t hsWant = rd32(hs) | kQsUtmiOtgVbusValid | kQsSwSessvldSel, ssWant = rd32(ss) | kQsLane0PwrPresent;
+  const uint32_t hsBits = kQsUtmiOtgVbusValid | kQsSwSessvldSel;
+  const uint32_t hsWant = on ? rd32(hs) | hsBits : rd32(hs) & ~hsBits;
+  const uint32_t ssWant = on ? rd32(ss) | kQsLane0PwrPresent : rd32(ss) & ~kQsLane0PwrPresent;
   qsWrite(kQsSsPhyCtrl, ssWant);
   qsWrite(kQsHsPhyCtrl, hsWant);
-  note("QSCRATCH session: hs_phy %08x ss_phy %08x", rd32(hs), rd32(ss));
+  note("QSCRATCH session%s: hs_phy %08x ss_phy %08x", on ? "" : " off", rd32(hs), rd32(ss));
   return rd32(hs) == hsWant && rd32(ss) == ssWant;
 }
 
@@ -1813,7 +1837,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  if (!sessionValid()) note("QSCRATCH readback differs (continuing)");
+  if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
   stage(19, "takeover: run");
   // From here on the host may be enumerating: notes only through the note thread.
   if (!gGadget.run(50)) {

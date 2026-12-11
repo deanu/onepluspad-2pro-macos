@@ -646,6 +646,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/soc/usb/common/PianoIrq.h',
             'drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp',
             'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
+            'drivers/soc/power/UsbcWake.h',
         ):
             p = repo / rel
             orig = p.read_text()
