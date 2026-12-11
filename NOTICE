@@ -475,7 +475,11 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   the charger PPS handling of the same OnePlusOSS commit, Copyright (C)
   2020-2022 Oplus, GPL-2.0-only; its pump window recovery is based on
   Oosl's analysis and draft): the cell table, the entry walk, the 2:1
-  servo, full, tail and the exits.
+  servo, full, tail and the exits; and the PPS start, current ramp and
+  third-party hold of vendor/oplus/kernel/charger/v2/oplus_chg_pps.c in
+  OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
+  cc463675855afb8702a263f415330a240f5cd919 (Copyright (C) 2018-2024 Oplus,
+  GPL-2.0-only).
   drivers/soc/power/pump/PumpRegisters.h takes the SC8547A registers, device
   id and ADC scales from drivers/power/supply/sc8547a.c (Oplus) and the
   D+/D- switch registers from drivers/usb/typec/mux/wcd939x-usbss.c
