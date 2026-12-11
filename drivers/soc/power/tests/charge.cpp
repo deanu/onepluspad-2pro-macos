@@ -63,9 +63,10 @@ struct Sim {
         }
         wanted = m.pumpWant.session;
         f.pump.seen = m.pumpWant.sequence;
-        // A PPS session reports its first request and its targets once open.
+        // A PPS session reports its first request and its targets once open, and asks for the buck suspended.
         if (m.pumpWant.session && m.pumpWant.kind == PumpWant::Pps && !ppsOpen) {
             ppsOpen = true;
+            f.pump.needsBuckOff = true;
             unsigned target = m.pumpWant.ppsLimitMa < ppsCell ? m.pumpWant.ppsLimitMa : ppsCell;
             if (target > 4000) target = 4000;
             f.pump.ppsTargetMa = uint16_t(target); f.pump.ppsCellMa = ppsCell;
@@ -570,21 +571,21 @@ int main() {
         s.f.usb.vbusUV = 5000000; at = s.mark(); s.run(28000, 1000); assert(s.find(Qc, 9000, at) < 0);   // 30 s
         s.run(4000, 1000); assert(s.find(Qc, 9000, at) >= 0);
     }
-    { // PPS, 3 A source: at 5 V at once, the entry in its order, the request the firmware took for the
-      // session; the buck suspended and released on the session's word; its requests in order.
+    { // PPS, 3 A source: at 5 V at once, the entry in its order with the buck suspended before the first
+      // request, the request the firmware took for the session; its requests in order; the buck released on
+      // the session's word.
         Sim s; s.pps(3000); s.tick(1000);
         assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.m.supply.path == Supply::Pps);
         assert(s.m.pumpWant.ppsMinMv == 3300 && s.m.pumpWant.ppsMaxMv == 11000 && s.m.pumpWant.ppsLimitMa == 3000);
         assert(s.count(Pdo) == 0 && s.count(Icl) == 0);
         size_t at = s.mark(); s.tick(1000);
-        assert(s.seq(at, {{true, PpsEn, 1}, {true, PpsMv, 8400}, {true, PpsMa, 1000}, {true, Icl, 3000000},
+        assert(s.seq(at, {{true, PpsEn, 1}, {true, Icl, 0}, {true, PpsMv, 8400}, {true, PpsMa, 1000},
                           {true, FastAllow, 1}, {true, ChgEn, 1}, {true, Fcc, 6000000}, {true, CpInit, 1}, {true, Mos, 1}}));
         assert(s.m.pumpWant.ppsEntered && s.m.pumpWant.ppsMv == 8400 && s.m.pumpWant.ppsMa == 1000 && !s.m.pumpWant.ppsRefused);
+        assert(s.m.supply.suspended && s.count(Icl) == 1);
+        s.f.pump.buckReady = true;
         at = s.mark(); s.f.pump.ppsWantMv = 8800; s.f.pump.ppsWantMa = 2000; s.tick(1000);
         assert(s.seq(at, {{true, PpsMv, 8800}, {true, PpsMa, 2000}}) && s.mark() == at + 2 && s.m.pumpWant.ppsMa == 2000);
-        at = s.mark(); s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 300; s.tick(1000);
-        assert(s.seq(at, {{true, Icl, 0}}) && s.m.pumpWant.buckSampled && s.m.pumpWant.buckUA == 300 && s.m.supply.suspended);
-        s.f.pump.buckReady = true; s.tick(1000);
         at = s.mark(); s.f.pump.needsBuckOff = s.f.pump.buckReady = false; s.tick(1000);
         assert(s.seq(at, {{true, Icl, 0xffffffffu}}) && !s.m.supply.suspended && s.m.pumpWant.session);
         // Outside the APDO or above the source's limit: never written, refused.
@@ -597,10 +598,9 @@ int main() {
         s.run(2000, 1000); assert(s.seq(at + 1, {{true, PpsMv, 9000}, {true, PpsMa, 2500}}) && !s.m.pumpWant.ppsRefused);
         assert(s.m.supply.reason == Supply::InUse && s.m.rising(s.f));
     }
-    { // PPS, 5 A source: the limit is the APDO's 5 A, then the grant once read; the entry's input
-      // limit is 3 A at most.
+    { // PPS, 5 A source: the limit is the APDO's 5 A, then the grant once read.
         Sim s; s.pps(5000); s.tick(1000); s.tick(1000);
-        assert(s.m.pumpWant.ppsLimitMa == 5000 && s.find(Icl, 3000000) >= 0 && s.find(PpsMa, 1000) >= 0);
+        assert(s.m.pumpWant.ppsLimitMa == 5000 && s.find(Icl, 0) >= 0 && s.find(PpsMa, 1000) >= 0);
         assert(s.f.pump.ppsTargetMa == 4000);
         s.f.usb.ppsMaxKnown = true; s.f.usb.ppsMaxMa = 4500; s.tick(1000);
         assert(s.m.pumpWant.ppsLimitMa == 4500);
@@ -637,12 +637,12 @@ int main() {
       // revert follows; exhausted keeps PPS off until the session clears it; a withdrawn PPS session
       // that never reports closed holds the input for 7 s.
         Sim s; s.pps(3000); s.tick(1000); s.reject = FastAllow; size_t at = s.mark(); s.tick(1000);
-        assert(s.seq(at, {{true, PpsEn, 1}, {true, PpsMv, 8400}, {true, PpsMa, 1000}, {true, Icl, 3000000}, {true, FastAllow, 1}}));
+        assert(s.seq(at, {{true, PpsEn, 1}, {true, Icl, 0}, {true, PpsMv, 8400}, {true, PpsMa, 1000}, {true, FastAllow, 1}}));
         assert(!s.m.pumpWant.session && s.find(PpsEn, 0, at) > 0 && s.m.supply.ppsDirty);   // FastAllow 0 refused too
         const size_t revert = s.mark(); s.reject = -1; s.run(3000, 1000); assert(s.mark() == revert);
         s.tick(1000);                                                   // the revert again after the lever retry
         assert(s.find(PpsEn, 0, revert) >= 0 && s.find(Pdo, 9000, revert) > s.find(Icl, 0xffffffffu, revert));
-        Sim r; r.pps(3000); r.tick(1000); r.results = {0, 7}; r.tick(1000);
+        Sim r; r.pps(3000); r.tick(1000); r.results = {0, 0, 7}; r.tick(1000);
         assert(r.m.pumpWant.session && r.m.pumpWant.ppsRefused && !r.m.pumpWant.ppsEntered);
         Sim e; e.pps(3000); e.f.pump.exhausted = true; e.tick(1000);
         assert(!e.m.pumpWant.session && e.m.supply.path == Supply::Fixed9);
