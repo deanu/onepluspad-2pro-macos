@@ -357,7 +357,7 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
     }
     for (unsigned l = 0; l < 2; ++l) s.byteDiv[l] = io.rd(kDispCc + kCcByteDiv[l]);
   }
-  if (depth >= kMdssDepth) {
+  if (depth >= kLink) {
     if (!readCcPlls(io, s)) return *why = "the MDP or AHB source selects no parent dispcc-sm8750 gives it", false;
     for (unsigned p = 0; p < 2; ++p) {
       if (!(s.ccUse & (1u << p))) continue;
@@ -400,6 +400,7 @@ struct Report {
     uint16_t off;
     uint32_t was, now;
   };
+  bool mdssRebuilt = false;
   bool dsiChecked = false;
   uint32_t tpgFound[2] = {};
   unsigned resetDiffer[2] = {}, resets = 0;
@@ -917,9 +918,16 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
     Run<Io> run(io, s, r);
     if (!s.valid || depth > s.depth) run.fail("no capture of that depth");
     else if (depth == kHosts) run.hostsBack();
-    else if ((depth < kMdssDepth || run.mdssOn()) && (depth < kLink || run.linkOn())) {
-      if (depth == kPanel) run.resetHosts();
-      if (run.panelOn() && depth >= kMdssDepth) run.dpuOn();
+    else {
+      // Depth 2 left MDSS on at sleep entry, but CX can independently drop its GDSC.
+      const bool rebuildMdss = depth >= kMdssDepth || (depth >= kLink && !(io.rd(kDispCc + kCcGdscCfg) & kGdscCfgUp));
+      if (!rebuildMdss || run.mdssOn()) {
+        r.mdssRebuilt = rebuildMdss;
+        if (depth < kLink || run.linkOn()) {
+          if (depth == kPanel) run.resetHosts();
+          if (run.panelOn() && rebuildMdss) run.dpuOn();
+        }
+      }
     }
   }
   return r;
@@ -929,7 +937,7 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
 template <class Io>
 void interruptsOn(Io &io, const Snapshot &s)
 {
-  if (!s.valid || s.depth < kMdssDepth) return;
+  if (!s.valid || s.depth < kLink) return;
   io.wr(kMdp + kTopIntr2En, s.intr2En);
   io.wr(kMdp + kTopIntrEn, s.intrEn);
 }

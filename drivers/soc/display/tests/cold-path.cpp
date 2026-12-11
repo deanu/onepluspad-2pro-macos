@@ -438,15 +438,16 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
+static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLink = false)
 {
   Model m;
   const Boot b = boot(m, ahbCfg);
   const bool pll1 = ahbCfg != kAhbOnXo;
+  const bool lostMdss = depth >= kMdssDepth || collapseAtLink;
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
-  if (depth >= kMdssDepth) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
+  if (lostMdss) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
   const Report off = powerOff(m, s);
   CHECK(off.ok && off.reached == depth && !off.refused);
   CHECK(!m.vddioOn);
@@ -455,6 +456,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   if (depth >= kMdssDepth) {
     CHECK(!m.gdscOn() && m.get(kDispCc + kCcPll[0] + kPllOpmode) == 0 && !(m.get(kDispCc + kCcPll[1] + kPllMode) & kPllOutctrl));
     CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
+  }
+  if (lostMdss) {
     m.mmcx = false;
     m.collapseMmcx();
     m.mmcx = true;   // the caller's completed ACTIVE vote
@@ -464,7 +467,11 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   const size_t first = m.events.size();
   const Report on = powerOn(m, s, depth);
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
-  interruptsOn(m, s);
+  CHECK(on.mdssRebuilt == lostMdss);
+  if (depth == kLink && !collapseAtLink)
+    CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) == 0 &&
+          m.storesIn(kMdp + kCtlBase + kCtlTop, kMdp + kCtlBase + kCtlTop + 4) == 0);
+  if (on.mdssRebuilt) interruptsOn(m, s);
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
   CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
   CHECK(differences(m, b, true) == 0);
@@ -480,8 +487,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
   if (depth >= kLink) {
-    CHECK(on.dsiChecked && on.tpgFound[0] == (depth >= kMdssDepth ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
-    const unsigned reset = depth >= kMdssDepth ? 3u : 0u;
+    CHECK(on.dsiChecked && on.tpgFound[0] == (lostMdss ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
+    const unsigned reset = lostMdss ? 3u : 0u;
     CHECK(on.resetDiffer[0] == reset && on.resetDiffer[1] == reset && on.resets == 2 * reset);
     if (reset) CHECK(on.reset[0].off == 0x040 && on.reset[0].was == 0x06100006u && on.reset[0].now == 0x06100008u);
     CHECK(on.dsiDiffer[0] == 0 && on.dsiDiffer[1] == 0 && on.diffs == 0);
@@ -494,7 +501,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   } else {
     CHECK(!on.dsiChecked);
   }
-  if (depth >= kMdssDepth) {
+  if (lostMdss) {
     CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
     // An unused PLL is neither stopped nor rebuilt.
     if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
@@ -594,7 +601,8 @@ static void refusals()
     m.reg[kDispCc + kCcPll[0] + kPllOpmode] = 0;
     CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is not running and locked");
     CHECK(s.ccRefused == 0 && s.ccRead && s.ccOpmode[0] == 0 && s.ccMode[0] == (kPllLockDet | kPllResetN | 2u | kPllOutctrl));
-    CHECK(capture(m, kLink, s, &why));   // the link alone does not need it
+    CHECK(!capture(m, kLink, s, &why));   // depth 2 must be ready for an independent CX collapse
+    CHECK(capture(m, kPanel, s, &why));
   }
   {
     Model m;
@@ -622,6 +630,7 @@ int main()
   packets();
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
+  cycle(kLink, kAhbOnXo, true);   // depth 2 leaves MDSS on, but CX independently drops its power domain
   cycle(kMdssDepth, kAhbOnPll1);
   pllFails();
   offFailsUndo();
