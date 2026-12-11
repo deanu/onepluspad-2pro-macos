@@ -706,8 +706,8 @@ static void sharedConnector() {
   v=pianousbhost::portView(w); CHECK(v.vbus==1 && v.role.role==Role::host);
   pianousbhost::ControllerLoan loan;
   CHECK(loan.begin(200,60000,true)); loan.started();
-  CHECK(loan.end(60199,false,false,false,false)==pianousbhost::LoanEnd::none);
-  CHECK(loan.end(60200,false,false,false,false)==pianousbhost::LoanEnd::timeout);
+  CHECK(loan.end(60199,false,false,false)==pianousbhost::LoanEnd::none);
+  CHECK(loan.end(60200,false,false,false)==pianousbhost::LoanEnd::timeout);
   put32(s.status,0); CHECK(pianousbhost::observePort(w,s,300));
   v=pianousbhost::portView(w); CHECK(v.known && !v.connected && !v.orientationKnown);
   put32(s.status,0x202d5804); s.ucsi_version=0x200; s.status_bytes=11;

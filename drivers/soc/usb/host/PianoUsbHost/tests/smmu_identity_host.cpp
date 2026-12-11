@@ -83,16 +83,16 @@ int main(){
   }
   { // No peripheral/no notifications: deadline still returns exactly once.
     ControllerLoan l;CHECK(!l.begin(100,0,true));CHECK(l.begin(100,60000,true));l.started();
-    CHECK(l.end(60099,false,false,false,false)==LoanEnd::none);
-    CHECK(l.end(60100,false,false,false,false)==LoanEnd::timeout);
+    CHECK(l.end(60099,false,false,false)==LoanEnd::none);
+    CHECK(l.end(60100,false,false,false)==LoanEnd::timeout);
     CHECK(l.returning()&&!l.returning());l.returned(true,true,true);
     CHECK(l.phase==LoanPhase::device&&!l.begin(60101,100,true));l.disconnected();CHECK(l.begin(60102,100,true));
   }
-  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,false,true,true,false)==LoanEnd::relay);}
-  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,true,false,false,false)==LoanEnd::unplug);}
-  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,true,true,false,false)==LoanEnd::role);}
-  {ControllerLoan l;l.begin(1,10000,true);l.started();CHECK(l.end(2,false,false,false,true)==LoanEnd::none);
-    CHECK(l.end(3,false,false,false,false)==LoanEnd::unplug);l.returning();l.returned(false,true,true);CHECK(l.phase==LoanPhase::held);}
+  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,true,true,false)==LoanEnd::none);}
+  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,false,false,false)==LoanEnd::unplug);}
+  {ControllerLoan l;l.begin(1,10000,false);l.started();CHECK(l.end(2,true,false,false)==LoanEnd::role);}
+  {ControllerLoan l;l.begin(1,10000,true);l.started();CHECK(l.end(2,false,false,true)==LoanEnd::none);
+    CHECK(l.end(3,false,false,false)==LoanEnd::unplug);l.returning();l.returned(false,true,true);CHECK(l.phase==LoanPhase::held);}
   // A required field mismatch in any programmed word refuses routing.
   for(unsigned field=0;field<12;++field) {
     Model m;auto p=planSmmuIdentity(0x40,0x100000,m.rd());IdentityTxn tx;

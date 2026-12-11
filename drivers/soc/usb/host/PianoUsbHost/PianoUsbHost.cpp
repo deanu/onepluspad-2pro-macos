@@ -1917,6 +1917,7 @@ void portManager(IOService *self)
   rs.debounceMs = gArgs.debounce;
   PortWitnesses w;
   PortView v;
+  PortSession session;
   bool ready = false;
   uint32_t panLogged = 0;
   uint8_t lastPan[3] = {0xff, 0xff, 0xff};
@@ -1981,20 +1982,29 @@ void portManager(IOService *self)
         strlcpy(lastLine, line, sizeof lastLine);
       }
     }
+    // The switch and the loan act on the session's view (PortSession): a status in flight leaves it, a confirmed detach ends the
+    // connection.
+    uint32_t presence = 0;
+    const bool published = ucsiOn && erhaipower::UsbcPresence::read(&presence);
+    const bool detached = session.follow(ready, v, published ? &presence : nullptr);
+    if (detached) {
+      rs.detached(now);
+      note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
+    }
+    const bool connected = session.connected && !detached;
     // A diagnostic request is allowed once only after CDC + ssh baseline;
     // it does not claim to have negotiated VBUS or a Type-C host partner.
     bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
-    const bool hostWitness = hostGate(ready, v);
-    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, v.connected, now);
-    if (!v.connected && !diagnostic) gLoan.disconnected();
+    SwitchAction a = rs.step(session.host ? Role::host : Role::device, connected, now);
     if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
     bool present = false;
+    LoanEnd ended = LoanEnd::none;
     if (gLive.active) {
       for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
-      const LoanEnd reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present);
-      if (reason != LoanEnd::none) {
-        gLoanEndReason = loanEndName(reason);
+      ended = gLoan.end(nowMs(), connected, session.host, present);
+      if (ended != LoanEnd::none) {
+        gLoanEndReason = loanEndName(ended);
         note("usb-a2b loan END reason %s present %u", gLoanEndReason, present);
         a = SwitchAction::toDevice;
       } else if (gLoan.diagnostic) a = SwitchAction::none;
@@ -2035,10 +2045,11 @@ void portManager(IOService *self)
       gLoan.returned(stopped, stopped, reclaimed);
       if (reclaimed) gTrace.end();
       rs.done(a, reclaimed);
-      rs.failedThisConnection = true; // no re-entry on the same cable after expiry
+      if (loanEndBars(ended)) rs.failedThisConnection = true; // not again until the partner goes away
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
     }
+    if (!connected && !diagnostic) gLoan.disconnected();   // after a return: a detach's own pass frees the next connection
     if (gLive.active && nowMs() >= gLive.nextPoll) {
       livePoll(gLive);
       gLive.nextPoll = nowMs() + gArgs.period;

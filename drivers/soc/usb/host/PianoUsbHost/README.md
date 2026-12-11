@@ -34,7 +34,7 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | `PianoUsbHost.cpp` | the IOService on IOPlatformExpertDevice; the survey thread, its log lines, the watch, the `piano-usbhost-survey` property; levels 3 and 4 (the relay client, the port manager's loop, the properties, the live host session and PianoDwc3's hand-off); levels 5 and 6 (KernelHal, DMA region, SMMU route, `PianoUsbHostNub` and its interrupt, the Apple-stack watch, `piano-usbhost-host`) |
 | `Ucsi.h` | portable: UCSI's framing on GLINK, the mailbox, CCI, the commands, GET_CAPABILITY / CONNECTOR_CAPABILITY / CONNECTOR_STATUS / ERROR_STATUS, the supported-notifications rule, the port notification |
 | `UcsiClient.h` | portable: the UCSI client (init, commands with their acknowledgements, connector changes, the poll fallback, failures and retries, SET_UOR as a test switch) |
-| `PortRole.h` | portable: the port's witnesses together (role, power direction, orientation) and the role switch (debounce, device at once, no retry after a failure) |
+| `PortRole.h` | portable: the port's witnesses together (role, power direction, orientation), the session's view of the port (the committed status, ErhaiPower's detach count) and the role switch (debounce, device at once, no retry after a failure) |
 | `UsbHostSurvey.h` | portable: what level 1 loads and under which gate (no store in the file), the decoders (DWC3, xHCI, QMP, PMIC Type-C), the orientation witnesses, the role policy |
 | `XhciHost.h` | portable: the host switch and back, the xHCI probe (reset, rings, run, No-Op, ports, stop), every store through a Hal |
 | `SmmuIdentity.h` | portable: stream 0x40 through an identity-mapped write-back stage 1 context bank (after QcomDwc3) |
@@ -60,8 +60,10 @@ the 36-bit WB identity table pinned across both roles. The borrower checks the
 route, ASID, bank and valid faults before lending. Required SCTLR bits are 0x27;
 ASIDPNE and observed TCR2 TBI readback are reported without false rejection.
 
-The loan budget starts before the host switch. Unplug, role loss, relay loss or
-deadline ends it; the same connection cannot re-enter after expiry. Device halt,
+The loan budget starts before the host switch. A detach UCSI confirmed, a
+committed status whose partner is no UFP, or the deadline ends it; after a role
+loss or expiry the same connection cannot re-enter, after a detach the next
+connection can. Device halt,
 Apple stop, xHCI reset, device role and gadget reclaim must each be confirmed.
 An unconfirmed stop pins DMA/controller ownership for the image's boot guard.
 The gadget then enumerates CDC and its network function afresh and replays its
@@ -90,8 +92,12 @@ With `piano-power-policy=1`, PianoPower alone drives the UCSI mailbox.
 PianoUsbHost reads its locked connector snapshot through the USB-C relay;
 it never attaches a command client or sends reset/ACK/SET_UOR in this profile.
 The snapshot preserves the accepted status layout (including UCSI 2.x
-orientation) and expires independently of publisher progress. Pending
-notifications, link loss and observer failure revoke the role witness.
+orientation) and expires independently of publisher progress. Host mode is
+entered on a fresh snapshot only. The session then follows the last committed
+status: a pending notification, link loss or an expired snapshot leaves it
+standing, as Linux keeps the USB role until the next connector status
+(`ucsi.c`), and the detach count ErhaiPower publishes on IOResources
+(`ErhaiUsbcPresence`) ends the connection at each detach UCSI confirmed.
 The diagnostic loan waits for a fresh snapshot, but does not claim a VBUS
 source or request a role swap. The A2 class is checked before releasing CDC.
 

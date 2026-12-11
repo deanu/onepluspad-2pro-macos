@@ -4,7 +4,7 @@
 #include <stdint.h>
 namespace pianousbhost {
 enum class LoanPhase:uint8_t { idle, starting, host, returning, device, held };
-enum class LoanEnd:uint8_t { none, timeout, unplug, role, relay, failure };
+enum class LoanEnd:uint8_t { none, timeout, unplug, role, failure };
 struct ControllerLoan {
   LoanPhase phase=LoanPhase::idle;
   uint64_t deadline=0;
@@ -14,10 +14,10 @@ struct ControllerLoan {
     diagnostic=test;deadline=test ? now+budgetMs : 0;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
   }
   void started() {if(phase==LoanPhase::starting)phase=LoanPhase::host;}
-  LoanEnd end(uint64_t now,bool relay,bool connected,bool hostRole,bool devicePresent) {
+  // connected and hostRole: the port as the session holds it (PortRole.h PortSession), which a status in flight leaves standing.
+  LoanEnd end(uint64_t now,bool connected,bool hostRole,bool devicePresent) {
     if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return LoanEnd::none;
     if(deadline && now>=deadline)return LoanEnd::timeout;
-    if(!relay && !diagnostic)return LoanEnd::relay;
     if(diagnostic) {if(devicePresent)sawDevice=true;return sawDevice&&!devicePresent?LoanEnd::unplug:LoanEnd::none;}
     if(!connected)return LoanEnd::unplug;
     if(!hostRole)return LoanEnd::role;
@@ -34,6 +34,9 @@ struct ControllerLoan {
 };
 inline const char *loanEndName(LoanEnd e) {
   switch(e) {case LoanEnd::timeout:return "deadline";case LoanEnd::unplug:return "unplug";
-    case LoanEnd::role:return "role";case LoanEnd::relay:return "relay";case LoanEnd::failure:return "failure";default:return "none";}
+    case LoanEnd::role:return "role";case LoanEnd::failure:return "failure";default:return "none";}
 }
+// Whether a loan's end bars its connection from another loan until the partner goes away (RoleSwitch::failedThisConnection): an
+// unplug is the partner gone, the next connection a new one.
+inline bool loanEndBars(LoanEnd e) { return e != LoanEnd::unplug; }
 } // namespace pianousbhost

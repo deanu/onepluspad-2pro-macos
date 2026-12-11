@@ -11,10 +11,13 @@
 //              On: host once the decision has read host for the debounce (1 s: a dock's data-role swap settles first), device at
 //              once when it reads anything else (an unplug gives the port back to the debug cable without delay); a failed host
 //              attempt is not repeated until the partner goes away.
+//   session    what the switch acts on (PortSession): the committed status, held while a status is in flight; a detach UCSI
+//              confirmed ends the connection.
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
 #include "../include/PianoUsbcContract.h"
+#include "../../../power/UsbcWake.h"   // ErhaiPower's USB-C presence word
 
 namespace pianousbhost {
 
@@ -97,6 +100,36 @@ inline bool hostGate(bool fresh, const PortView &v)
   return fresh && v.known && v.connected && v.role.role == Role::host && v.vbus >= 0;
 }
 
+// ------------------------------------------------------------------------------------------------------------ the session
+// The port as the host session follows it. Linux sets the USB role only from a connector status read after a connector change
+// (ucsi.c ucsi_handle_connector_change -> ucsi_partner_change) or at UCSI's registration (ucsi_init); a command's completion, a
+// failed read and the PPM going away (ucsi_unregister) leave the role as it is. So a fresh snapshot replaces the committed view and
+// one that is not fresh (a notification pending, the link down or quarantined) leaves it standing. ErhaiPower's presence word
+// (UsbcWake.h) counts the detaches UCSI confirmed: a change ends the connection, also when no pass saw the port empty (plugged in
+// again within one status read, or while UCSI was away).
+struct PortSession {
+  bool host = false;                 // the committed view's host witness (hostGate)
+  bool connected = false;            // and whether a partner is in
+  bool counted = false;              // the presence word was read
+  uint32_t detaches = 0;             // its detach count then
+
+  // One pass: the snapshot's freshness, its view and the presence word as read (UsbcPresence::read; nullptr: not published yet).
+  // Whether a detach came since the last pass.
+  bool follow(bool fresh, const PortView &v, const uint32_t *presence)
+  {
+    if (fresh) {
+      host = hostGate(true, v);
+      connected = v.connected;
+    }
+    if (!presence) return false;
+    const uint32_t n = erhaipower::UsbcPresence::detaches(*presence);
+    const bool detached = counted && n != detaches;
+    counted = true;
+    detaches = n;
+    return detached;
+  }
+};
+
 // ------------------------------------------------------------------------------------------------------------ the switch
 enum class SwitchAction : uint8_t { none, toHost, toDevice };
 inline const char *actionName(SwitchAction a)
@@ -148,6 +181,13 @@ struct RoleSwitch {
       toDevice++;
       if (!ok) failures++;
     }
+  }
+  // A detach UCSI confirmed: the next connection starts clean, and a host decision standing at once (a partner plugged in again
+  // within one status read) waits its own debounce.
+  void detached(uint64_t now)
+  {
+    failedThisConnection = false;
+    wantedSince = now;
   }
   // The device side is not ready to hand over yet: ask again later.
   void defer(uint64_t until)
