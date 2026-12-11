@@ -2826,6 +2826,9 @@ void linkNote(void *, int step, const char *what)
   deferPhase();
 }
 
+// Every list published (piano_wifi_scan_done): the front end tells airportd its scan cache changed when this moves.
+uint32_t gScanPublished;
+
 // The scan's result in the registry: one entry per network, and a line for the log. The addresses are published whole (the
 // macOS side needs them to join later) and masked in the log unless piano-wifi-bssid=1 (docs/drivers/wifi.md section 11).
 void publishScan(IOService *owner, const ScanList &list, bool full)
@@ -2884,6 +2887,7 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
   }
   owner->setProperty("piano-wifi-scan", array);
   array->release();
+  __atomic_add_fetch(&gScanPublished, 1u, __ATOMIC_RELEASE);
   char line[200];
   snprintf(line, sizeof line, "%u network(s), %u frame(s) (%u beacon, %u probe), %u ignored, %u dropped", list.count,
            list.frames, list.beacons, list.probes, list.ignored, list.dropped);
@@ -3947,6 +3951,9 @@ uint64_t gBgScanAt, gBgScanNext;
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
 constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRounds = 2;
+// Beside an association the channel is left only once the port has been open this long (the handshake's and DHCP's frames
+// first: review of today's merges, #1); the menu's live scans wait for the same.
+constexpr uint32_t kBgScanAfterOpenMs = 10000;
 bool gBgScanIdle, gBgSuspectSet;
 uint8_t gBgSuspect[6];
 uint64_t gBgScanQuickUntil;
@@ -3962,18 +3969,11 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
-// The menu's scans for a name (WifiNameScan.h, PianoWifiNamedScanV1): PianoWifi80211's ask (piano_wifi_scan_name), under
-// gProfileLock — its serial, the name, the serial the radio's thread took and the one it answered, with the result. One ask at
-// a time: a newer one replaces an older one (whose caller then answers from the list). gNameScan is the radio thread's.
-struct NameAsk {
-  uint32_t serial = 0, taken = 0, answered = 0, ssidLength = 0;
-  int result = 0;
-  uint8_t ssid[kSsidMax] = {};
-};
-NameAsk gNameAsk;
-uint32_t gNameSerial;
+// The menu's live scans (WifiNameScan.h, PianoWifiLiveScanV1): PianoWifi80211's asks (piano_wifi_scan) under gProfileLock;
+// gNameScan, the scan for names, is the radio thread's.
+LiveAsks gLive;
 NameScan gNameScan;
-uint32_t gNameServing;            // the serial gNameScan runs for
+uint32_t gNameServing;            // the ask gNameScan runs for
 uint64_t gNameScanAt;
 uint32_t gNameProbesBefore;       // the list's probe answers when it began (the log: how many its scans brought)
 
@@ -3983,14 +3983,16 @@ bool nameScanEventHook(uint32_t id, const uint8_t *payload, uint32_t length)
   return id == uint32_t(kWmiEvtScan) && wmiParseScanEvent(ev, payload, length) && nameScanEvent(gNameScan, ev);
 }
 
-void nameAnswer(uint32_t serial, int result)
+// The asks a scan's end (or a stop) ends, under gProfileLock; `end` is one of WifiNameScan.h's. Returns the serial ended (0:
+// nothing new).
+template <class End>
+uint32_t liveEnd(End end)
 {
+  if (!gProfileLock) return 0;
   IOLockLock(gProfileLock);
-  if (gNameAsk.serial == serial) {
-    gNameAsk.answered = serial;
-    gNameAsk.result = result;
-  }
+  const uint32_t ended = end(gLive);
   IOLockUnlock(gProfileLock);
+  return ended;
 }
 
 // Boot 10r counted the access point's block-ack action frames (category 3); boot 10s answers them (WifiBa.h, piano-wifi-rxba):
@@ -4438,39 +4440,29 @@ extern "C" int piano_wifi_set_country(const char *alpha2)
   return ETIMEDOUT;
 }
 
-// A SCAN_REQ of the front end's that names a network its list does not name, in the requester's thread: the radio's thread runs
-// the scans for the name (nameScanTurn) and this returns once they ended and the list with their answers is published (0), or
-// EIO when none of them ran, ENXIO when the radio is not up or goes down, ECANCELED when a newer ask, a stop or a join took its
-// place, ETIMEDOUT past the radio's own worst case: a background scan's end, then both scans with their deadlines. An ask not
-// taken yet is withdrawn; one taken runs on and its answer is dropped.
-extern "C" int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length)
+// The front end's live scans (WifiAssocSnapshot.h): asked here and returned at once; the radio's thread runs them (liveScanTurn)
+// and the front end, polling piano_wifi_scan_done, reports each scan's end to airportd.
+extern "C" int piano_wifi_scan(const uint8_t (*names)[32], const uint8_t *lengths, uint32_t count, uint32_t *serial)
 {
-  if (!ssid || !length || length > kSsidMax) return EINVAL;
+  if (!serial || count > kScanNamesMax || (count && (!names || !lengths))) return EINVAL;
+  for (uint32_t k = 0; k < count; ++k)
+    if (!lengths[k] || lengths[k] > kSsidMax) return EINVAL;
   if (!gProfileLock || !piano_wifi_assoc_radio_usable()) return ENXIO;
   IOLockLock(gProfileLock);
-  uint32_t serial = ++gNameSerial;
-  if (!serial) serial = ++gNameSerial;
-  gNameAsk.serial = serial;
-  gNameAsk.ssidLength = length;
-  for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = i < length ? ssid[i] : 0;
+  *serial = liveAskAdd(gLive, names, lengths, count);
   IOLockUnlock(gProfileLock);
-  // bgScanTurn's deadline for a scan (scanWaitMs + 3000), then nameScanRun's two (scanWaitMs each): the radio answers by then
-  const uint64_t until = nowMs() + 3ull * (gArgs.scanWaitMs + 3000);
-  for (;;) {
-    IOSleep(20);   // the period of level 7's idle loop, which takes the ask; piano_wifi_set_country waits by the same step
-    const bool usable = piano_wifi_assoc_radio_usable() != 0, late = nowMs() >= until;
-    IOLockLock(gProfileLock);
-    const bool mine = gNameAsk.serial == serial, answered = mine && gNameAsk.answered == serial;
-    const int result = answered ? gNameAsk.result : !mine ? ECANCELED : !usable ? ENXIO : ETIMEDOUT;
-    const bool over = answered || !mine || !usable || late;
-    if (over && mine) {   // the name does not stay
-      gNameAsk.serial = 0;
-      gNameAsk.ssidLength = 0;
-      for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = 0;
-    }
-    IOLockUnlock(gProfileLock);
-    if (over) return result;
-  }
+  return 0;
+}
+
+extern "C" uint32_t piano_wifi_scan_done(int *result, uint32_t *published)
+{
+  if (published) *published = __atomic_load_n(&gScanPublished, __ATOMIC_ACQUIRE);
+  if (!gProfileLock) return 0;
+  IOLockLock(gProfileLock);
+  const uint32_t serial = gLive.answered;
+  if (result) *result = gLive.result;
+  IOLockUnlock(gProfileLock);
+  return serial;
 }
 
 // Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
@@ -5215,7 +5207,6 @@ void level8Follow(uint64_t now)
     deferPhase();
   }
   if (up && gSta.authorized && (!request.nativeOwner || result == 1) && !gL8.linkUpTold) {
-    if (gBgScan == kBgScanNone && (gPass.fast || gArgs.bgScanS)) gBgScan = kBgScanArmed;
     gL8.linkUpTold = true;
     gL8.authorizedAt = now;
     gL8.disconnectGraceUntil = 0;
@@ -5600,6 +5591,13 @@ __attribute__((noinline)) void restartTurn(IOService *owner, uint64_t now, uint6
   }
 }
 
+// The background scan's end: the menu's live scans riding it end with it (WifiNameScan.h liveAskBgEnded).
+void liveBgEnded(bool ran)
+{
+  const uint32_t ended = liveEnd([&](LiveAsks &a) { return liveAskBgEnded(a, ran); });
+  if (ended) note("level 7: PianoWifiLiveScanV1 asks up to %u end with the background scan (%s)", ended, ran ? "ran" : "did not run");
+}
+
 __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool stopping, bool idle = false)
 {
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
@@ -5608,14 +5606,15 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
   // (one scan at a time: the menu's scan for a name first)
   if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
-      (idle || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
+      (idle || (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs))) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
     request.scanId = gBgScanIdNow;
     request.vdevId = gLink.options.vdevId;
     request.passive = true;
-    request.ssidLength = 0;
+    request.ssids = nullptr;
+    request.ssidCount = 0;
     request.extraIe = nullptr;
     request.extraIeLength = 0;
     if (!request.channelCount) wmiScanChannels(request, true);
@@ -5639,6 +5638,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     gBgScanNext = every ? now + uint64_t(every) * 1000 : 0;
     note("level 7: background scan: %u channel(s), %s",
          request.channelCount, rc == 1 ? "asked for" : "NOT sent (the command could not be built or was refused)");
+    if (rc != 1) liveBgEnded(false);
     return;
   }
   if (gBgScan == kBgScanSent && (gBgScanDone || now > gBgScanAt + gArgs.scanWaitMs + 3000 || stopping)) {
@@ -5673,34 +5673,53 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
          publish ? "published" : "not published: the list published before stays");
     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
+    liveBgEnded(gBgScanDone && !gBgScanRefused);
   }
 }
 
-// Each turn of level 7's loops: the menu's ask for a name taken when the loop may take the channel away (`mayScan`: no station,
-// or one associated with its port open, as a background scan's) and no background scan runs; its scans sent and awaited; at
-// their end the list is published (the probe answers' names in it) and the ask answered. An ask the loop may not take waits.
-__attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, bool mayScan)
+// Each turn of level 7's loops: the menu's live scans (WifiNameScan.h liveAskTake). `mayScan`: the loop may take the channel
+// away now — no station, or one whose port has been open as long as a background scan waits. An ask for every network is the
+// background scan (armed now, or the one running) or rides the scan for names that runs; an ask with names is the scan for
+// names, whose end publishes the list. An ask the loop may not take now (a join under way, between joins) ends at once, and
+// airportd reads the list as it is rather than wait for a scan that cannot run.
+__attribute__((noinline)) void liveScanTurn(IOService *owner, uint64_t now, bool mayScan)
 {
-  if (!nameScanActive(gNameScan)) {
-    if (!mayScan || gBgScan == kBgScanSent || !gProfileLock) return;
-    uint8_t ssid[kSsidMax] = {};
-    uint32_t length = 0, serial = 0;
-    IOLockLock(gProfileLock);
-    if (gNameAsk.serial && gNameAsk.taken != gNameAsk.serial) {
-      serial = gNameAsk.taken = gNameAsk.serial;
-      length = gNameAsk.ssidLength;
-      for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = gNameAsk.ssid[i];
-    }
-    IOLockUnlock(gProfileLock);
-    if (!serial) return;
-    nameScanBegin(gNameScan, ssid, length);
-    for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = 0;
+  if (!gProfileLock) return;
+  uint8_t names[kScanNamesMax][kSsidMax] = {}, lengths[kScanNamesMax] = {};
+  uint32_t count = 0, serial = 0;
+  IOLockLock(gProfileLock);
+  const uint32_t asked = gLive.serial;
+  const LiveStep step =
+      liveAskTake(gLive, mayScan, gBgScan == kBgScanSent, nameScanActive(gNameScan), names, lengths, count, serial);
+  IOLockUnlock(gProfileLock);
+  const char *where = gSta.step == kStaAssociated ? "beside the association" : "no station";
+  switch (step) {
+  case kLiveBusy:
+    note("level 7: PianoWifiLiveScanV1 asks up to %u: the station is %s: no scan, ended at once (-> %d)", asked,
+         gSta.step == kStaIdle || staFinished(gSta) ? "between joins" : "joining", kLiveBusyError);
+    break;
+  case kLiveRideBg:
+  case kLiveRideScan:
+    note("level 7: PianoWifiLiveScanV1 ask %u: every network: ends with the %s that runs", asked,
+         step == kLiveRideBg ? "background scan" : "scan for names");
+    break;
+  case kLiveArmBg:
+    gBgScan = kBgScanArmed;   // bgScanTurn sends it (its channels, its list) and its end ends the ask
+    note("level 7: PianoWifiLiveScanV1 ask %u: every network: a background scan now, %s", asked, where);
+    break;
+  case kLiveNames:
+    nameScanBegin(gNameScan, names, lengths, count);
     gNameServing = serial;
     gNameScanAt = now;
     gNameProbesBefore = gLink.scan.probes;
-    note("level 7: PianoWifiNamedScanV1 the menu asks for a network of %u byte(s) the list does not name: probes that name it, "
-         "%s", unsigned(length), gSta.step == kStaAssociated ? "beside the association" : "no station");
+    note("level 7: PianoWifiLiveScanV1 ask %u: %u network name(s) the list does not name: probes that name them, %s", serial,
+         gNameScan.nameCount, where);
+    break;
+  default:
+    break;
   }
+  for (uint32_t k = 0; k < kScanNamesMax; ++k)
+    for (uint32_t i = 0; i < kSsidMax; ++i) names[k][i] = 0;
   static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
   switch (nameScanRun(gNameScan, &gLink.chanList, gLink.options.vdevId, gArgs.scanWaitMs, now, request)) {
   case kNameScanSend: {
@@ -5711,18 +5730,18 @@ __attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, bool
     if (rc == 0) return;   // the transport is busy: the next turn
     if (rc == 1) nameScanSent(gNameScan, request, now);
     else nameScanNotSent(gNameScan);
-    note("level 7: PianoWifiNamedScanV1 scan %s: active, a probe naming the network, %u channel(s): %s",
-         kind == 1 ? "5 GHz" : "2.4 GHz", request.channelCount, rc == 1 ? "asked for" : "NOT sent");
+    note("level 7: PianoWifiLiveScanV1 ask %u scan %s: active, probes naming %u network(s), %u channel(s): %s", gNameServing,
+         kind == 1 ? "5 GHz" : "2.4 GHz", request.ssidCount, request.channelCount, rc == 1 ? "asked for" : "NOT sent");
     return;
   }
   case kNameScanOver: {
-    const uint32_t ran = gNameScan.ran, refused = gNameScan.refused, late = gNameScan.late;
+    const uint32_t ran = gNameScan.ran, refused = gNameScan.refused, late = gNameScan.late, serving = gNameServing;
     if (ran) publishScan(owner, gLink.scan, gArgs.bssid != 0);
-    note("level 7: PianoWifiNamedScanV1 done after %llu ms: %u scan(s) ended, %u refused, %u out of time; %u probe answer(s), "
-         "%u network(s) in the list, %s",
+    const uint32_t ended = liveEnd([&](LiveAsks &a) { return liveAskScanEnded(a, serving, ran != 0); });
+    note("level 7: PianoWifiLiveScanV1 ask %u done after %llu ms: %u scan(s) ended, %u refused, %u out of time; %u probe "
+         "answer(s), %u network(s) in the list, %s; asks up to %u end", serving,
          (unsigned long long)(now - gNameScanAt), ran, refused, late, gLink.scan.probes - gNameProbesBefore, gLink.scan.count,
-         ran ? "published" : "not published");
-    nameAnswer(gNameServing, ran ? 0 : EIO);
+         ran ? "published" : "not published", ended);
     gNameServing = 0;
     return;
   }
@@ -5991,6 +6010,7 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     linkRun(gLink, now);
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     countryTurn(owner, now, false);
+    liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     if (gArgs.level >= 8) level8Turn(now);
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       gChipDead = true;
@@ -6020,17 +6040,20 @@ int stopScan(uint32_t id)
   return rc;
 }
 
-// The menu's scan for a name ends before it ran out (a stop, a join that takes the radio, the level's end): its running scan
-// stopped, its ask answered with `error` (the front end answers the SCAN_REQ from the list).
+// The menu's live scans end before they ran (a stop, a join that takes the radio, the level's end): the running scan for names
+// stopped, every ask ended with `error` (the front end reports their end; airportd reads the list).
 void nameScanStop(int error, const char *why)
 {
-  if (!nameScanActive(gNameScan)) return;
-  const int rc = gNameScan.sent && !gNameScan.done ? stopScan(gNameScan.scanId) : 1;
-  nameScanEnd(gNameScan);
-  nameAnswer(gNameServing, error);
+  const bool active = nameScanActive(gNameScan);
+  const int rc = active && gNameScan.sent && !gNameScan.done ? stopScan(gNameScan.scanId) : 1;
+  if (active) nameScanEnd(gNameScan);
   gNameServing = 0;
-  note("level 7: PianoWifiNamedScanV1 the scan for a name ends early: %s (stop %s) -> %d", why,
-       rc == 1 ? "sent or not needed" : "refused or timed out", error);
+  const uint32_t ended = liveEnd([&](LiveAsks &a) { return liveAskEnd(a, 0, error, true); });
+  if (active || ended)
+    note("level 7: PianoWifiLiveScanV1 asks up to %u end early: %s (%s) -> %d", ended, why,
+         !active ? "no scan for names was running" : rc == 1 ? "the running scan's stop sent or not needed"
+                                                         : "its stop refused or timed out",
+         error);
 }
 
 __attribute__((noinline)) void userStopScans()
@@ -6046,7 +6069,10 @@ __attribute__((noinline)) void userStopScans()
   // an idle round cut short counts for nothing (PianoWifiScanExpireV1)
   if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
   gBgScanIdle = false;
-  gBgScan = kBgScanNone;
+  // The background scans go on after the stop: the one cut short, or the next one, is armed and goes out at the next turn
+  // that may scan (with no station, or 10 s after the next association's port opened). Dropping them here left a join that
+  // began during an idle scan without background scans until level 8's link-up armed them again.
+  if (gBgScan != kBgScanNone) gBgScan = kBgScanArmed;
   gBgScanNext = 0;
 }
 
@@ -6220,11 +6246,8 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
-    if (request.nativeOwner && gArgs.bgScanS) {
-      if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
-      bgScanTurn(owner, now, 0, false, true);
-    }
-    nameScanTurn(owner, now, true);
+    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, 0, false, true);
+    liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     IOSleep(20);
   }
@@ -6286,7 +6309,9 @@ int level7(IOService *owner)
       restartTurn(owner, now, firstOpenAt, stopping);
       bgScanTurn(owner, now, firstOpenAt, stopping);
     }
-    nameScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect);
+    // (the channel is taken from an association only once its port has been open as long as a background scan waits)
+    liveScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect && firstOpenAt &&
+                                 now >= firstOpenAt + kBgScanAfterOpenMs);
     const uint32_t user = gUserControl.read();
     const WifiJoinRequest request = joinRequest();
     if (!stopping && (gUserControl.pending(user) || gUserControl.radioStop())) {

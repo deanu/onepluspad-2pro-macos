@@ -63,11 +63,17 @@ int piano_wifi_user_control(uint32_t operation);
 int piano_wifi_country(char *alpha2, uint32_t *generation);
 int piano_wifi_set_country(const char *alpha2);
 
-// A scan for one network by its name (1 to 32 bytes; a SCAN_REQ naming a network the list does not name): the radio sends
-// probe requests that carry the name and returns 0 once those scans ended and the scan list with their answers is published;
-// EIO when none ran, ENXIO while the radio is not up, ECANCELED when a newer ask, a stop or a join took its place, ETIMEDOUT
-// when the radio did not answer within its own worst case. The name is not logged or kept.
-int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length);
+// A live scan (SCAN_REQ or SCAN_REQ_MULTIPLE not asking for the held results): `count` names the scan list does not name (0 to
+// 9; each lengths[k] bytes, 1 to 32, of names[k]) for its probes to carry. Asked of the radio's thread, which runs a scan of
+// every channel, or one whose probes carry the names; returns 0 and the ask's serial (one more than the last ask's) at once,
+// ENXIO while the radio is not up, EINVAL for a bad list. An ask not taken yet takes this one's names too; an ask that comes
+// while a scan runs may end with it. The names are not logged, and not kept past the scan.
+int piano_wifi_scan(const uint8_t (*names)[32], const uint8_t *lengths, uint32_t count, uint32_t *serial);
+// The serial of the last ask that ended (every ask before it ended too), and in *result how: 0 its scan ran and the scan list
+// is published, EIO no scan ran, EBUSY the radio could not scan then (a join under way, between joins), ECANCELED a join, a
+// leave or a stop took the radio, ENXIO the radio went down. *published: the scan lists published so far (it moves with every
+// one, whichever scan published it: the scan cache changed).
+uint32_t piano_wifi_scan_done(int *result, uint32_t *published);
 
 #ifdef __cplusplus
 }

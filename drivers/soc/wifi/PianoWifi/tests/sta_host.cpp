@@ -6,6 +6,7 @@
 // disconnect, a stop, and the teardown each time.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. sta_host.cpp -o /tmp/sta_host && /tmp/sta_host
 #include "WifiProfile.h"
+#include "WifiApple80211.h"
 #include "WifiNameScan.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
@@ -455,7 +456,8 @@ struct Model {
     bool passive = true;
     uint32_t channels = 0, ssids = 0, ieLength = 0;
     std::vector<uint32_t> freqs;
-    std::vector<uint8_t> ssid, ies;
+    std::vector<uint8_t> ssid, ies;            // the first name, the elements
+    std::vector<std::vector<uint8_t>> names;   // every name the probes carry
   };
   std::vector<Scan> scanLog;
   bool hiddenAnswers = false;
@@ -742,7 +744,12 @@ struct Model {
       for (uint32_t i = 0; chans && i < sc.channels; ++i) sc.freqs.push_back(wmiGet(chans, i));
       const uint8_t *names = wmiFind(tlvs, left, kWmiTagArrayFixedStruct, &size);   // the first fixed array: the names
       CHECK(names && size == sc.ssids * (4 + kSsidMax));
-      if (names && sc.ssids) sc.ssid.assign(names + 4, names + 4 + wmiGet(names, 0));
+      for (uint32_t k = 0; names && k < sc.ssids; ++k) {
+        const uint8_t *entry = names + k * (4 + kSsidMax);
+        CHECK(wmiGet(entry, 0) >= 1 && wmiGet(entry, 0) <= kSsidMax);
+        sc.names.emplace_back(entry + 4, entry + 4 + wmiGet(entry, 0));
+      }
+      if (!sc.names.empty()) sc.ssid = sc.names[0];
       // the elements: the array of bytes (the last one of the command)
       const uint8_t *at = tlvs;
       uint32_t leftover = left;
@@ -751,7 +758,9 @@ struct Model {
         if (tlv.tag == kWmiTagArrayByte) sc.ies.assign(tlv.value, tlv.value + sc.ieLength);
       scanLog.push_back(sc);
       // a network that hides its name answers a directed probe that names it (what level 6's scan list then gets)
-      if (hiddenAnswers && !sc.passive && sc.ssid == std::vector<uint8_t>(kName, kName + sizeof kName))
+      bool named = false;
+      for (const auto &n : sc.names) named = named || n == std::vector<uint8_t>(kName, kName + sizeof kName);
+      if (hiddenAnswers && !sc.passive && named)
         for (uint32_t f : sc.freqs)
           if (f == hiddenFreq) {
             std::vector<uint8_t> probe = beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy);
@@ -1222,6 +1231,20 @@ static void testUserStopCycles()
   CHECK(starts == 1 && staAppleAssociateResult(m.sta) == 2);
 }
 
+// The names an ask carries, as the kext's nameScanTurn hands them over.
+static void beginFor(NameScan &n, const std::vector<std::vector<uint8_t>> &names)
+{
+  uint8_t bytes[kScanNamesMax][kSsidMax] = {}, lengths[kScanNamesMax] = {};
+  uint32_t count = 0;
+  for (const auto &name : names) {
+    if (count == kScanNamesMax) break;
+    lengths[count] = uint8_t(name.size());
+    if (!name.empty()) std::memcpy(bytes[count], name.data(), name.size() < kSsidMax ? name.size() : kSsidMax);
+    ++count;
+  }
+  nameScanBegin(n, bytes, lengths, count);
+}
+
 // The menu's scan for a name (WifiNameScan.h) against the model, stepped as the kext's nameScanTurn steps it: the scan events
 // to the machine, the commands to the firmware. Returns the step that ended it.
 static uint32_t runNameScan(Model &m, NameScan &n, uint32_t waitMs = 1000)
@@ -1257,7 +1280,7 @@ static uint32_t runNameScan(Model &m, NameScan &n, uint32_t waitMs = 1000)
 
 // "Join Other Network" with a network that hides its name: the list has its access point only as a nameless entry, and a
 // SCAN_REQ naming it is answered from the list only after probes that carry the name went out (the front end's side of this:
-// apple80211_host.cpp, scanAskNeedsProbe). The answer names the entry, and the join of that name then finds it in the list.
+// apple80211_host.cpp, scanAskProbes). The answer names the entry, and the join of that name then finds it in the list.
 static void testNameScan()
 {
   const std::vector<uint8_t> name(kName, kName + sizeof kName);
@@ -1273,7 +1296,7 @@ static void testNameScan()
     m.hiddenAnswers = true;
     m.hiddenFreq = freq;
     NameScan n;
-    nameScanBegin(n, kName, sizeof kName);
+    beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n) == kNameScanOver && !nameScanActive(n));
     // two scans, both active and naming the network with their band's rates: the 5 GHz channels it may transmit on (5260-5320
     // are radar, passive: left out), then the 13 of 2.4 GHz; the menu's identifiers, in turn
@@ -1286,12 +1309,38 @@ static void testNameScan()
     // the probe answer named the nameless entry; the visible one is as it was; the name does not stay in the machine
     CHECK(m.list.count == 2 && !m.list.entries[1].hidden && m.list.entries[1].ssidLength == sizeof kName &&
           std::memcmp(m.list.entries[1].ssidRaw, kName, sizeof kName) == 0 && m.list.entries[1].probes == 1);
-    CHECK(m.list.entries[0].ssidLength == 4 && n.ssidLength == 0 && n.ssid[0] == 0);
+    CHECK(m.list.entries[0].ssidLength == 4 && n.nameCount == 0 && n.names[0].length == 0 && n.names[0].bytes[0] == 0);
     // the join of that name (the menu's ASSOCIATE): found in the list, no scan of its own, joined on the access point's channel
     m.deauthAfterUpMs = 100;
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.sta.aid == 5 && m.scans == 2);
     CHECK(std::memcmp(m.upBssid, kAp5, 6) == 0 && m.startFreq == freq);
+  }
+  {   // airportd's auto-join of saved hidden networks (SCAN_REQ_MULTIPLE): one scan a band whose probes carry every name the
+      // list did not have; the one on the air answers and its entry is named, the others hear nothing
+    Model m;
+    m.networks();
+    m.list.count = 0;
+    addToList(m.list, beacon(kAp5, nothing, 0, true, true, cap), 5200, -42);
+    m.hiddenAnswers = true;
+    m.hiddenFreq = 5200;
+    const std::vector<uint8_t> attic = {'a', 't', 't', 'i', 'c'}, lab(kSsidMax, 'l');
+    NameScan n;
+    beginFor(n, {attic, name, lab});
+    CHECK(n.nameCount == 3 && runNameScan(m, n) == kNameScanOver && n.ran == 2 && m.nameScans == 2);
+    for (const auto &sc : m.scanLog)
+      CHECK(!sc.passive && sc.ssids == 3 && sc.names == std::vector<std::vector<uint8_t>>({attic, name, lab}));
+    CHECK(m.list.count == 1 && !m.list.entries[0].hidden && m.list.entries[0].ssidLength == sizeof kName);
+    // an empty or too long name is left out, and every name past nine
+    std::vector<std::vector<uint8_t>> many(12, attic);
+    many[0].clear();
+    many[1] = std::vector<uint8_t>(kSsidMax + 1, 'x');
+    beginFor(n, many);
+    CHECK(n.nameCount == kScanNamesMax - 2 && n.names[0].length == 5);
+    nameScanEnd(n);
+    CHECK(n.nameCount == 0 && !nameScanActive(n));
+    beginFor(n, {std::vector<uint8_t>()});   // no name it could carry: nothing to run
+    CHECK(!nameScanActive(n));
   }
   {   // before the probes the same join does not find it in the list (what the menu's join met without them)
     Model m;
@@ -1309,7 +1358,7 @@ static void testNameScan()
     m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
     chanListBuild(m.chanList, m.reg, true);
     NameScan n;
-    nameScanBegin(n, kName, sizeof kName);
+    beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n) == kNameScanOver && m.nameScans == 1 && n.ran == 1);
     CHECK(!m.scanLog[0].passive && m.scanLog[0].ssid == name && m.scanLog[0].channels == 13);
   }
@@ -1318,7 +1367,7 @@ static void testNameScan()
     m.networks();
     m.answerScan = false;
     NameScan n;
-    nameScanBegin(n, kName, sizeof kName);
+    beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n, 300) == kNameScanOver && m.nameScans == 2 && n.ran == 0 && n.late == 2);
   }
   {   // the firmware refuses the start (its event) or the owner could not send it: counted refused, the other band goes on;
@@ -1327,7 +1376,7 @@ static void testNameScan()
     m.networks();
     m.answerScan = false;
     NameScan n;
-    nameScanBegin(n, kName, sizeof kName);
+    beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     WmiScanRequest req;
     CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend);
     nameScanSent(n, req, m.now);
@@ -1346,6 +1395,157 @@ static void testNameScan()
   }
 }
 
+// The menu's live scans end to end, as the front end (WifiApple80211.h: what goes on the air, the ends it owes) and the radio's
+// thread (WifiNameScan.h LiveAsks: what each turn does with the asks) handle them; the background scan and the name scan are
+// stood in for by their two states, running or not.
+static void testLiveScans()
+{
+  using namespace a80211;
+  struct Radio {
+    LiveAsks asks;
+    bool bgSent = false, nameScan = false;
+    uint32_t bgScans = 0, nameScans = 0, published = 0;   // published: the lists published (piano_wifi_scan_done)
+    // one turn of the radio's thread (PianoWifi.cpp liveScanTurn)
+    LiveStep turn(bool mayScan = true)
+    {
+      uint8_t names[kScanNamesMax][kSsidMax] = {}, lengths[kScanNamesMax] = {};
+      uint32_t count = 0, serial = 0;
+      const LiveStep step = liveAskTake(asks, mayScan, bgSent, nameScan, names, lengths, count, serial);
+      if (step == kLiveArmBg) {   // bgScanTurn sends the armed scan
+        bgSent = true;
+        ++bgScans;
+      }
+      if (step == kLiveNames) {
+        nameScan = true;
+        ++nameScans;
+      }
+      return step;
+    }
+  };
+  struct Front {
+    State st;
+    ScanEnds ends;
+    uint32_t posted = 0, cache = 0, owedHeld = 0;   // SCAN_DONE and SCAN_CACHE_UPDATED events; held-results asks seen
+    // a SCAN_REQ of airportd's: accepted at once (PianoWifi80211.h apple80211)
+    void ask(Radio &r, uint32_t scanType, std::vector<std::vector<uint8_t>> names = {})
+    {
+      ScanAsk ask, probe;
+      ask.scanType = scanType;
+      for (const auto &n : names) {
+        ask.nameLength[ask.nameCount] = uint8_t(n.size());
+        std::memcpy(ask.names[ask.nameCount++], n.data(), n.size());
+      }
+      const bool live = scanAskLive(st, ask);
+      scanAskProbes(st, ask, probe);
+      uint32_t serial = 0;
+      if (live) serial = liveAskAdd(r.asks, probe.names, probe.nameLength, probe.nameCount);
+      const ScanEndKind kind = scanEndKind(scanType, live);
+      scanEndOwed(ends, kind, serial);
+      if (kind == kScanEndHeld) ++owedHeld;
+    }
+    // the association tick (radioScanEnds): the cache event for a list published since the last look, then the ends
+    void tick(const Radio &r)
+    {
+      cache += scanListChanged(ends, r.published) ? 1 : 0;
+      posted += scanEndsFromRadio(ends, r.asks.answered);
+    }
+  };
+  {   // a live scan for every network (type 1, no name) is a scan on the air; its SCAN_DONE only once that scan ended
+    Radio r;
+    Front f;
+    f.ask(r, 1);
+    f.tick(r);
+    CHECK(f.posted == 0 && r.turn() == kLiveArmBg && r.bgScans == 1);
+    for (int i = 0; i < 3; ++i) {   // the scan runs: no end yet
+      CHECK(r.turn() == kLiveIdle);
+      f.tick(r);
+    }
+    CHECK(f.posted == 0 && f.cache == 0);
+    r.bgSent = false;
+    ++r.published;   // the background scan's end publishes its list, then ends the ask
+    CHECK(liveAskBgEnded(r.asks, true) == 1 && r.asks.result == 0);
+    f.tick(r);
+    f.tick(r);
+    CHECK(f.posted == 1 && f.cache == 1);
+    // a background scan of the radio's own schedule publishes a list: the cache event, no SCAN_DONE
+    ++r.published;
+    f.tick(r);
+    CHECK(f.cache == 2 && f.posted == 1);
+  }
+  {   // an ask that comes while a scan runs rides it: no second scan, and each request ends once, with that scan
+    Radio r;
+    Front f;
+    f.ask(r, 1);
+    CHECK(r.turn() == kLiveArmBg);
+    f.ask(r, 1);
+    f.ask(r, 0xffffffffu);   // (SCAN_REQ_MULTIPLE of names the list has: no probe, every network)
+    CHECK(r.turn() == kLiveRideBg && r.turn() == kLiveIdle && r.bgScans == 1);
+    f.tick(r);
+    CHECK(f.posted == 0);
+    r.bgSent = false;
+    CHECK(liveAskBgEnded(r.asks, true) == 3);
+    f.tick(r);
+    f.tick(r);
+    CHECK(f.posted == 3 && r.bgScans == 1);
+    // a background scan of the radio's own schedule that runs when a request comes: the request rides it
+    r.bgSent = true;
+    f.ask(r, 1);
+    CHECK(r.turn() == kLiveRideBg && r.bgScans == 1);
+    r.bgSent = false;
+    liveAskBgEnded(r.asks, true);
+    f.tick(r);
+    CHECK(f.posted == 4);
+  }
+  {   // names the list does not have: the scan for names; a request for every network meanwhile rides it; a second
+      // request with names waits for the running scan, then runs with its names; asks not yet taken pool their names
+    Radio r;
+    Front f;
+    const std::vector<uint8_t> hidden(kName, kName + sizeof kName), attic = {'a', 't', 't', 'i', 'c'};
+    f.ask(r, 1, {hidden});
+    CHECK(r.turn() == kLiveNames && r.nameScans == 1);
+    f.ask(r, 1);
+    CHECK(r.turn() == kLiveRideScan);
+    f.ask(r, 1, {attic});
+    f.ask(r, 1, {hidden, attic});
+    CHECK(r.turn() == kLiveIdle && r.asks.count == 2);   // waits; the two not taken: one name each, once
+    r.nameScan = false;
+    CHECK(liveAskScanEnded(r.asks, 1, true) == 2);       // the scan for ask 1 ends ask 2, which rode it
+    f.tick(r);
+    CHECK(f.posted == 2);
+    CHECK(r.turn() == kLiveNames && r.nameScans == 2 && r.asks.count == 0);   // asks 3 and 4: one scan, the names handed out
+    r.nameScan = false;
+    CHECK(liveAskScanEnded(r.asks, 4, false) == 4 && r.asks.result == kLiveNoScanError);
+    f.tick(r);
+    CHECK(f.posted == 4);
+  }
+  {   // the held results (type 3) never go on the air and owe no event at all (nothing armed: the list did not change); the
+      // radio unable to scan ends every ask at once, those riding a scan too
+    Radio r;
+    Front f;
+    f.tick(r);
+    f.ask(r, kScanTypeCached);
+    f.ask(r, kScanTypeCached, {{'x'}});
+    CHECK(r.asks.serial == 0 && f.owedHeld == 2 && r.turn() == kLiveIdle && r.bgScans == 0);
+    for (int i = 0; i < 3; ++i) f.tick(r);
+    CHECK(f.posted == 0 && f.cache == 0 && f.ends.radioAsked == f.ends.radioDone);
+    f.ask(r, 1);
+    CHECK(r.turn() == kLiveArmBg);
+    f.ask(r, 1, {{'x'}});
+    CHECK(r.turn(false) == kLiveBusy && r.asks.result == kLiveBusyError && r.asks.bgRide == 0 && r.asks.count == 0);
+    f.tick(r);
+    CHECK(f.posted == 2 && r.turn(false) == kLiveIdle);
+    r.bgSent = false;
+    CHECK(liveAskBgEnded(r.asks, true) == 0);   // the scan that ends later ends nothing more
+    // a stop (a join takes the radio): every ask ends, the one not taken and the riders
+    f.ask(r, 1);
+    CHECK(r.turn() == kLiveArmBg);
+    f.ask(r, 1, {{'y'}});
+    CHECK(liveAskEnd(r.asks, 0, 89, true) == 4 && r.asks.bgRide == 0 && r.asks.count == 0);
+    f.tick(r);
+    CHECK(f.posted == 4);
+  }
+}
+
 int main()
 {
   testUserStopCycles();
@@ -1359,6 +1559,7 @@ int main()
   testJoinOpen();
   testFailures();
   testNameScan();
+  testLiveScans();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

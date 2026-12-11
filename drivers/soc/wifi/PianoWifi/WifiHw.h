@@ -681,6 +681,9 @@ constexpr unsigned kScanChannelMax = kScanChannelCount24 + kScanChannelCount5;
 // list carry at a few tens of KiB; a full list keeps the strongest networks heard (WifiWmi.h scanAdd).
 constexpr unsigned kScanEntriesMax = 128;
 constexpr unsigned kSsidMax = 32;                 // 802.11: a service set identifier is at most 32 bytes
+// The names one scan's probes carry: macOS's SCAN_REQ_MULTIPLE names at most 9 networks (27.3 IO80211 __getScanData, its
+// SCAN_SSID_LIST count against 9); the firmware's start-scan takes more (ath12k wmi.h WLAN_SCAN_MAX_NUM_SSID 10).
+constexpr uint32_t kScanNamesMax = 9;
 // A management frame's status word: a frame with one of these bits set is thrown away, as this firmware's own host does (a
 // frame that failed its check may carry any bytes at all, and a network's address must never come from one).
 constexpr uint32_t kWmiRxStatusErrCrc = 0x01, kWmiRxStatusErrDecrypt = 0x08, kWmiRxStatusErrMic = 0x10,

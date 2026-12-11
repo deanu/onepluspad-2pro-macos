@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace pianowifi;
@@ -342,18 +343,18 @@ int main()
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
     CHECK(r.at(0)[kCapWpa2 / 8] & (1u << (kCapWpa2 % 8)));
     CHECK((r.at(0)[0] & 0x1) == 0);                          // no WEP
-    CHECK((r.at(0)[46 / 8] & (1u << (46 % 8))) == 0);        // no wait for a scan-done event (sheng bit 0x4 adds it)
-    CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);        // directed scans as SCAN_REQ
-    // sheng bit 0x4: their bitmap adds 46 — "the framework's scan waits for the scan-done event only with this bit"
-    r.st.sheng = kShengCaps46;
+    // 27.3 Apple80211Scan: bit 46, the framework waits for this driver's SCAN_DONE before it reads a live scan's results; bit
+    // 22, a scan naming a list of networks (SCAN_REQ_MULTIPLE) is sent rather than refused with -3903; not 73
+    CHECK(r.at(0)[46 / 8] & (1u << (46 % 8)));
+    CHECK(r.at(0)[22 / 8] & (1u << (22 % 8)));
+    CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);
+    CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[47 / 8] & (1u << (47 % 8))) == 0);
+    r.st.sheng = kShengAll;   // no sheng bit changes the bitmap (0x4, which added 46, is retired: 46 is always there)
+    std::vector<uint8_t> plain(r.at(0), r.at(0) + 23);
     std::memset(r.user.mem.data(), 0xa5, 64);
     a = r.ask(false, kCardCapabilities, 23);
-    CHECK(a.error == 0 && (r.at(0)[46 / 8] & (1u << (46 % 8))) != 0);
-    CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[47 / 8] & (1u << (47 % 8))) == 0);   // bit 46 alone
-    r.st.sheng = kShengCaps46 | kShengMedium;   // no other bit leaks into the bitmap
-    std::memset(r.user.mem.data(), 0xa5, 64);
-    a = r.ask(false, kCardCapabilities, 23);
-    CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);
+    CHECK(a.error == 0 && std::memcmp(plain.data(), r.at(0), 23) == 0);
+    r.st.sheng = 0;
     a = r.ask(false, kStatusDevName, 1028);
     CHECK(a.error == 0 && std::strcmp(reinterpret_cast<const char *>(r.at(0)), "PianoWifi") == 0);
     // a get without a buffer is refused (the bind always gives one)
@@ -763,29 +764,66 @@ int main()
     r.rq.length = 0x80;
     r.rq.data = User::kBase;
     ScanAsk ask;
-    scanReqInfo(r.rq, r.io, ask);
-    CHECK(ask.ssidLength == 4 && std::memcmp(ask.ssid, "cafe", 4) == 0 && ask.scanType == kScanTypeCached);
+    uint8_t *scratch = r.scratch.data();
+    scanReqInfo(r.rq, r.io, ask, scratch);
+    CHECK(ask.nameCount == 1 && ask.nameLength[0] == 4 && std::memcmp(ask.names[0], "cafe", 4) == 0 &&
+          ask.scanType == kScanTypeCached);
     r.put32(kScanReqTypeAt, 1);
-    scanReqInfo(r.rq, r.io, ask);
+    scanReqInfo(r.rq, r.io, ask, scratch);
     CHECK(ask.scanType == 1);
-    r.rq.length = 0x20;   // a buffer too short for the type: not read (SCAN_REQ_MULTIPLE has no type field either)
-    scanReqInfo(r.rq, r.io, ask);
-    CHECK(ask.scanType == 0xffffffffu && ask.ssidLength == 4);
+    r.rq.length = 0x20;   // a buffer too short for the type: not read
+    scanReqInfo(r.rq, r.io, ask, scratch);
+    CHECK(ask.scanType == 0xffffffffu && ask.nameCount == 1);
     r.rq.length = kScanReqSsidAt + 3;   // the name cut short by the buffer: no name
-    scanReqInfo(r.rq, r.io, ask);
-    CHECK(ask.ssidLength == 0);
+    scanReqInfo(r.rq, r.io, ask, scratch);
+    CHECK(ask.nameCount == 0);
     r.rq.length = 0x80;
     r.put32(kScanReqSsidLengthAt, kSsidMax + 1);   // longer than a name can be: no name
-    scanReqInfo(r.rq, r.io, ask);
-    CHECK(ask.ssidLength == 0 && ask.scanType == 1);
+    scanReqInfo(r.rq, r.io, ask, scratch);
+    CHECK(ask.nameCount == 0 && ask.scanType == 1);
     r.put32(kScanReqSsidLengthAt, 4);
-    // Which scans go on the air for their name before the answer (the kext's piano_wifi_scan_name), which are answered from
-    // the list at once as before: only a name the list does not say, asked live, with the radio on.
+    // SCAN_REQ_MULTIPLE as 27.3's __getScanData fills it for airportd's auto-join of saved hidden networks: the names, then
+    // one zeroed entry (the wildcard), the count with it at 8, the scan type at 0x200
     {
-      auto asking = [](const char *name, uint32_t type) {
+      Rig m;
+      std::memset(m.user.mem.data(), 0, 0x14e8);
+      const char *saved[] = {"attic", "cafe", "lab-hidden"};
+      for (uint32_t k = 0; k < 3; ++k) {
+        m.put32(kScanMultiEntriesAt + k * kScanMultiEntryBytes, 1);
+        m.put32(kScanMultiEntriesAt + k * kScanMultiEntryBytes + 4, uint32_t(std::strlen(saved[k])));
+        std::memcpy(m.user.mem.data() + kScanMultiEntriesAt + k * kScanMultiEntryBytes + 8, saved[k], std::strlen(saved[k]));
+      }
+      m.put32(kScanMultiCountAt, 4);
+      m.put32(kScanMultiTypeAt, 1);
+      m.rq = {};
+      m.rq.type = kScanReqMultiple;
+      m.rq.length = 0x14e8;
+      m.rq.data = User::kBase;
+      ScanAsk multi;
+      scanReqInfo(m.rq, m.io, multi, m.scratch.data());
+      CHECK(multi.nameCount == 3 && multi.scanType == 1 && multi.nameLength[2] == 10 &&
+            std::memcmp(multi.names[0], "attic", 5) == 0 && std::memcmp(multi.names[2], "lab-hidden", 10) == 0);
+      m.put32(kScanMultiTypeAt, kScanTypeCached);
+      scanReqInfo(m.rq, m.io, multi, m.scratch.data());
+      CHECK(multi.nameCount == 3 && multi.scanType == kScanTypeCached);
+      m.put32(kScanMultiCountAt, kScanMultiEntriesMax + 1);   // more entries than 27.3 sends: none taken
+      scanReqInfo(m.rq, m.io, multi, m.scratch.data());
+      CHECK(multi.nameCount == 0);
+      m.put32(kScanMultiCountAt, 1);                          // only the wildcard: every network
+      std::memset(m.user.mem.data() + kScanMultiEntriesAt, 0, kScanMultiEntryBytes);
+      scanReqInfo(m.rq, m.io, multi, m.scratch.data());
+      CHECK(multi.nameCount == 0);
+    }
+    // Every live scan goes on the air (the kext's piano_wifi_scan), the held results do not; the names its probes carry are
+    // only those the list does not say.
+    {
+      auto asking = [](std::initializer_list<const char *> names, uint32_t type) {
         ScanAsk a;
-        a.ssidLength = uint32_t(std::strlen(name));
-        std::memcpy(a.ssid, name, a.ssidLength);
+        for (const char *name : names) {
+          a.nameLength[a.nameCount] = uint8_t(std::strlen(name));
+          std::memcpy(a.names[a.nameCount], name, a.nameLength[a.nameCount]);
+          ++a.nameCount;
+        }
         a.scanType = type;
         return a;
       };
@@ -799,24 +837,63 @@ int main()
       std::memset(st.scan.bss[3].ssid, 0, 6);
       st.scan.bss[3].hidden = true;
       st.scan.count = 4;
-      CHECK(!scanAskNeedsProbe(st, asking("cafe", 1)));                  // a network the list names: from the list
-      CHECK(!scanAskNeedsProbe(st, asking("home-5g", 0xffffffffu)));
-      CHECK(scanAskNeedsProbe(st, asking("hidden", 1)));                 // a name only a probe can bring: on the air
-      CHECK(scanAskNeedsProbe(st, asking("hidden", 0xffffffffu)));
-      CHECK(scanAskNeedsProbe(st, asking("caf", 1)) && scanAskNeedsProbe(st, asking("cafe2", 1)));   // whole names only
-      CHECK(!scanAskNeedsProbe(st, asking("hidden", kScanTypeCached)));  // the held results asked for: from the list
-      CHECK(!scanAskNeedsProbe(st, asking("", 1)));                      // every network: from the list
-      ScanAsk zeros = asking("", 1);
-      zeros.ssidLength = 6;   // the nameless entry's own bytes do not name it
-      CHECK(scanAskNeedsProbe(st, zeros));
+      ScanAsk probe;
+      CHECK(scanAskLive(st, asking({}, 1)) && scanAskLive(st, asking({"cafe"}, 1)) && scanAskLive(st, asking({}, 0xffffffffu)));
+      CHECK(!scanAskLive(st, asking({}, kScanTypeCached)) && !scanAskLive(st, asking({"hidden"}, kScanTypeCached)));
+      CHECK(scanAskProbes(st, asking({"cafe"}, 1), probe) == 0);          // a network the list names: no probe for it
+      CHECK(scanAskProbes(st, asking({"home-5g"}, 0xffffffffu), probe) == 0);
+      CHECK(scanAskProbes(st, asking({"hidden"}, 1), probe) == 1);        // a name only a probe can bring
+      CHECK(probe.nameLength[0] == 6 && std::memcmp(probe.names[0], "hidden", 6) == 0);
+      CHECK(scanAskProbes(st, asking({"caf", "cafe2"}, 1), probe) == 2);  // whole names only
+      CHECK(scanAskProbes(st, asking({"hidden"}, kScanTypeCached), probe) == 0);   // the held results: the list's
+      CHECK(scanAskProbes(st, asking({}, 1), probe) == 0);                // every network: a scan with no name
+      // a SCAN_REQ_MULTIPLE of saved networks: only those the list does not say go to the radio, in their order
+      CHECK(scanAskProbes(st, asking({"cafe", "attic", "home-5g", "lab"}, 1), probe) == 2);
+      CHECK(std::memcmp(probe.names[0], "attic", 5) == 0 && std::memcmp(probe.names[1], "lab", 3) == 0 && probe.scanType == 1);
+      ScanAsk zeros = asking({"x"}, 1);
+      zeros.nameLength[0] = 6;   // the nameless entry's own bytes do not name it
+      std::memset(zeros.names[0], 0, 6);
+      CHECK(scanAskProbes(st, zeros, probe) == 1);
       st.power = false;                                                  // the radio off: the request's own answer, as before
-      CHECK(!scanAskNeedsProbe(st, asking("hidden", 1)));
+      CHECK(scanAskProbes(st, asking({"hidden"}, 1), probe) == 0 && !scanAskLive(st, asking({}, 1)));
       st.power = true;
-      // once the probe's answer named the entry (the list refreshed), the same scan is answered from the list
+      // once the probe's answer named the entry (the list refreshed), the same scan probes for nothing
       st.scan.bss[2].hidden = false;
       st.scan.bss[2].ssidLength = 6;
       std::memcpy(st.scan.bss[2].ssid, "hidden", 6);
-      CHECK(!scanAskNeedsProbe(st, asking("hidden", 1)) && scanListNames(st.scan, asking("hidden", 1)));
+      CHECK(scanAskProbes(st, asking({"hidden"}, 1), probe) == 0 &&
+            scanListNames(st.scan, reinterpret_cast<const uint8_t *>("hidden"), 6));
+      scanAskWipe(probe);
+      CHECK(probe.nameCount == 0 && probe.names[0][0] == 0);
+    }
+    // The scans' ends the front end owes (CARD_CAPABILITIES bit 46): the request itself returns at once; a held-results scan
+    // owes nothing, a live one its SCAN_DONE when the radio's ask ended, or at once when the radio could not take it.
+    {
+      ScanEnds e;
+      CHECK(scanEndKind(kScanTypeCached, false) == kScanEndHeld && scanEndKind(kScanTypeCached, true) == kScanEndHeld &&
+            scanEndKind(1, true) == kScanEndRadio && scanEndKind(0xffffffffu, true) == kScanEndRadio &&
+            scanEndKind(1, false) == kScanEndNow);   // a live scan the radio could not take: its end at once
+      scanEndOwed(e, kScanEndHeld, 0);
+      scanEndOwed(e, kScanEndNow, 0);
+      CHECK(e.radioAsked == 0 && e.radioDone == 0 && scanEndsFromRadio(e, 0) == 0);   // nothing owed, no timer
+      // the radio's serials run on from earlier asks (another front end before this one): asked 41, nothing ended yet
+      scanEndOwed(e, kScanEndRadio, 41);
+      CHECK(scanEndsFromRadio(e, 40) == 0);   // the radio says 40 ended: an ask before this one, nothing owed
+      CHECK(scanEndsFromRadio(e, 41) == 1);   // its probes ran: one end, once
+      CHECK(scanEndsFromRadio(e, 41) == 0);
+      // two asks, the first replaced before the radio took it: both end when the second does
+      scanEndOwed(e, kScanEndRadio, 42);
+      scanEndOwed(e, kScanEndRadio, 43);
+      CHECK(scanEndsFromRadio(e, 41) == 0 && scanEndsFromRadio(e, 43) == 2 && scanEndsFromRadio(e, 44) == 0);
+      // one at a time: the first ended, the second not yet
+      scanEndOwed(e, kScanEndRadio, 44);
+      scanEndOwed(e, kScanEndRadio, 45);
+      CHECK(scanEndsFromRadio(e, 44) == 1 && scanEndsFromRadio(e, 45) == 1);
+      // a serial past every ask (none of ours) moves nothing
+      CHECK(scanEndsFromRadio(e, 50) == 0 && e.radioDone == 45);
+      // SCAN_CACHE_UPDATED: only when a list was published since the last look (the first look counts, posts nothing)
+      CHECK(!scanListChanged(e, 7) && !scanListChanged(e, 7) && scanListChanged(e, 8) && !scanListChanged(e, 8));
+      CHECK(scanListChanged(e, 11) && !scanListChanged(e, 11));   // several lists between two looks: one event
     }
     Answer a = r.ask(true, kScanReq, 5528);
     CHECK(a.error == 0 && (a.effects & kDoScanStarted) && r.st.scanRequests == 1);

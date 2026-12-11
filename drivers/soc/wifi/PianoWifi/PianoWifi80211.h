@@ -68,8 +68,6 @@ class PianoWifi80211 : public IO80211Controller {
   using State = pianowifi::a80211::State;
   using Seen = pianowifi::a80211::Seen;
   static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 900;   // the ifnet waited for up to 180 s
-  static constexpr unsigned kScanDoneMs = 2000;   // a scan answered from the list completes after a short scan's time (sheng:
-                                                  // answered at once, the daemon asks again straight away)
   static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
@@ -84,7 +82,7 @@ class PianoWifi80211 : public IO80211Controller {
   IOService *fWifi = nullptr;             // PianoWifi, whose registry property piano-wifi-scan is the scan list
   interface_filter_t fFilter = nullptr;
   volatile bool fFilterGone = false, fStopping = false;
-  thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fReportCall = nullptr, fAssociationCall = nullptr;
+  thread_call_t fAttachCall = nullptr, fReportCall = nullptr, fAssociationCall = nullptr;
   char fIfName[16] = {};
   unsigned fAttachTries = 0;
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
@@ -105,15 +103,15 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fScanLines = 0;   // the scans logged one by one (with the asking process), at most kScanLinesMax
   uint64_t fScanSerial = 0;  // every SCAN_REQ gets one (ADOPTION.md 6.1 item 3): the 15 ms CoreWLAN scan is found by it
   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
-  uint32_t fScanDonePending = 0; // one completion is required for every accepted scan request
-  bool fScanDoneArmed = false;   // guarded by fLock; the delayed callback drains fScanDonePending
+  pianowifi::a80211::ScanEnds fScanEnds;   // the scans' ends owed and the lists published (guarded by fLock): the
+                                           // association tick posts them
+  uint64_t fRadioAskAt = 0;                 // mach_continuous_time of the last ask of the radio (the log)
   unsigned long fOtherSeen[16] = {};
   unsigned fOtherCount = 0;
 
   static errno_t filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg);
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
-  static void scanDoneTick(thread_call_param_t self, thread_call_param_t);
   static void reportTick(thread_call_param_t self, thread_call_param_t);
   static void associationTick(thread_call_param_t self, thread_call_param_t);
   static int userIn(void *, uint64_t from, void *to, uint32_t length) { return copyin(from, to, length); }
@@ -131,7 +129,8 @@ class PianoWifi80211 : public IO80211Controller {
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
   void waitAssociationOutcome();
-  void scanStarted();
+  void scanStarted(pianowifi::a80211::ScanEndKind kind, uint32_t serial);
+  void radioScanEnds();
   void noteOtherIoctl(unsigned long cmd);
   void report(const char *why);
   void syncAssociation(bool emit = true, bool powerSetAccepted = false);
@@ -392,10 +391,9 @@ bool PianoWifi80211::start(IOService *provider)
   fScratch = static_cast<uint8_t *>(IOMallocZeroData(kScratchBytes));
   fSeen = static_cast<Seen *>(IOMallocZeroData(sizeof(Seen)));
   fAttachCall = thread_call_allocate(&PianoWifi80211::attachTick, this);
-  fScanDoneCall = thread_call_allocate(&PianoWifi80211::scanDoneTick, this);
   fReportCall = thread_call_allocate(&PianoWifi80211::reportTick, this);
   fAssociationCall = thread_call_allocate(&PianoWifi80211::associationTick, this);
-  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fReportCall || !fAssociationCall) {
+  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fReportCall || !fAssociationCall) {
     note80211("no memory for the apple80211 state: not started");
     return false;
   }
@@ -446,7 +444,7 @@ bool PianoWifi80211::start(IOService *provider)
             "0x4 any other get zeroed, 0x8 VIRTUAL_IF_ROLE answered)", unsigned(fState->accept));
   note80211("gap switches %#x (machdep.piano_wifi_a80211_gaps changes it at run time: bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)",
             unsigned(fState->gaps));
-  note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, 0x4 caps 46, "
+  note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, "
             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
             unsigned(fState->sheng));
   arm(fAttachCall, kAttachTickMs);
@@ -643,29 +641,16 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     return ENXIO;
   }
   const bool scanSet = set && (type == kScanReq || type == kScanReqMultiple);
-  ScanAsk ask;
+  ScanAsk ask, probe;   // what the scan asks for; the names of it the list does not have
+  uint32_t probes = 0;
+  bool live = false;
   IOLockLock(fLock);
   if (scanSet) {
     refreshScanLocked();
-    if (type == kScanReq) scanReqInfo(rq, io, ask);
+    scanReqInfo(rq, io, ask, fScratch);
+    live = scanAskLive(*fState, ask);
+    probes = scanAskProbes(*fState, ask, probe);
   }
-  // A scan for a name the list does not name (a network that hides it): its probes go out before the answer, which airportd reads
-  // the moment this returns (CARD_CAPABILITIES bit 46 is not set), so the list it reads has what they heard.
-  int probe = -1;   // -1: answered from the list as it was; else piano_wifi_scan_name's result
-  uint64_t probeMs = 0;
-  bool named = false;
-  if (scanSet && scanAskNeedsProbe(*fState, ask)) {
-    IOLockUnlock(fLock);
-    const uint64_t from = mach_continuous_time();
-    probe = piano_wifi_scan_name(ask.ssid, ask.ssidLength);
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_continuous_time() - from, &ns);
-    probeMs = ns / 1000000;
-    IOLockLock(fLock);
-    refreshScanLocked();
-    named = scanListNames(fState->scan, ask);
-  }
-  for (uint32_t i = 0; i < pianowifi::kSsidMax; ++i) ask.ssid[i] = 0;
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
@@ -680,6 +665,8 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   ++fRequests;
   const uint32_t networks = fState->scan.count, cursor = fState->cursor;
   IOLockUnlock(fLock);
+  const uint32_t asked = ask.nameCount, askedType = ask.scanType;
+  scanAskWipe(ask);   // (the names stay in `probe` until the radio has them)
   if (traceJoin) note80211("PianoWifiAppleJoinV1 GET21 generation %u result %u", generation, result);
   if (set && type == kAssociate) {
     if (a.associationProfile) {
@@ -735,7 +722,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   IOLockUnlock(fLock);
   if (first) {
     char extra[64] = "";
-    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), ask.ssidLength ? ", a directed scan" : "");
+    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), asked ? ", a directed scan" : "");
     else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
     if (type == kCardCapabilities && !set)
       note80211("%s: PianoWifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14", fIfName);
@@ -755,6 +742,19 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       }
     }
   }
+  // A live scan runs on the radio — every channel, or probes that carry the names the list does not have — and its end is
+  // reported once it ran (ScanEnds); the request has returned by then. The held results are the list's.
+  int radio = -1;   // -1: not a live scan; else piano_wifi_scan's answer
+  uint32_t radioSerial = 0;
+  if (scanSet && !a.error && live) {
+    radio = piano_wifi_scan(probe.names, probe.nameLength, probe.nameCount, &radioSerial);
+    if (!radio) {
+      IOLockLock(fLock);
+      fRadioAskAt = mach_continuous_time();
+      IOLockUnlock(fLock);
+    }
+  }
+  scanAskWipe(probe);
   // Every scan request and every list end, with a serial and the asking process (ADOPTION.md 6.1 item 3): that is how a
   // client's scan through airportd — CoreWLAN's, which came back empty in 15 ms — is told from airportd's own scheduled ones.
   if (scanSet || (!set && type == kScanResult)) {
@@ -781,21 +781,21 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       if (scanSet)
         note80211("%s: scan %llu asked by %s[%d]: %s len %u -> %d, scan type %s (%u network(s) in the list%s)", fIfName, serial,
                   proc, proc_selfpid(), requestName(type), unsigned(length), a.error,
-                  ask.scanType == 0xffffffffu ? "?" : (ask.scanType == kScanTypeCached ? "3 (the held results)" : "other"),
-                  unsigned(networks), ask.ssidLength ? ", a directed scan" : "");
+                  askedType == 0xffffffffu ? "?" : (askedType == kScanTypeCached ? "3 (the held results)" : "other"),
+                  unsigned(networks), asked ? ", a directed scan" : "");
       else
         note80211("%s: scan %llu read to its end by %s[%d]: %u record(s) served, the list end answered %d", fIfName, serial, proc,
                   proc_selfpid(), unsigned(records), a.error);
     }
   }
-  // PianoWifiNamedScanV1: every scan that went on the air for a name, whatever the scan-line budget (the name's length only)
-  if (probe != -1)
-    note80211("%s: PianoWifiNamedScanV1 a scan for a name of %u byte(s) the list did not name: the radio's scans -> %d (%s) "
-              "after %llu ms; %u network(s) in the list, the name %s", fIfName, unsigned(ask.ssidLength), probe,
-              probe == 0 ? "ended, the list published" : probe == EIO ? "none of them ran" : probe == ENXIO ? "the radio is not up"
-              : probe == ECANCELED ? "a newer ask, a stop or a join took its place" : probe == ETIMEDOUT ? "no answer in time"
-              : "refused", (unsigned long long)probeMs, unsigned(networks), named ? "in it" : "NOT in it");
-  if (a.effects & kDoScanStarted) scanStarted();
+  // PianoWifiLiveScanV1: every live scan, whatever the scan-line budget (counts only, never a name)
+  if (radio != -1)
+    note80211("%s: PianoWifiLiveScanV1 %s for %u name(s), %u the list does not name: %s (ask %u); the request returned at "
+              "once", fIfName, requestName(type), unsigned(asked), unsigned(probes),
+              radio == 0 ? "the radio scans, the end follows when its scan ended" : radio == ENXIO
+              ? "the radio is not up, the scan ends now with the list" : "refused, the scan ends now with the list",
+              unsigned(radioSerial));
+  if (a.effects & kDoScanStarted) scanStarted(scanEndKind(askedType, radio == 0), radioSerial);
   return a.error ? a.error : EJUSTRETURN;   // EJUSTRETURN: answered, nothing after this filter runs (ifnet_ioctl makes it 0)
 }
 
@@ -956,45 +956,45 @@ void PianoWifi80211::waitAssociationOutcome()
             (unsigned long long)(elapsedNs / 1000000ull));
 }
 
-// One completion per accepted scan: an earlier one still waiting is posted at once (thread_call_cancel is true only for a call
-// that had not started; one that runs posts its own), this one's after kScanDoneMs.
-void PianoWifi80211::scanStarted()
+// One end per accepted live scan (WifiApple80211.h ScanEnds): when the radio's ask ended (radioScanEnds, on the association
+// tick), or at once when the radio could not take it. The held results owe none.
+void PianoWifi80211::scanStarted(pianowifi::a80211::ScanEndKind kind, uint32_t serial)
 {
-  bool schedule = false;
   IOLockLock(fLock);
-  ++fScanDonePending;
-  if (!fScanDoneArmed) {
-    fScanDoneArmed = true;
-    schedule = true;
-  }
+  scanEndOwed(fScanEnds, kind, serial);
   IOLockUnlock(fLock);
-  if (schedule) arm(fScanDoneCall, kScanDoneMs);
+  if (kind == pianowifi::a80211::kScanEndNow) postEvent(pianowifi::a80211::kEvScanDone);
 }
 
-void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
+// Each association tick: a list published since the last look is SCAN_CACHE_UPDATED (airportd re-derives its country from
+// its scan cache); then the radio's asks that ended since: the list read again (what their scans heard is in it) and each
+// one's SCAN_DONE, after which airportd reads it.
+void PianoWifi80211::radioScanEnds()
 {
-  auto *self = static_cast<PianoWifi80211 *>(p);
-  Tick tick(self);
-  if (!tick.run) return;
-  uint32_t pending = 0;
-  IOLockLock(self->fLock);
-  const bool power = self->fState->power;
-  pending = self->fScanDonePending;
-  self->fScanDonePending = 0;
-  self->fScanDoneArmed = false;
-  IOLockUnlock(self->fLock);
-  while (pending--) {
-    // Apple80211Scan consumes the synchronous records first.  The subset
-    // manager then waits for the separate cache transition (event 11) before
-    // replying to CoreWLAN; both notifications use the socket fallback in
-    // this profile because selector 5 reports no IOUC event pipe.
-    if (power) {
-      self->postEvent(pianowifi::a80211::kEvScanCacheUpdated);
-      note80211("%s: PianoWifiPowerAckV2 scan cache updated BSD event %u posted before scan done", self->fIfName,
-                unsigned(pianowifi::a80211::kEvScanCacheUpdated));
-    }
-    self->postEvent(pianowifi::a80211::kEvScanDone);
+  int result = 0;
+  uint32_t published = 0;
+  const uint32_t done = piano_wifi_scan_done(&result, &published);
+  IOLockLock(fLock);
+  const bool changed = scanListChanged(fScanEnds, published);
+  uint32_t due = scanEndsFromRadio(fScanEnds, done);
+  const uint64_t askedAt = fRadioAskAt;
+  if (due) {
+    refreshScanLocked();
+    fState->cursor = 0;
   }
+  const bool power = fState->power;
+  const uint32_t networks = fState->scan.count;
+  IOLockUnlock(fLock);
+  if (changed && power) postEvent(pianowifi::a80211::kEvScanCacheUpdated);
+  if (!due) return;
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time() - askedAt, &ns);
+  note80211("%s: PianoWifiLiveScanV1 ask %u ended -> %d (%s) after %llu ms: %u network(s) in the list (%s); %u scan end(s) "
+            "posted", fIfName, unsigned(done), result, result == 0 ? "its scan ran" : result == EIO ? "no scan ran"
+            : result == EBUSY ? "the radio could not scan then" : result == ECANCELED ? "a join, a leave or a stop took the radio"
+            : result == ENXIO ? "the radio went down" : "?", (unsigned long long)(ns / 1000000), unsigned(networks),
+            changed ? "a new list: cache event posted" : "the list unchanged", unsigned(due));
+  for (; due; --due) postEvent(pianowifi::a80211::kEvScanDone);
 }
 
 void PianoWifi80211::noteOtherIoctl(unsigned long cmd)
@@ -1211,6 +1211,7 @@ void PianoWifi80211::associationTick(thread_call_param_t p, thread_call_param_t)
   if (!tick.run) return;
   self->syncAssociation(true);
   self->countryChanged(false);
+  self->radioScanEnds();
   self->arm(self->fAssociationCall, kAssociationTickMs);
 }
 
@@ -1821,13 +1822,11 @@ void PianoWifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
 void PianoWifi80211::quiesceCalls()
 {
   if (fAttachCall) thread_call_cancel_wait(fAttachCall);
-  if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
   if (fReportCall) thread_call_cancel_wait(fReportCall);
   if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
   for (unsigned waited = 0; waited < 500; ++waited) {
     if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
     if (fAttachCall) thread_call_cancel_wait(fAttachCall);
-    if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
     if (fReportCall) thread_call_cancel_wait(fReportCall);
     if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
     IOSleep(10);
@@ -1858,10 +1857,9 @@ void PianoWifi80211::stop(IOService *provider)
 void PianoWifi80211::free()
 {
   if (fAttachCall) thread_call_free(fAttachCall);
-  if (fScanDoneCall) thread_call_free(fScanDoneCall);
   if (fReportCall) thread_call_free(fReportCall);
   if (fAssociationCall) thread_call_free(fAssociationCall);
-  fAttachCall = fScanDoneCall = fReportCall = fAssociationCall = nullptr;
+  fAttachCall = fReportCall = fAssociationCall = nullptr;
   if (fState) IOFreeData(fState, sizeof(State));
   if (fScratch) IOFreeData(fScratch, pianowifi::a80211::kScratchBytes);
   if (fSeen) IOFreeData(fSeen, sizeof(Seen));

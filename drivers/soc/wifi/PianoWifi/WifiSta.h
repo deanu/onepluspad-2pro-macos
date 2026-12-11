@@ -763,12 +763,13 @@ inline constexpr uint8_t kProbeIes5[] = {kDot11ElementRates, 8, 0x8c, 0x12, 0x98
 inline constexpr uint8_t kProbeIes24[] = {kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
                                           kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c};
 
-// A scan's channels and probes by kind: 1, an active scan with a directed probe naming `ssid` on the 5 GHz channels the station
-// may transmit on; 2, the same on 2.4 GHz (a network that hides its name answers only a probe that names it); 3, passive over
-// every channel. A kind with no channel of its own becomes 3. Returns the kind planned; the identifiers are the caller's.
-// Level 7's own scans and the menu's scans for a name (WifiNameScan.h) plan with it.
-inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint32_t kind, const uint8_t *ssid,
-                             uint32_t ssidLength)
+// A scan's channels and probes by kind: 1, an active scan whose probes name each of `names` (`count` of them, the caller's:
+// the request points at them) on the 5 GHz channels the station may transmit on; 2, the same on 2.4 GHz (a network that hides
+// its name answers only a probe that names it); 3, passive over every channel. A kind with no channel of its own becomes 3.
+// Returns the kind planned; the identifiers are the caller's. Level 7's own scans and the menu's scans for names
+// (WifiNameScan.h) plan with it.
+inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint32_t kind, const WmiScanName *names,
+                             uint32_t count)
 {
   for (int pass = 0; pass < 2; ++pass) {
     req.channelCount = 0;
@@ -796,8 +797,8 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
   }
   req.passive = kind == 3;
   if (kind != 3) {
-    req.ssidLength = ssidLength;
-    for (uint32_t i = 0; i < ssidLength && i < kSsidMax; ++i) req.ssid[i] = ssid[i];
+    req.ssids = names;
+    req.ssidCount = count;
     req.extraIe = kind == 1 ? kProbeIes5 : kProbeIes24;
     req.extraIeLength = kind == 1 ? uint32_t(sizeof kProbeIes5) : uint32_t(sizeof kProbeIes24);
   }
@@ -805,15 +806,19 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
 }
 
 // Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is kind 1 (directed, 5 GHz), the second kind 2 (directed,
-// 2.4 GHz), the rest kind 3 (passive); without bit 9 all are passive. Returns the kind (1, 2, 3).
-inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
+// 2.4 GHz), the rest kind 3 (passive); without bit 9 all are passive. `probe` holds the profile's name for the request while
+// its command is built. Returns the kind (1, 2, 3).
+inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanName &probe)
 {
   renew(req);
   req.scanId = kAssocScanId + n;
   req.requestorId = kWmiScanRequestorId;
   req.vdevId = s.options.vdevId;
+  probe = WmiScanName();
+  probe.length = s.ssidLength <= kSsidMax ? s.ssidLength : kSsidMax;
+  for (uint32_t i = 0; i < probe.length; ++i) probe.bytes[i] = s.ssid[i];
   const uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
-  return planDirected(req, s.env.chanList, kind, s.ssid, s.ssidLength);
+  return planDirected(req, s.env.chanList, kind, &probe, 1);
 }
 
 }  // namespace stadetail
@@ -1107,7 +1112,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (s.options.scanFirst && !s.scanFirstDone) {   // a rejoin after an end that was not ours: the list is refreshed first
       s.scanFirstDone = true;
       WmiScanRequest req;
-      const uint32_t kind = planScan(s, 0, req);
+      WmiScanName probe;
+      const uint32_t kind = planScan(s, 0, req, probe);
       s.scanId = req.scanId;
       s.scanAsked = true;
       s.scanDone = false;
@@ -1126,7 +1132,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.choice.excludedRadar = radar;
       if (s.rescansDone < s.options.rescans) {
         WmiScanRequest req;
-        const uint32_t kind = planScan(s, s.rescansDone, req);
+        WmiScanName probe;
+        const uint32_t kind = planScan(s, s.rescansDone, req, probe);
         s.scanId = req.scanId;
         s.scanAsked = true;
         s.scanDone = false;
