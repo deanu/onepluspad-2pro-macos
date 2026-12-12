@@ -185,7 +185,7 @@ constexpr uint32_t kIntfWords[] = {kIntfConfig, kIntfHsyncCtl, kIntfVsyncPeriod,
                                    kIntfHsyncSkew, kIntfPolarity, kIntfConfig2, kIntfDataHctl, 0x068, kIntfPanelFormat, kIntfCountEn,
                                    kIntfProgFetch, kIntfMux, kIntfIntrEn};
 constexpr uint32_t kLmWords[] = {kLmOpMode, kLmOutSize, kLmBgSrcSel}, kLmStageWords[] = {kLmBlendOp, kLmFgSrcSel, kLmConstAlpha};
-constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x10, 0x14};   // DSC_CTL, DSC_CFG, DSC_4HS_MERGE_EN / _CFG
+constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x08, 0x0c, 0x10, 0x14};
 constexpr uint32_t kCtlWords[] = {kCtlTop, kCtlMerge3dActive, kCtlDscActive, kCtlWbActive, kCtlCwbActive, kCtlIntfActive,
                                   kCtlCdmActive, kCtlFetchActive, kCtlPipeActive, kCtlLayerActive, kCtlIntfMaster};
 
@@ -401,6 +401,8 @@ struct Report {
     uint32_t was, now;
   };
   bool mdssRebuilt = false;
+  uint32_t dscExtraSaved[kDscCount][4] = {}, dscExtraRead[kDscCount][4] = {};
+  unsigned dscExtraDiffer[kDscCount] = {};
   bool dsiChecked = false;
   uint32_t tpgFound[2] = {};
   unsigned resetDiffer[2] = {}, resets = 0;
@@ -813,6 +815,13 @@ struct Run {
       return false;
     wr(kGcc + kGccDispHfAxi, s.gccAxi & ~kCbcrEnable);
     if (!branch(kCcAhb, false) || !rcgPark(kRcgAhb, true)) return false;
+    const uint64_t gdsc = kDispCc + kCcMdssGdsc;
+    if (io.rd(gdsc) & kGdscHwCtrl) {
+      clear(gdsc, kGdscHwCtrl);
+      io.delayUs(1);
+    }
+    set(gdsc, kGdscCollapse);
+    if (!poll(kDispCc + kCcGdscCfg, kGdscCfgDown, kGdscCfgDown, 1, 2000, "the MDSS GDSC did not power down")) return false;
     for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
       if (s.ccUse & (1u << pllIndex)) pllOff(pllIndex);
     return r.ok;
@@ -882,6 +891,15 @@ struct Run {
       wr(b + kCtlIntfFlush, intf);
       wr(b + kCtlFlush, flush);
     }
+    for (unsigned core = 0; core < kDscCount; ++core)
+      for (unsigned encoder = 0; encoder < 2; ++encoder)
+        for (unsigned word = 0; word < 2; ++word) {
+          const uint64_t pa = kMdp + kDscBase + kDscStride * core + kDscCtl[encoder] + 0x08 + 4 * word;
+          const unsigned index = 2 * encoder + word;
+          r.dscExtraSaved[core][index] = dpuWord(pa);
+          r.dscExtraRead[core][index] = io.rd(pa);
+          r.dscExtraDiffer[core] += r.dscExtraSaved[core][index] != r.dscExtraRead[core][index];
+        }
     return r.ok;
   }
 };

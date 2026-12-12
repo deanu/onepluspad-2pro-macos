@@ -57,7 +57,7 @@ wake reloaded successfully. These results validate this device's depth-2 configu
 5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
    Runtime cold depth resets after reboot; set it to 2 again before another test.
 
-## Experimental issue #181 depth-3 GDSC isolation
+## Experimental issue #181 depth-3 DSC context restoration
 
 The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The preceding PLL-isolation experiment, 8e4dcb2, still
 produced a brief corrupt image followed by a black panel: 82.274 seconds asleep, 81.177 seconds of CX collapse, rebuilt MDSS and
@@ -68,19 +68,25 @@ Commit 5f69f27 additionally skipped mdssOff's explicit GDSC software collapse an
 120 Hz. A subsequent read-only SSH check showed 175 touch reports, 26 down/up pairs and no checksum, dispatch or dropped reports.
 The result implicates the explicit GDSC cycle but does not identify which lost state or sequencing detail causes the failure.
 
-The current control experiment keeps GDSC software collapse skipped and restores the original explicit DISPCC PLL shutdown.
-VBIF halt, clock parking/gating, MMCX SLEEP vote release and wake restoration remain. Compare with 5f69f27 to decide whether
-skipping PLL shutdown is necessary. The domain may still lose power with CX/MMCX collapse; this does not validate full software
-depth-3 GDSC power-off support. CX collapse must still be checked.
+The PLL control, 6a300a8, also succeeded twice with PLL software shutdown restored and only explicit GDSC software collapse skipped:
+117.138 and 218.840 seconds asleep, with 115.452 and 215.690 seconds of additional CX collapse. Both interfaces resumed at about
+120 Hz. This is the latest successful diagnostic checkpoint; it still bypasses full software GDSC power-off.
+
+The current experiment restores the original explicit GDSC shutdown as well as PLL shutdown, and adds DSC_DATA_IN_SWAP (+0x08)
+and DSC_CLK_CTRL (+0x0c) to each DSC encoder control block's saved/restored words. These configuration offsets are defined in
+linux-sm8750 erhai-v1.0.2, drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c:60-61. They were absent from the snapshot despite its
+restoring the adjacent DSC_CTL, DSC_CFG and merge controls. Whether they are nonzero or explain the physical-panel failure is
+unproven. Each wake logs saved swap/clock pairs and actual readbacks for all four cores. No guessed replacement values are used.
 
 Rebuild the driver, collection and development boot image. Keep `piano-sleep-state=3`, then after boot set
 `sudo sysctl -w machdep.piano_dpu_cold=3` and save the pre-sleep state. Sleep about one minute, wake and capture the same state,
 logs and physical screen observation as above. Require `off to depth 3`, `on from depth 3`, `MDSS rebuilt=1` and
-`depth-3 experiment: GDSC software collapse skipped; PLL shutdown restored; clocks parked`. Report the increment in `cxsd`, both interface frame
+`depth-3 experiment: GDSC software collapse restored; DSC control extras saved`. Report the increment in `cxsd`, both interface frame
 deltas, and touch reports after physical input. Preserve the first failure before rebooting; if successful, repeat once.
-Success without additional CX collapse only tests shallow sleep. A normal panel with CX collapse shows the PLL-shutdown bypass
-can be removed; a failure would indicate the two shutdown operations interact and need separate investigation. If it fails, capture
-`sudo gop-shot /tmp/depth3-gdsc-wake.png` and its terminal output while the physical panel is still faulty, before rebooting.
+Also preserve all `DSC0` through `DSC3 extra swap/clk` lines, including `saved`, `read` and `differ`. Require sleep-entry GDSC off
+as well as increasing CX counters before treating a normal panel as a successful full-shutdown test. If it fails, capture
+`sudo gop-shot /tmp/depth3-dsc-wake.png` and its terminal output while the physical panel is still faulty, before rebooting.
+If the saved extra words are all zero and match readback but the panel fails, this specific missing-word hypothesis is not supported.
 
 The display host suite covers a collapse followed by GDSC power-up with configuration still lost. This does not
 validate panel output or replace a device test. This experiment is intended for this fork, not an upstream pull request.

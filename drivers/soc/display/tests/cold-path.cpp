@@ -338,6 +338,12 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   b.words[kVbif + kVbifClkOn] = 0;
   for (unsigned k = 0; k < kVbifWords; ++k) b.set(m, kVbif + vbifWord(k), pattern(kVbif + vbifWord(k)));
   for (unsigned k = 0; k < kDpu.n; ++k) b.set(m, kMdss + kDpu.off[k], pattern(kMdss + kDpu.off[k]));
+  for (unsigned core = 0; core < kDscCount; ++core)
+    for (uint32_t encoderCtl : kDscCtl)
+      for (uint32_t extraWord : {0x08u, 0x0cu}) {
+        const uint64_t pa = kMdp + kDscBase + kDscStride * core + encoderCtl + extraWord;
+        b.set(m, pa, pattern(pa));
+      }
   const uint64_t ctl0 = kMdp + kCtlBase;
   for (unsigned c = 0; c < kCtlCount; ++c) b.set(m, kMdp + kCtlBase + kCtlStride * c + kCtlIntfActive, 0);
   b.set(m, ctl0 + kCtlIntfActive, slices::kIntfFlushDsi);
@@ -444,7 +450,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   Model m;
   const Boot b = boot(m, ahbCfg);
   const bool pll1 = ahbCfg != kAhbOnXo;
-  const bool lostMdss = (depth >= kMdssDepth && collapseMmcxBeforeWake) || collapseAtLink;
+  const bool lostMdss = depth >= kMdssDepth || collapseAtLink;
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
@@ -455,8 +461,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
   if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
   if (depth >= kMdssDepth) {
-    CHECK(m.gdscOn() && !m.pllRuns(0) && !m.pllRuns(1));
-    CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) == 0);
+    CHECK(!m.gdscOn() && !m.pllRuns(0) && !m.pllRuns(1));
+    CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) > 0);
     for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
       CHECK(m.storesIn(kDispCc + kCcPll[pllIndex], kDispCc + kCcPll[pllIndex] + 0x34) ==
             ((s.ccUse & (1u << pllIndex)) ? 3u : 0u));
@@ -478,6 +484,16 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
   CHECK(on.mdssRebuilt == (depth >= kLink));
   if (on.mdssRebuilt) interruptsOn(m, s);
+  if (on.mdssRebuilt)
+    for (unsigned core = 0; core < kDscCount; ++core) {
+      CHECK(on.dscExtraDiffer[core] == 0);
+      for (unsigned encoder = 0; encoder < 2; ++encoder)
+        for (unsigned word = 0; word < 2; ++word) {
+          const uint64_t pa = kMdp + kDscBase + kDscStride * core + kDscCtl[encoder] + 0x08 + 4 * word;
+          CHECK(on.dscExtraSaved[core][2 * encoder + word] == b.words.at(pa) &&
+                on.dscExtraRead[core][2 * encoder + word] == b.words.at(pa));
+        }
+    }
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
   CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
   CHECK(differences(m, b, true) == 0);

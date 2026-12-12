@@ -1406,7 +1406,7 @@ void coldSleep(unsigned seq)
   }
   gColdOff = true;
   if (gColdSnap->depth >= cold::kMdssDepth)
-    note("cold #%u: depth-3 experiment: GDSC software collapse skipped; PLL shutdown restored; clocks parked", seq);
+    note("cold #%u: depth-3 experiment: GDSC software collapse restored; DSC control extras saved", seq);
   const char *vote = "not asked";
   if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;
@@ -1463,6 +1463,12 @@ bool coldWake(unsigned seq, bool *rebuilt)
     if (on.dsiChecked) coldDsiNote(seq, on);
     if (on.ok) {
       *rebuilt = on.mdssRebuilt;
+      if (on.mdssRebuilt)
+        for (unsigned core = 0; core < cold::kDscCount; ++core)
+          note("cold #%u: DSC%u extra swap/clk: saved %08x/%08x %08x/%08x; read %08x/%08x %08x/%08x; differ=%u", seq, core,
+               on.dscExtraSaved[core][0], on.dscExtraSaved[core][1], on.dscExtraSaved[core][2], on.dscExtraSaved[core][3],
+               on.dscExtraRead[core][0], on.dscExtraRead[core][1], on.dscExtraRead[core][2], on.dscExtraRead[core][3],
+               on.dscExtraDiffer[core]);
       note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u, MDSS rebuilt=%u)", seq, gColdSnap->depth,
            (unsigned long long)(on.us / 1000), on.stores, on.dcsSent, unsigned(on.mdssRebuilt));
     } else {
