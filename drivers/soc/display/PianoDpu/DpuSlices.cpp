@@ -1461,8 +1461,8 @@ bool coldWake(unsigned seq, bool *rebuilt)
     if (on.dsiChecked) coldDsiNote(seq, on);
     if (on.ok) {
       *rebuilt = on.mdssRebuilt;
-      note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u)", seq, gColdSnap->depth, (unsigned long long)(on.us / 1000),
-           on.stores, on.dcsSent);
+      note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u, MDSS rebuilt=%u)", seq, gColdSnap->depth,
+           (unsigned long long)(on.us / 1000), on.stores, on.dcsSent, unsigned(on.mdssRebuilt));
     } else {
       note("cold #%u: on FAILED at %s (%s; DCS %02x: %s, %u sent) after %llu ms; cold off for this boot", seq, on.step, on.failed,
            on.lastDcs, on.dcsWhy, on.dcsSent, (unsigned long long)(on.us / 1000));

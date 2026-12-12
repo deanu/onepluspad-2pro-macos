@@ -919,8 +919,7 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
     if (!s.valid || depth > s.depth) run.fail("no capture of that depth");
     else if (depth == kHosts) run.hostsBack();
     else {
-      // Depth 2 left MDSS on at sleep entry, but CX can independently drop its GDSC.
-      const bool rebuildMdss = depth >= kMdssDepth || (depth >= kLink && !(io.rd(kDispCc + kCcGdscCfg) & kGdscCfgUp));
+      const bool rebuildMdss = depth >= kLink;
       if (!rebuildMdss || run.mdssOn()) {
         r.mdssRebuilt = rebuildMdss;
         if (depth < kLink || run.linkOn()) {

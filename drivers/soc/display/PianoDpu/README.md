@@ -33,6 +33,26 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   `sysctl machdep.piano_dpu_cold=N` sets the depth of the next sleeps, from 0 up to the boot's value, so one boot can compare
   depths. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
+## Experimental issue #181 depth-2 test
+
+This fork experiment restores the saved MDSS clocks, VBIF and DPU configuration on every depth-2 wake, even when the GDSC
+already reports powered up. It tests whether CX collapse lost configuration before power returned. Hardware success is unverified.
+
+1. Build from this branch, recompiling PianoDpu and relinking the kernel collection before repacking the development boot image.
+   Use the existing build/install workflow with `piano-sleep-state=3`. Record `git rev-parse HEAD` and the image hash.
+2. After boot, run `sudo sysctl -w machdep.piano_dpu_cold=2`, then save
+   `sysctl machdep.piano_sleep machdep.piano_dpu_cold machdep.erhai_touch_native` before sleeping.
+   Confirm system `state 3` and display cold depth `2`.
+3. Sleep for about one minute and wake with the power key. Record the physical panel result separately from any screenshot.
+4. Save the same sysctl output and `log show --last 5m | grep -E 'PianoDpu|ErhaiTouch'` after waking.
+   The new image must log `on from depth 2` with `MDSS rebuilt=1`; CX sleep counters must increase to exercise the target case.
+   Check whether both display-scan frame deltas advance and whether flip-latch or vsync failures remain.
+5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
+   Runtime cold depth resets after reboot; set it to 2 again before another test.
+
+The display host suite passes, including a collapse followed by GDSC power-up with configuration still lost. This does not
+validate panel output or replace a device test. This experiment is intended for this fork, not an upstream pull request.
+
 Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md` in
 UniXNU-xiaomipad8pro, where this driver comes from (revision 2438556, see `NOTICE`):
 <https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/2438556c77c90c22c7b76e57eb8b40c44b35f1af/docs/drivers/dpu.md>. It was
