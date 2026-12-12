@@ -1405,8 +1405,6 @@ void coldSleep(unsigned seq)
     return;
   }
   gColdOff = true;
-  if (gColdSnap->depth >= cold::kMdssDepth)
-    note("cold #%u: depth-3 experiment: GDSC software collapse restored; slave PERF_OPTIMIZE restored", seq);
   const char *vote = "not asked";
   if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;
@@ -1463,25 +1461,6 @@ bool coldWake(unsigned seq, bool *rebuilt)
     if (on.dsiChecked) coldDsiNote(seq, on);
     if (on.ok) {
       *rebuilt = on.mdssRebuilt;
-      if (on.mdssRebuilt) {
-        note("cold #%u: slave PERF_OPTIMIZE: saved=%08x read=%08x", seq, on.slavePerfSaved, on.slavePerfRead);
-        const char *groups[] = {"DPU", "PHY-common", "PHY-lane", "DSI-PLL"};
-        for (unsigned group = 0; group < 4; ++group) {
-          note("cold #%u: context %s: compared=%u differ=%u (before engines start)", seq, groups[group],
-               on.contextCompared[group], on.contextDiffer[group]);
-          for (unsigned index = 0; index < on.contextDiffer[group] && index < 2; ++index) {
-            const auto &diff = on.contextDiff[group][index];
-            note("cold #%u: context %s at %#llx: saved=%08x read=%08x", seq, groups[group], (unsigned long long)diff.pa,
-                 diff.saved, diff.read);
-          }
-        }
-      }
-      if (on.mdssRebuilt)
-        for (unsigned core = 0; core < kDscCount; ++core)
-          note("cold #%u: DSC%u extra swap/clk: saved %08x/%08x %08x/%08x; read %08x/%08x %08x/%08x; differ=%u", seq, core,
-               on.dscExtraSaved[core][0], on.dscExtraSaved[core][1], on.dscExtraSaved[core][2], on.dscExtraSaved[core][3],
-               on.dscExtraRead[core][0], on.dscExtraRead[core][1], on.dscExtraRead[core][2], on.dscExtraRead[core][3],
-               on.dscExtraDiffer[core]);
       note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u, MDSS rebuilt=%u)", seq, gColdSnap->depth,
            (unsigned long long)(on.us / 1000), on.stores, on.dcsSent, unsigned(on.mdssRebuilt));
     } else {

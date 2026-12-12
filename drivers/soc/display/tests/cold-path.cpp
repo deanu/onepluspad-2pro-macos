@@ -44,7 +44,6 @@ struct Model {
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
   bool failDsiPll = false, failVbif = false, failDcs = false;
-  bool dropDpuWord = false;
   uint32_t slavePerfBeforeStart = 0;
   std::vector<std::string> violations;
   std::vector<Bytes> dcs[2];
@@ -134,7 +133,6 @@ struct Model {
   // ------------------------------------------------------------------------------------------------- the hardware
   void store(uint64_t pa, uint32_t v)
   {
-    if (dropDpuWord && pa == kMdp + kTopIntfSel) return;
     if (dispcc(pa)) return storeCc(uint32_t(pa - kDispCc), v);
     for (unsigned g : kPins)
       if (pa == pinIo(g)) events.push_back({now, int(g), (v & kPinOut) != 0});
@@ -491,18 +489,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   CHECK(on.mdssRebuilt == (depth >= kLink));
   if (depth >= kLink)
     CHECK(m.slavePerfBeforeStart == pllWord(s.phy[1], 0x260) && m.get(kDsiPll[1] + 0x260) == pllWord(s.phy[1], 0x260));
-  if (on.mdssRebuilt) CHECK(on.contextCompared[0] == kDpu.n && on.contextDiffer[0] == 0);
   if (on.mdssRebuilt) interruptsOn(m, s);
-  if (on.mdssRebuilt)
-    for (unsigned core = 0; core < kDscCount; ++core) {
-      CHECK(on.dscExtraDiffer[core] == 0);
-      for (unsigned encoder = 0; encoder < 2; ++encoder)
-        for (unsigned word = 0; word < 2; ++word) {
-          const uint64_t pa = kMdp + kDscBase + kDscStride * core + kDscCtl[encoder] + 0x08 + 4 * word;
-          CHECK(on.dscExtraSaved[core][2 * encoder + word] == b.words.at(pa) &&
-                on.dscExtraRead[core][2 * encoder + word] == b.words.at(pa));
-        }
-    }
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
   CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
   CHECK(differences(m, b, true) == 0);
@@ -656,22 +643,6 @@ static void refusals()
   }
 }
 
-static void contextDetectsDroppedWrite()
-{
-  Model model;
-  const Boot initial = boot(model);
-  Snapshot snapshot;
-  const char *why = "";
-  CHECK(capture(model, kMdssDepth, snapshot, &why));
-  CHECK(powerOff(model, snapshot).ok);
-  model.collapseMmcx();
-  model.dropDpuWord = true;
-  const Report report = powerOn(model, snapshot, kMdssDepth);
-  CHECK(report.ok && report.contextCompared[0] == kDpu.n && report.contextDiffer[0] == 1);
-  CHECK(report.contextDiff[0][0].pa == kMdp + kTopIntfSel &&
-        report.contextDiff[0][0].saved == initial.words.at(kMdp + kTopIntfSel) && report.contextDiff[0][0].read == 0);
-  noViolations(model);
-}
 
 static void restoresCapturedSlavePerf()
 {
@@ -683,8 +654,7 @@ static void restoresCapturedSlavePerf()
   CHECK(capture(model, kMdssDepth, snapshot, &why));
   CHECK(powerOff(model, snapshot).ok);
   const Report report = powerOn(model, snapshot, kMdssDepth);
-  CHECK(report.ok && model.slavePerfBeforeStart == 0x24 && model.get(kDsiPll[1] + 0x260) == 0x24 &&
-        report.slavePerfSaved == 0x24 && report.slavePerfRead == 0x24);
+  CHECK(report.ok && model.slavePerfBeforeStart == 0x24 && model.get(kDsiPll[1] + 0x260) == 0x24);
   noViolations(model);
 }
 
@@ -692,7 +662,6 @@ int main()
 {
   packets();
   guard();
-  contextDetectsDroppedWrite();
   restoresCapturedSlavePerf();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kLink, kAhbOnXo, true);   // depth 2 leaves MDSS on, but CX independently drops its power domain
