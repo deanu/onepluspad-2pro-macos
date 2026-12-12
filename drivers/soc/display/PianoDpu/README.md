@@ -36,7 +36,14 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
 ## Experimental issue #181 depth-2 test
 
 This fork experiment restores the saved MDSS clocks, VBIF and DPU configuration on every depth-2 wake, even when the GDSC
-already reports powered up. It tests whether CX collapse lost configuration before power returned. Hardware success is unverified.
+already reports powered up. It tests whether CX collapse lost configuration before power returned.
+
+Contributor validation of f63408b on OPD2413 / CSOT XN242: three consecutive system-state-3, display-depth-2 sleeps woke with
+normal physical panel output. The first two sleeps lasted 105.610 and 106.456 seconds; the third lasted 722.682 seconds with
+712.148 seconds of additional CX collapse. Both display interfaces resumed at about 120 Hz with `MDSS rebuilt=1`. After the long
+sleep, physical touch produced 618 additional reports and 54 down/up pairs, with no checksum, dispatch or dropped-report errors.
+There was one failed touch firmware reload during a brief wake followed immediately by sleep before the long suspend; the final
+wake reloaded successfully. These results validate this device's depth-2 configuration, not depth 3 or all devices.
 
 1. Build from this branch, recompiling PianoDpu and relinking the kernel collection before repacking the development boot image.
    Use the existing build/install workflow with `piano-sleep-state=3`. Record `git rev-parse HEAD` and the image hash.
