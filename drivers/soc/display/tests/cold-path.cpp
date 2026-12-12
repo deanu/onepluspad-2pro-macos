@@ -45,6 +45,7 @@ struct Model {
   bool mmcx = true, vddioOn = true;
   bool failDsiPll = false, failVbif = false, failDcs = false;
   bool dropDpuWord = false;
+  uint32_t slavePerfBeforeStart = 0;
   std::vector<std::string> violations;
   std::vector<Bytes> dcs[2];
   std::vector<uint32_t> fifo[2];
@@ -142,6 +143,7 @@ struct Model {
       const uint64_t p = kDsiPhy[l];
       if (pa == p + kPhyRefgen) reg[p + kPhyStatus] = v & 1u;
       if (pa == p + kPhyPllCntrl && !l) {
+        if (v & 1u) slavePerfBeforeStart = get(kDsiPll[1] + 0x260);
         const bool lock = (v & 1u) && !failDsiPll && get(kDsiPll[0] + kPllSystemMuxes) == kPllBiasOn && (get(p + kPhyCtrl0) & 0x20u);
         reg[kDsiPll[0] + kPllStatusOne] = (get(kDsiPll[0] + kPllStatusOne) & ~1u) | (lock ? 1u : 0u);
       }
@@ -244,6 +246,7 @@ struct Model {
   }
   void powerOnHosts()
   {
+    reg[kDsiPll[1] + 0x260] = 0x23;
     for (unsigned l = 0; l < 2; ++l) {
       reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
       for (const BootWord &w : kBootWords)
@@ -383,6 +386,7 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
       for (unsigned k = 0; k < 7; ++k) b.set(m, kDsiPhy[l] + kDsiPhyLanes + kDsiPhyLaneStride * n + 4 * k, kLane[n][k]);
     for (const auto &[o, v] : kPll0)   // the slave's PLL was never started: other rate words, its bias the same
       m.reg[kDsiPll[l] + o] = !l || o == kPllSystemMuxes ? v : o == kPllStatusOne ? 0x22 : v ^ 0x5;
+    b.set(m, kDsiPll[l] + 0x260, 0x22);
   }
   for (uint32_t o : kPllOrder) b.words[kDsiPll[0] + o] = kPll0.at(o);
   b.words[kDsiPll[0] + kPllSystemMuxes] = kPllBiasOn;
@@ -485,6 +489,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   const Report on = powerOn(m, s, depth);
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
   CHECK(on.mdssRebuilt == (depth >= kLink));
+  if (depth >= kLink)
+    CHECK(m.slavePerfBeforeStart == pllWord(s.phy[1], 0x260) && m.get(kDsiPll[1] + 0x260) == pllWord(s.phy[1], 0x260));
   if (on.mdssRebuilt) CHECK(on.contextCompared[0] == kDpu.n && on.contextDiffer[0] == 0);
   if (on.mdssRebuilt) interruptsOn(m, s);
   if (on.mdssRebuilt)
@@ -667,11 +673,27 @@ static void contextDetectsDroppedWrite()
   noViolations(model);
 }
 
+static void restoresCapturedSlavePerf()
+{
+  Model model;
+  boot(model);
+  model.reg[kDsiPll[1] + 0x260] = 0x24;
+  Snapshot snapshot;
+  const char *why = "";
+  CHECK(capture(model, kMdssDepth, snapshot, &why));
+  CHECK(powerOff(model, snapshot).ok);
+  const Report report = powerOn(model, snapshot, kMdssDepth);
+  CHECK(report.ok && model.slavePerfBeforeStart == 0x24 && model.get(kDsiPll[1] + 0x260) == 0x24 &&
+        report.slavePerfSaved == 0x24 && report.slavePerfRead == 0x24);
+  noViolations(model);
+}
+
 int main()
 {
   packets();
   guard();
   contextDetectsDroppedWrite();
+  restoresCapturedSlavePerf();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kLink, kAhbOnXo, true);   // depth 2 leaves MDSS on, but CX independently drops its power domain
   cycle(kLink, kAhbOnXo, true, true);

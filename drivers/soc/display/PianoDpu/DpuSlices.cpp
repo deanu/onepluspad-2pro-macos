@@ -1406,7 +1406,7 @@ void coldSleep(unsigned seq)
   }
   gColdOff = true;
   if (gColdSnap->depth >= cold::kMdssDepth)
-    note("cold #%u: depth-3 experiment: GDSC software collapse restored; DSC control extras saved", seq);
+    note("cold #%u: depth-3 experiment: GDSC software collapse restored; slave PERF_OPTIMIZE restored", seq);
   const char *vote = "not asked";
   if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;
@@ -1464,6 +1464,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
     if (on.ok) {
       *rebuilt = on.mdssRebuilt;
       if (on.mdssRebuilt) {
+        note("cold #%u: slave PERF_OPTIMIZE: saved=%08x read=%08x", seq, on.slavePerfSaved, on.slavePerfRead);
         const char *groups[] = {"DPU", "PHY-common", "PHY-lane", "DSI-PLL"};
         for (unsigned group = 0; group < 4; ++group) {
           note("cold #%u: context %s: compared=%u differ=%u (before engines start)", seq, groups[group],

@@ -57,7 +57,17 @@ wake reloaded successfully. These results validate this device's depth-2 configu
 5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
    Runtime cold depth resets after reboot; set it to 2 again before another test.
 
-## Experimental issue #181 good/bad wake context comparison
+## Issue #181 slave PLL PERF_OPTIMIZE restoration test
+
+The current candidate restores the bonded slave PHY's PERF_OPTIMIZE register (+0x260) from the sleep snapshot, after both PHY
+biases are enabled and before starting the master PLL. The previous code restored this word only on the master. Linux's
+`dsi_pll_config_hzindep_reg` writes it on both PHYs, and `dsi_pll_v7_2_program_slave` programs it before the master PLL starts:
+linux-sm8750 erhai-v1.0.2, drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c:320-323,520-542,569-576. The register is configuration, not
+lock status (registers/display/dsi_phy_7nm.xml:258). The driver uses the captured value, not an unconditional 0x22.
+
+The same-build e8045dc test had a normal cold-2 wake and failed cold-3 wake with real CX collapse in both. The only compared-word
+difference on the failed wake was slave PERF_OPTIMIZE at 0xae97760: saved 0x22, read 0x23. This is a concrete restore omission;
+whether fixing it recovers the physical panel remains to be tested. GDSC and PLL software shutdown both remain enabled.
 
 The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The preceding PLL-isolation experiment, 8e4dcb2, still
 produced a brief corrupt image followed by a black panel: 82.274 seconds asleep, 81.177 seconds of CX collapse, rebuilt MDSS and
@@ -81,22 +91,23 @@ about 120 Hz scanout. All four cores reported swap=0x0002c688 and clock=0 in bot
 Restoring these two words was insufficient. The local build also corrected cold::kDscCount to kDscCount; that correction is now in
 the branch. The host header tests do not compile the kernel-only DpuSlices.cpp translation unit.
 
-The current diagnostic retains the DSC experiment's power/restore sequence and adds only readback of the already captured DPU,
+The e8045dc diagnostic retained the DSC experiment's power/restore sequence and added readback of the already captured DPU,
 PHY common, PHY lane and DSI PLL words after restoration, before engines start. Each `context` group logs counts and its first two
 differences as physical address, saved value and readback. Status and intentionally changed PHY/PLL words may differ normally;
 compare the good and failed runs rather than treating every difference as an error. No additional recovery writes or retries.
 
-Build/install once with `piano-sleep-state=3`. From a fresh boot, first set `machdep.piano_dpu_cold=2`, save state, sleep/wake and
-record physical output and the full driver log. If that is normal, set `machdep.piano_dpu_cold=3` without rebuilding or rebooting,
-repeat the same test, and preserve the failed state. Save all `context` summary/detail lines and all DSC extra-word lines from
-both runs. The host tests check power-access guards and inject one lost DPU write to verify that the readback reports it.
+That comparison reported 913 DPU, 98 PHY-common and 70 PHY-lane words identical in both cases; cold 2 had all 68 DSI-PLL words
+matching, while cold 3 had only the slave PERF_OPTIMIZE difference above. The regression now models its observed reset value
+0x23, independently seeds both boot values as 0x22, and verifies the captured slave value is restored before the master starts.
+A separate fixture captures 0x24 to reject a hardcoded-0x22 implementation. Before the fix: 615 checks, 15 failures; after: 0 failures.
 
-For the depth-3 half, keep `piano-sleep-state=3`, then set
+For the device test, rebuild PianoDpu, relink the collection and repack/install the development image. Keep `piano-sleep-state=3`, then set
 `sudo sysctl -w machdep.piano_dpu_cold=3` and save the pre-sleep state. Sleep about one minute, wake and capture the same state,
 logs and physical screen observation as above. Require `off to depth 3`, `on from depth 3`, `MDSS rebuilt=1` and
-`depth-3 experiment: GDSC software collapse restored; DSC control extras saved`. Report the increment in `cxsd`, both interface frame
+`depth-3 experiment: GDSC software collapse restored; slave PERF_OPTIMIZE restored`. Report the increment in `cxsd`, both interface frame
 deltas, and touch reports after physical input. Preserve the first failure before rebooting; if successful, repeat once.
-Also preserve all `DSC0` through `DSC3 extra swap/clk` lines, including `saved`, `read` and `differ`. Require sleep-entry GDSC off
+Preserve `slave PERF_OPTIMIZE: saved=... read=...` and all `context` lines. On this device the saved/read pair should now be
+0x22/0x22 instead of 0x22/0x23. Preserve the DSC extra lines as well. Require sleep-entry GDSC off
 as well as increasing CX counters before treating a normal panel as a successful full-shutdown test. If it fails, capture
 `sudo gop-shot /tmp/depth3-dsc-wake.png` and its terminal output while the physical panel is still faulty, before rebooting.
 If the saved extra words are all zero and match readback but the panel fails, this specific missing-word hypothesis is not supported.
