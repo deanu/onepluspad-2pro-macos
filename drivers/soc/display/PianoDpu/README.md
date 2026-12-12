@@ -57,7 +57,22 @@ wake reloaded successfully. These results validate this device's depth-2 configu
 5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
    Runtime cold depth resets after reboot; set it to 2 again before another test.
 
-The display host suite passes, including a collapse followed by GDSC power-up with configuration still lost. This does not
+## Experimental issue #181 depth-3 PLL isolation
+
+The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The depth-3 experiment skips only mdssOff's explicit
+DISPCC PLL shutdown. VBIF halt, clock parking/gating and MDSS GDSC collapse still execute; MMCX SLEEP vote release and the existing
+wake restoration remain. The PLLs can still lose power if MMCX collapses. This tests the software PLL shutdown/restart difference
+between successful depth 2 and failing depth 3; it is not a confirmed fix. It may also prevent CX collapse, which must be checked.
+
+Rebuild the driver, collection and development boot image. Keep `piano-sleep-state=3`, then after boot set
+`sudo sysctl -w machdep.piano_dpu_cold=3` and save the pre-sleep state. Sleep about one minute, wake and capture the same state,
+logs and physical screen observation as above. Require `off to depth 3`, `on from depth 3`, `MDSS rebuilt=1` and
+`depth-3 experiment: DISPCC PLL software shutdown skipped; GDSC collapsed`. Report the increment in `cxsd`, both interface frame
+deltas, and touch reports after physical input. Preserve the first failure before rebooting; if successful, repeat once.
+Success without additional CX collapse only tests shallow sleep. A normal panel with CX collapse supports investigating the
+explicit PLL shutdown/restart; a failing panel despite the marker directs investigation to the remaining MDSS-off steps.
+
+The display host suite covers a collapse followed by GDSC power-up with configuration still lost. This does not
 validate panel output or replace a device test. This experiment is intended for this fork, not an upstream pull request.
 
 Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md` in

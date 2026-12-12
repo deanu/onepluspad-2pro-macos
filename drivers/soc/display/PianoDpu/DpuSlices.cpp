@@ -1405,6 +1405,8 @@ void coldSleep(unsigned seq)
     return;
   }
   gColdOff = true;
+  if (gColdSnap->depth >= cold::kMdssDepth)
+    note("cold #%u: depth-3 experiment: DISPCC PLL software shutdown skipped; GDSC collapsed", seq);
   const char *vote = "not asked";
   if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;

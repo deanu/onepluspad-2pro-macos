@@ -438,7 +438,8 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLink = false, bool poweredAfterCollapse = false)
+static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLink = false, bool poweredAfterCollapse = false,
+                  bool collapseMmcxBeforeWake = true)
 {
   Model m;
   const Boot b = boot(m, ahbCfg);
@@ -454,10 +455,12 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
   if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
   if (depth >= kMdssDepth) {
-    CHECK(!m.gdscOn() && m.get(kDispCc + kCcPll[0] + kPllOpmode) == 0 && !(m.get(kDispCc + kCcPll[1] + kPllMode) & kPllOutctrl));
+    CHECK(!m.gdscOn() && m.pllRuns(0) && m.pllRuns(1) == pll1);
+    for (uint32_t pllBase : kCcPll)
+      CHECK(m.storesIn(kDispCc + pllBase, kDispCc + pllBase + 0x34) == 0);
     CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
   }
-  if (lostMdss) {
+  if (lostMdss && collapseMmcxBeforeWake) {
     m.mmcx = false;
     m.collapseMmcx();
     m.mmcx = true;   // the caller's completed ACTIVE vote
@@ -636,6 +639,8 @@ int main()
   cycle(kLink, kAhbOnPll1);
   cycle(kLink, kAhbOnPll1, true, true);
   cycle(kMdssDepth, kAhbOnPll1);
+  cycle(kMdssDepth, kAhbOnXo, false, false, false);
+  cycle(kMdssDepth, kAhbOnPll1, false, false, false);
   pllFails();
   offFailsUndo();
   dcsFailsUndo();

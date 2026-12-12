@@ -804,8 +804,7 @@ struct Run {
     at("MDSS off");
     r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
-    // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs in use to standby (both sources
-    // are on XO by then).
+    // display AXI, the MDSS AHB, its source parked), the escape sources and the GDSC.
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
     if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
@@ -821,8 +820,6 @@ struct Run {
     }
     set(g, kGdscCollapse);
     if (!poll(kDispCc + kCcGdscCfg, kGdscCfgDown, kGdscCfgDown, 1, 2000, "the MDSS GDSC did not power down")) return false;
-    for (unsigned p = 0; p < 2; ++p)
-      if (s.ccUse & (1u << p)) pllOff(p);
     return r.ok;
   }
 
