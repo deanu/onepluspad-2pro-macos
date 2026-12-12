@@ -804,7 +804,7 @@ struct Run {
     at("MDSS off");
     r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
-    // display AXI, the MDSS AHB, its source parked), the escape sources and the GDSC.
+    // display AXI, the MDSS AHB, its source parked) and the escape sources.
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
     if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
@@ -813,13 +813,6 @@ struct Run {
       return false;
     wr(kGcc + kGccDispHfAxi, s.gccAxi & ~kCbcrEnable);
     if (!branch(kCcAhb, false) || !rcgPark(kRcgAhb, true)) return false;
-    const uint64_t g = kDispCc + kCcMdssGdsc;
-    if (io.rd(g) & kGdscHwCtrl) {
-      clear(g, kGdscHwCtrl);
-      io.delayUs(1);
-    }
-    set(g, kGdscCollapse);
-    if (!poll(kDispCc + kCcGdscCfg, kGdscCfgDown, kGdscCfgDown, 1, 2000, "the MDSS GDSC did not power down")) return false;
     return r.ok;
   }
 

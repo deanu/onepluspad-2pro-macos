@@ -444,7 +444,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   Model m;
   const Boot b = boot(m, ahbCfg);
   const bool pll1 = ahbCfg != kAhbOnXo;
-  const bool lostMdss = depth >= kMdssDepth || collapseAtLink;
+  const bool lostMdss = (depth >= kMdssDepth && collapseMmcxBeforeWake) || collapseAtLink;
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
@@ -455,7 +455,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
   if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
   if (depth >= kMdssDepth) {
-    CHECK(!m.gdscOn() && m.pllRuns(0) && m.pllRuns(1) == pll1);
+    CHECK(m.gdscOn() && m.pllRuns(0) && m.pllRuns(1) == pll1);
+    CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) == 0);
     for (uint32_t pllBase : kCcPll)
       CHECK(m.storesIn(kDispCc + pllBase, kDispCc + pllBase + 0x34) == 0);
     CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));

@@ -57,20 +57,25 @@ wake reloaded successfully. These results validate this device's depth-2 configu
 5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
    Runtime cold depth resets after reboot; set it to 2 again before another test.
 
-## Experimental issue #181 depth-3 PLL isolation
+## Experimental issue #181 depth-3 GDSC isolation
 
-The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The depth-3 experiment skips only mdssOff's explicit
-DISPCC PLL shutdown. VBIF halt, clock parking/gating and MDSS GDSC collapse still execute; MMCX SLEEP vote release and the existing
-wake restoration remain. The PLLs can still lose power if MMCX collapses. This tests the software PLL shutdown/restart difference
-between successful depth 2 and failing depth 3; it is not a confirmed fix. It may also prevent CX collapse, which must be checked.
+The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The preceding PLL-isolation experiment, 8e4dcb2, still
+produced a brief corrupt image followed by a black panel: 82.274 seconds asleep, 81.177 seconds of CX collapse, rebuilt MDSS and
+both interfaces scanning at about 120 Hz. Skipping explicit DISPCC PLL shutdown alone was insufficient.
+
+This next experiment additionally skips mdssOff's explicit GDSC software collapse. VBIF halt and clock parking/gating still run;
+the MMCX SLEEP vote release and wake restoration remain. The domain may still lose power with CX/MMCX collapse. Compared with
+8e4dcb2, only the GDSC-off register sequence is removed. This diagnoses the explicit GDSC cycle, not full depth-3 power-off support;
+it is not a confirmed fix and may prevent CX collapse, which must be checked.
 
 Rebuild the driver, collection and development boot image. Keep `piano-sleep-state=3`, then after boot set
 `sudo sysctl -w machdep.piano_dpu_cold=3` and save the pre-sleep state. Sleep about one minute, wake and capture the same state,
 logs and physical screen observation as above. Require `off to depth 3`, `on from depth 3`, `MDSS rebuilt=1` and
-`depth-3 experiment: DISPCC PLL software shutdown skipped; GDSC collapsed`. Report the increment in `cxsd`, both interface frame
+`depth-3 experiment: GDSC software collapse skipped; PLL shutdown skipped; clocks parked`. Report the increment in `cxsd`, both interface frame
 deltas, and touch reports after physical input. Preserve the first failure before rebooting; if successful, repeat once.
 Success without additional CX collapse only tests shallow sleep. A normal panel with CX collapse supports investigating the
-explicit PLL shutdown/restart; a failing panel despite the marker directs investigation to the remaining MDSS-off steps.
+explicit GDSC cycle; a failing panel despite the marker directs investigation to VBIF and clock handling. If it fails, also capture
+`sudo gop-shot /tmp/depth3-gdsc-wake.png` and its terminal output while the physical panel is still faulty, before rebooting.
 
 The display host suite covers a collapse followed by GDSC power-up with configuration still lost. This does not
 validate panel output or replace a device test. This experiment is intended for this fork, not an upstream pull request.
