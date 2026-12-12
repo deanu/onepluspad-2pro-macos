@@ -57,7 +57,7 @@ wake reloaded successfully. These results validate this device's depth-2 configu
 5. If the panel works, repeat twice without rebooting. If it fails, preserve the first failure's logs before rebooting.
    Runtime cold depth resets after reboot; set it to 2 again before another test.
 
-## Experimental issue #181 depth-3 DSC context restoration
+## Experimental issue #181 good/bad wake context comparison
 
 The validated depth-2 checkpoint is commit b343e6a (driver code f63408b). The preceding PLL-isolation experiment, 8e4dcb2, still
 produced a brief corrupt image followed by a black panel: 82.274 seconds asleep, 81.177 seconds of CX collapse, rebuilt MDSS and
@@ -72,13 +72,26 @@ The PLL control, 6a300a8, also succeeded twice with PLL software shutdown restor
 117.138 and 218.840 seconds asleep, with 115.452 and 215.690 seconds of additional CX collapse. Both interfaces resumed at about
 120 Hz. This is the latest successful diagnostic checkpoint; it still bypasses full software GDSC power-off.
 
-The current experiment restores the original explicit GDSC shutdown as well as PLL shutdown, and adds DSC_DATA_IN_SWAP (+0x08)
+The DSC experiment 51b4f98 restored the original explicit GDSC shutdown as well as PLL shutdown, and added DSC_DATA_IN_SWAP (+0x08)
 and DSC_CLK_CTRL (+0x0c) to each DSC encoder control block's saved/restored words. These configuration offsets are defined in
 linux-sm8750 erhai-v1.0.2, drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c:60-61. They were absent from the snapshot despite its
 restoring the adjacent DSC_CTL, DSC_CFG and merge controls. Whether they are nonzero or explain the physical-panel failure is
-unproven. Each wake logs saved swap/clock pairs and actual readbacks for all four cores. No guessed replacement values are used.
+unproven. The contributor test failed: physical panel black, clean flip-source lock-screen capture, 73.021 seconds of CX collapse,
+about 120 Hz scanout. All four cores reported swap=0x0002c688 and clock=0 in both saved and readback values, with zero differences.
+Restoring these two words was insufficient. The local build also corrected cold::kDscCount to kDscCount; that correction is now in
+the branch. The host header tests do not compile the kernel-only DpuSlices.cpp translation unit.
 
-Rebuild the driver, collection and development boot image. Keep `piano-sleep-state=3`, then after boot set
+The current diagnostic retains the DSC experiment's power/restore sequence and adds only readback of the already captured DPU,
+PHY common, PHY lane and DSI PLL words after restoration, before engines start. Each `context` group logs counts and its first two
+differences as physical address, saved value and readback. Status and intentionally changed PHY/PLL words may differ normally;
+compare the good and failed runs rather than treating every difference as an error. No additional recovery writes or retries.
+
+Build/install once with `piano-sleep-state=3`. From a fresh boot, first set `machdep.piano_dpu_cold=2`, save state, sleep/wake and
+record physical output and the full driver log. If that is normal, set `machdep.piano_dpu_cold=3` without rebuilding or rebooting,
+repeat the same test, and preserve the failed state. Save all `context` summary/detail lines and all DSC extra-word lines from
+both runs. The host tests check power-access guards and inject one lost DPU write to verify that the readback reports it.
+
+For the depth-3 half, keep `piano-sleep-state=3`, then set
 `sudo sysctl -w machdep.piano_dpu_cold=3` and save the pre-sleep state. Sleep about one minute, wake and capture the same state,
 logs and physical screen observation as above. Require `off to depth 3`, `on from depth 3`, `MDSS rebuilt=1` and
 `depth-3 experiment: GDSC software collapse restored; DSC control extras saved`. Report the increment in `cxsd`, both interface frame

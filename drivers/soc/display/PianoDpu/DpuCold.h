@@ -403,6 +403,12 @@ struct Report {
   bool mdssRebuilt = false;
   uint32_t dscExtraSaved[kDscCount][4] = {}, dscExtraRead[kDscCount][4] = {};
   unsigned dscExtraDiffer[kDscCount] = {};
+  struct ContextDiff {
+    uint64_t pa = 0;
+    uint32_t saved = 0, read = 0;
+  };
+  unsigned contextCompared[4] = {}, contextDiffer[4] = {};
+  ContextDiff contextDiff[4][2] = {};
   bool dsiChecked = false;
   uint32_t tpgFound[2] = {};
   unsigned resetDiffer[2] = {}, resets = 0;
@@ -861,6 +867,27 @@ struct Run {
       if (kMdss + kDpu.off[k] == pa) return s.dpu[k];
     return 0;
   }
+  void compareContext(unsigned group, uint64_t pa, uint32_t saved)
+  {
+    const uint32_t read = io.rd(pa);
+    ++r.contextCompared[group];
+    if (read == saved) return;
+    const unsigned index = r.contextDiffer[group]++;
+    if (index < 2) r.contextDiff[group][index] = {pa, saved, read};
+  }
+  void checkContext()
+  {
+    for (unsigned word = 0; word < kDpu.n; ++word) compareContext(0, kMdss + kDpu.off[word], s.dpu[word]);
+    for (unsigned link = 0; link < 2; ++link) {
+      for (unsigned word = 0; word < kPhyCmnCount; ++word)
+        compareContext(1, kDsiPhy[link] + kPhyCmnWords[word], s.phy[link].cmn[word]);
+      for (unsigned lane = 0; lane < kPhyLaneCount; ++lane)
+        for (unsigned word = 0; word < kPhyLaneWords; ++word)
+          compareContext(2, kDsiPhy[link] + kDsiPhyLanes + kDsiPhyLaneStride * lane + 4 * word, s.phy[link].lane[lane][word]);
+      for (unsigned word = 0; word < kPhyPllCount; ++word)
+        compareContext(3, kDsiPll[link] + kPhyPllWords[word], s.phy[link].pll[word]);
+    }
+  }
   bool dpuOn()
   {
     at("DPU configuration");
@@ -934,7 +961,7 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
         r.mdssRebuilt = rebuildMdss;
         if (depth < kLink || run.linkOn()) {
           if (depth == kPanel) run.resetHosts();
-          if (run.panelOn() && rebuildMdss) run.dpuOn();
+          if (run.panelOn() && rebuildMdss && run.dpuOn()) run.checkContext();
         }
       }
     }

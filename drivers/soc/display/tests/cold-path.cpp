@@ -44,6 +44,7 @@ struct Model {
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
   bool failDsiPll = false, failVbif = false, failDcs = false;
+  bool dropDpuWord = false;
   std::vector<std::string> violations;
   std::vector<Bytes> dcs[2];
   std::vector<uint32_t> fifo[2];
@@ -132,6 +133,7 @@ struct Model {
   // ------------------------------------------------------------------------------------------------- the hardware
   void store(uint64_t pa, uint32_t v)
   {
+    if (dropDpuWord && pa == kMdp + kTopIntfSel) return;
     if (dispcc(pa)) return storeCc(uint32_t(pa - kDispCc), v);
     for (unsigned g : kPins)
       if (pa == pinIo(g)) events.push_back({now, int(g), (v & kPinOut) != 0});
@@ -483,6 +485,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   const Report on = powerOn(m, s, depth);
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
   CHECK(on.mdssRebuilt == (depth >= kLink));
+  if (on.mdssRebuilt) CHECK(on.contextCompared[0] == kDpu.n && on.contextDiffer[0] == 0);
   if (on.mdssRebuilt) interruptsOn(m, s);
   if (on.mdssRebuilt)
     for (unsigned core = 0; core < kDscCount; ++core) {
@@ -647,10 +650,28 @@ static void refusals()
   }
 }
 
+static void contextDetectsDroppedWrite()
+{
+  Model model;
+  const Boot initial = boot(model);
+  Snapshot snapshot;
+  const char *why = "";
+  CHECK(capture(model, kMdssDepth, snapshot, &why));
+  CHECK(powerOff(model, snapshot).ok);
+  model.collapseMmcx();
+  model.dropDpuWord = true;
+  const Report report = powerOn(model, snapshot, kMdssDepth);
+  CHECK(report.ok && report.contextCompared[0] == kDpu.n && report.contextDiffer[0] == 1);
+  CHECK(report.contextDiff[0][0].pa == kMdp + kTopIntfSel &&
+        report.contextDiff[0][0].saved == initial.words.at(kMdp + kTopIntfSel) && report.contextDiff[0][0].read == 0);
+  noViolations(model);
+}
+
 int main()
 {
   packets();
   guard();
+  contextDetectsDroppedWrite();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kLink, kAhbOnXo, true);   // depth 2 leaves MDSS on, but CX independently drops its power domain
   cycle(kLink, kAhbOnXo, true, true);
