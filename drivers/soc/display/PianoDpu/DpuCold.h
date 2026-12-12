@@ -813,6 +813,8 @@ struct Run {
       return false;
     wr(kGcc + kGccDispHfAxi, s.gccAxi & ~kCbcrEnable);
     if (!branch(kCcAhb, false) || !rcgPark(kRcgAhb, true)) return false;
+    for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
+      if (s.ccUse & (1u << pllIndex)) pllOff(pllIndex);
     return r.ok;
   }
 

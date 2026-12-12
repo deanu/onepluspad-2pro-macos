@@ -1406,7 +1406,7 @@ void coldSleep(unsigned seq)
   }
   gColdOff = true;
   if (gColdSnap->depth >= cold::kMdssDepth)
-    note("cold #%u: depth-3 experiment: GDSC software collapse skipped; PLL shutdown skipped; clocks parked", seq);
+    note("cold #%u: depth-3 experiment: GDSC software collapse skipped; PLL shutdown restored; clocks parked", seq);
   const char *vote = "not asked";
   if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;

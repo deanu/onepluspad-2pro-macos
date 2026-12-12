@@ -455,10 +455,11 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLin
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
   if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
   if (depth >= kMdssDepth) {
-    CHECK(m.gdscOn() && m.pllRuns(0) && m.pllRuns(1) == pll1);
+    CHECK(m.gdscOn() && !m.pllRuns(0) && !m.pllRuns(1));
     CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) == 0);
-    for (uint32_t pllBase : kCcPll)
-      CHECK(m.storesIn(kDispCc + pllBase, kDispCc + pllBase + 0x34) == 0);
+    for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
+      CHECK(m.storesIn(kDispCc + kCcPll[pllIndex], kDispCc + kCcPll[pllIndex] + 0x34) ==
+            ((s.ccUse & (1u << pllIndex)) ? 3u : 0u));
     CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
   }
   if (lostMdss && collapseMmcxBeforeWake) {
