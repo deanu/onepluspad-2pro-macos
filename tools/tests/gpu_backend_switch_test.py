@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Test the boot-arg parsing and process whitelist logic of the native-gpu-backend
-switch (phase 0.2, docs/NATIVE-METAL-ROADMAP.md).
-
-The kernel side is C++ in PianoA830.cpp; this mirrors its two pure functions so
-the boot-line split and the agx-nmv2 matching can be tested without an XNU tree.
-It also checks the actual tools/build default and boot-build-kc prefix table.
-"""
+# SPDX-License-Identifier: MIT
+"""Run the compiled kernel selection policy alongside boot packing checks."""
+import subprocess
+import tempfile
+import json
 import importlib.util
 import re
 import sys
@@ -24,22 +22,6 @@ def boot_arg_value(line: str, name: str):
     return None
 
 
-def wants_native(line: str, process: str) -> bool:
-    """Mirror gpuBackend() + gpuBackendWantsNative() exactly."""
-    if boot_arg_value(line, "native-gpu-backend") != "native":
-        return False
-    names = boot_arg_value(line, "agx-nmv2")
-    if not names:
-        return True
-    if not process:
-        return False
-    for item in names.split(","):
-        item = item.strip()
-        if item == process:
-            return True
-    return False
-
-
 CASES = [
     ("", "nmm5", False, "no args: turnip default"),
     ("piano-gpu=2", "nmm5", False, "unrelated args: turnip default"),
@@ -51,17 +33,37 @@ CASES = [
     ("native-gpu-backend=native agx-nmv2= nmm5 , nmgb ", "nmgb", True, "spaces around entries"),
     ("native-gpu-backend=native agx-nmv2=nmm", "nmm5", False, "exact match, not prefix"),
     ("native-gpu-backend=native agx-nmv2=nmm5x", "nmm5", False, "exact match, not substring"),
+    ("native-gpu-backend=hybrid", "nmm5", False, "missing list"),
+    ("native-gpu-backend=hybrid agx-nmv2=", "nmm5", False, "empty list"),
+    ("native-gpu-backend=native agx-nmv2=", "nmm5", False, "legacy empty"),
+    ("native-gpu-backend=hybrid agx-nmv2=nmm5,foo", "nmm5", True, "hybrid match"),
+    ("native-gpu-backend=hybrid agx-nmv2=nmm5,", "nmm5", False, "empty last"),
+    ("native-gpu-backend=hybrid agx-nmv2=nmm5,WindowServer", "WindowServer", False, "desktop"),
+    ("native-gpu-backend=hybrid agx-nmv2=nmm5," + "x,"*125 + "a", "nmm5", False, "truncated"),
+    ("native-gpu-backend=invalid agx-nmv2=nmm5", "nmm5", False, "unknown mode"),
+    ("native-gpu-backend=native", "WindowServer", True, "explicit global"),
 ]
 
 
 def main():
-    for line, process, expected, label in CASES:
-        got = wants_native(line, process)
-        print(f"{'PASS' if got == expected else 'FAIL'}  {label}: got={got} want={expected}")
-        if got != expected:
+    header = ROOT / "drivers/soc/gpu/PianoA830/native-metal/BackendSelector.h"
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "policy.cpp"
+        binary = Path(d) / "policy"
+        lines = [f'#include "{header}"', 'int main() {']
+        for i, (line, process, expected, _) in enumerate(CASES):
+            mode = boot_arg_value(line, "native-gpu-backend") or ""
+            names = boot_arg_value(line, "agx-nmv2")
+            if 'agx-nmv2=' in line:
+                names = line.split('agx-nmv2=', 1)[1]
+            args = [json.dumps(mode), 'nullptr' if names is None else json.dumps(names), json.dumps(process)]
+            lines.append(f'if (pianoSelectNative({", ".join(args)}) != {str(expected).lower()}) return {i+1};')
+        src.write_text("\n".join(lines + ["}"]))
+        subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)], check=True)
+        rc = subprocess.run([str(binary)]).returncode
+        if rc:
+            print("FAIL selector case", rc, CASES[rc-1] if 0 < rc <= len(CASES) else "")
             return 1
-
-    # tools/build must pin the default explicitly.
     build = (ROOT / "tools/build").read_text()
     if "native-gpu-backend=turnip" not in build:
         print("FAIL  tools/build does not pin native-gpu-backend=turnip")

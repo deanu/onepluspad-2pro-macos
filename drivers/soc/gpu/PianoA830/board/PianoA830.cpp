@@ -65,6 +65,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
 #include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.piano_gpu_pt
 #include "DisplayHold.h"
+#include "../native-metal/BackendSelector.h"
 #include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
@@ -117,56 +118,14 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return value;
 }
 
-// Phase 0.2 of docs/NATIVE-METAL-ROADMAP.md: select the Metal plugin backend.
-//
-// native-gpu-backend=native  enables the Route 3 (NMAdrenoMetal) plugin. The default,
-//                            and any other value, keeps today's NativeAdrenoMetal.
-// agx-nmv2=<name>[,<name>...] restricts Route 3 to those process names. With the list
-//                            empty, every process gets native (useful once phase 5 flips
-//                            the default); nmm5 passes agx-nmv2=nmm5 so WindowServer and
-//                            the rest of the desktop stay on Turnip during the parallel
-//                            phase. This mirrors iceland's mechanism documented in
-//                            references/iceland-route3/clients/nmm5.m.
-//
-// A string boot arg needs PE_parse_boot_arg_str, not PE_parse_boot_argn (the latter only
-// parses integers). Both tokens are picked up by the ADT-tail merge in kernel patch 0066
-// and exported to userland as kern.piano_bootargs by 0076; no new sysctl is needed.
 namespace {
-enum GpuBackend { kGpuBackendTurnip, kGpuBackendNative };
-
-GpuBackend gpuBackend()
-{
-  // Resolved once: boot args never change after PE_init_platform, and the plugin
-  // name is read by several processes at startup.
-  static const GpuBackend backend = [] {
-    char value[32] = {};
-    if (PE_parse_boot_arg_str("native-gpu-backend", value, sizeof value) && !strcmp(value, "native"))
-      return kGpuBackendNative;
-    return kGpuBackendTurnip;
-  }();
-  return backend;
-}
-
 bool gpuBackendWantsNative(const char *process)
 {
-  if (gpuBackend() != kGpuBackendNative) return false;
+  static char mode[32] = {};
   static char names[256] = {};
-  static const bool namesGiven = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names) && names[0];
-  if (!namesGiven) return true;
-  if (!process || !process[0]) return false;
-  // Comma-separated list, exact match, with surrounding spaces tolerated.
-  for (const char *start = names;;) {
-    while (*start == ' ' || *start == ',') ++start;
-    if (!*start) break;
-    const char *end = start;
-    while (*end && *end != ',') ++end;
-    size_t length = static_cast<size_t>(end - start);
-    while (length && start[length - 1] == ' ') --length;
-    if (length == strlen(process) && !strncmp(start, process, length)) return true;
-    if (!*end) break;
-    start = end + 1;
-  }
-  return false;
+  static const bool selected = PE_parse_boot_arg_str("native-gpu-backend", mode, sizeof mode);
+  static const bool listed = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names);
+  return selected && pianoSelectNative(mode, listed ? names : nullptr, process);
 }
 
 // Only MetalPluginName / MetalPluginClassName change; every other property is passed
@@ -186,7 +145,10 @@ OSObject *backendProperty(const char *key, OSObject *value)
 
   const char *replacement = isPluginName ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
   if (!strcmp(string->getCStringNoCopy(), replacement)) return value;
-  return OSString::withCString(replacement);
+  OSString *plugin = OSString::withCString(replacement);
+  if (!plugin) return value;
+  value->release();  // The caller receives the retained replacement instead.
+  return plugin;
 }
 }  // namespace
 
