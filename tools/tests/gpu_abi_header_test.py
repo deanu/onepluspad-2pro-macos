@@ -2,7 +2,7 @@
 """Check the kernel ABI header stays in sync with the Route 3 userland ABI.
 
 Phase 1.1: the header declares method 17-20, the manifest structures and the
-'STAT' status page. Those wire layouts must match the vendored
+'STAT' status page. Those wire layouts must match the selected
 rust/backend-xnu-adreno/src/abi.rs byte for byte, or a native client will be
 misread by the kernel. Also verifies the legacy Turnip layout is untouched.
 """
@@ -14,7 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoABI.h"
-ABI_RS = ROOT / "third_party/nativemetal/rust/backend-xnu-adreno/src/abi.rs"
+SOURCE = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "third_party/nativemetal"
+ABI_RS = SOURCE / "rust/backend-xnu-adreno/src/abi.rs"
 
 
 def main():
@@ -28,6 +29,10 @@ def main():
 
     header = HEADER.read_text()
     rs = ABI_RS.read_text()
+    expected = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+    check("ABI version", re.search(rf"NativeAdrenoAbiVersion\s*=\s*{expected}\b", header))
+    slots = re.findall(r"NativeAdrenoMethod\w+\s*=\s*(\d+)\b", header)
+    check("unique method IDs", len(slots) == len(set(map(int, slots))))
 
     # Method numbers and capability flags must match abi.rs.
     for name, value in (("SET_PRIORITY", 17), ("NOTE", 18),
