@@ -130,6 +130,9 @@ class NativeAdrenoSubmit final {
         uint32_t count=0;
         bool active=false;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+        /* A client's manifest scratch is overwritten by the very next call. */
+        uint32_t acquire_count=0;
+        NativeAdrenoVmScopeEntry acquire[NativeAdrenoVmScopeMaxEntries]{};
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
          * slot, kept says they are there), the client's GPU context, the source. */
         uint32_t word_count=0,context=0,source=0;

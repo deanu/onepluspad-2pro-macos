@@ -19,6 +19,17 @@ enum {
 };
 enum { NativeAdrenoMapFlagRequireUncached = 1 };
 
+#ifdef __cplusplus
+/* Route 3 interprets bit 4 as memory pressure. Offer only implemented
+ * capabilities; a seed-capable client would also expect surface generations. */
+static inline uint32_t nativeMetalQueryFlags(uint32_t flags, bool native, bool statusReady)
+{
+    if(!native)return flags;
+    return (flags & NativeAdrenoParamsHostImport) | NativeAdrenoParamsSubmitManifest |
+        (statusReady ? uint32_t(NativeAdrenoParamsStatusPage) : 0u);
+}
+#endif
+
 /* NativeAdrenoParamsGpuPrivate shares bit 4 with Adreno740 MemoryPressure.
  * Do not infer the A740 feature from the A830 flag. */
 enum {

@@ -111,8 +111,19 @@ void A830Fence::publishStatusPage() const
 {
     volatile NativeAdrenoSharedStatus *page=__atomic_load_n(&status_page_,__ATOMIC_ACQUIRE);
     if(!page)return;
+    /* The waiter can be interrupted by retirement. A contending writer requests a
+     * fresh snapshot and returns, leaving the current owner to drain it. */
+    if(__atomic_exchange_n(&status_writer_,2u,__ATOMIC_ACQ_REL))return;
+    do {
+        __atomic_exchange_n(&status_writer_,1u,__ATOMIC_ACQ_REL);
+        writeStatusSnapshot(page);
+        uint32_t active=1;
+        if(__atomic_compare_exchange_n(&status_writer_,&active,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+    } while(true);
+}
+void A830Fence::writeStatusSnapshot(volatile NativeAdrenoSharedStatus *page) const
+{
     uint32_t seq=__atomic_load_n(&page->seq,__ATOMIC_RELAXED);
-    if(seq&1u)++seq;
     __atomic_store_n(&page->seq,seq+1u,__ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     const uint32_t flags=fencePageFlags();
@@ -124,8 +135,9 @@ void A830Fence::publishStatusPage() const
     const volatile uint32_t *recovery=__atomic_load_n(&status_recovery_,__ATOMIC_ACQUIRE);
     __atomic_store_n(&page->flags,status,__ATOMIC_RELAXED);
     __atomic_store_n(&page->submitted,lastSubmitted(),__ATOMIC_RELAXED);
-    __atomic_store_n(&page->global_retired,completed(),__ATOMIC_RELAXED);
-    __atomic_store_n(&page->ring_retired[0],completed(),__ATOMIC_RELAXED);
+    const uint32_t retired=completed();
+    __atomic_store_n(&page->global_retired,retired,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->ring_retired[0],retired,__ATOMIC_RELAXED);
     __atomic_store_n(&page->ring_retired[1],0u,__ATOMIC_RELAXED);
     __atomic_store_n(&page->fault_epoch,__atomic_load_n(&status_fault_epoch_,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
     __atomic_store_n(&page->suspends,suspends?__atomic_load_n(suspends,__ATOMIC_RELAXED):0u,__ATOMIC_RELAXED);
@@ -326,6 +338,7 @@ void A830Fence::submitted(uint32_t seq)
     while((!any() || static_cast<int32_t>(seq-old)>0) &&
           !__atomic_compare_exchange_n(&submitted_,&old,seq,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
     __atomic_store_n(&any_submitted_,true,__ATOMIC_RELEASE);
+    publishStatusPage();
     armWatchdog();
 }
 

@@ -160,6 +160,13 @@ const char *stageName(unsigned stage)
 }
 }  // namespace
 
+// Match the plugin decision at open time. This is a wire-format choice only;
+// the caller's name never grants privileges.
+extern "C" bool piano_a830_native_client(const char *process)
+{
+  return gpuBackendWantsNative(process);
+}
+
 extern "C" void piano_a830_note(const char *format, ...)
 {
   char line[erhai_log::kFormatBufSize];
@@ -1301,7 +1308,7 @@ bool gpuMemPagedArg()
 bool gpuMaintScopedArg()
 {
   char value[16] = {};
-  if (!PE_parse_boot_argn("piano-gpu-maint", value, sizeof value - 1)) return false;
+  if (!PE_parse_boot_arg_str("piano-gpu-maint", value, sizeof value)) return false;
   return !strncmp(value, "scoped", sizeof value);
 }
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)

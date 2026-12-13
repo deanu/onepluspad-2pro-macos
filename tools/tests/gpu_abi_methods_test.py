@@ -52,7 +52,7 @@ def main():
     for method in ("SetPriority", "Note", "SubmitManifest", "GetSurfaceGen"):
         check(f"dispatch has case {method}",
               f"case NativeAdrenoMethod{method}:" in disp)
-    # Stage 1.3: 19 is implemented (it resolves the manifest into a scope and submits it); 20 is the only one still refused, because
+    # Stage 1.3: 19 is implemented (it resolves the manifest into a scope and submits it); 20 is refused, because
     # the paged VM tracks no per-BO surface generation.
     check("method 19 resolves a manifest scope and submits it",
           "submitManifest(request,&reply,clock)" in disp and "NativeAdrenoUserClient::submitManifest(" in cpp)
@@ -67,9 +67,9 @@ def main():
     for name in ("setPriority", "note"):
         check(f"declares {name}()", f"IOReturn {name}(" in hdr)
         check(f"implements {name}()", f"NativeAdrenoUserClient::{name}(" in cpp)
-    check("priority members present",
-          "priority_foreground_=0xff" in hdr and "priority_background_=0xff" in hdr)
-
+    check("single ring does not claim to reschedule",
+          "return kIOReturnUnsupported;" in count_block(cpp, "IOReturn NativeAdrenoUserClient::setPriority") and
+          "priority_foreground_" not in hdr and "priority_background_" not in hdr)
     # Turnip path untouched: methods 1..16 still all present.
     legacy = ["Query", "BoAlloc", "BoMap", "BoFree", "Submit", "WaitFence",
               "GetTimestamp", "GetStatus", "SetMetadata", "GetMetadata",
@@ -93,6 +93,16 @@ def main():
     check("the stage 1 device probe covers both pages and methods 17-20",
           all(t in probe for t in ("NM_STAT_TYPE", "NM_FN_TYPE", "kNmMethodSubmitManifest",
                                    "kNmMethodGetSurfaceGen", "kNmMethodSetPriority")))
+
+    check("manifest uses the same power and retry envelope as ordinary submission",
+          "method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest" in publish and
+          "connection->submit(method,input" in publish and "core.dispatch(method,input" in publish)
+    check("native query and mapping require a bound STAT page",
+          "!NativeAdrenoVm::scopedMaintenance() && gStatusPageDesc" in publish and
+          "nativeMetalQueryFlags(params.flags,native_metal_,statusPageReady())" in publish and
+          "if(!live_ || !statusPageReady())" in publish)
+    check("method 19 negative probes provide the required output buffer",
+          probe.count("sizeof(manifest), &fence, sizeof(fence)") == 3)
 
     # Stage 1.5: staged module, not shipped until the A830 CP_CONTEXT_SWITCH offsets are probed on the device.
     build = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/scripts/build-adreno830.py").read_text()

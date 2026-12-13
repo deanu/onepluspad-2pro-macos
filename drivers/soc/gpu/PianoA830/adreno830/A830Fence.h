@@ -91,7 +91,10 @@ class A830Fence final {
     const volatile uint32_t *status_suspends_=nullptr;
     const volatile uint32_t *status_recovery_=nullptr;
     uint32_t status_fault_epoch_=0;
+    /* 0 idle, 1 publishing, 2 another publication requested. IRQ writers never wait. */
+    mutable uint32_t status_writer_=0;
     void publishStatusPage() const;
+    void writeStatusSnapshot(volatile NativeAdrenoSharedStatus *page) const;
     const uint32_t *ext_lost_=nullptr;         /* optional external device-lost gate (g.gate.lost) */
     const uint32_t *ext_recovering_=nullptr;   /* optional external recovery gate (g.gate.recovering) */
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
@@ -213,6 +216,10 @@ public:
     void noteStatusFault();
     /* Synchronize the status page from the current fence/board state (called on every 'FN' publication and flag change). */
     void syncSharedStatus() const;
+    bool publishesStatus(const volatile NativeAdrenoSharedStatus *page) const
+    {
+        return page && __atomic_load_n(&status_page_,__ATOMIC_ACQUIRE)==page;
+    }
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
 };

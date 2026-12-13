@@ -299,6 +299,8 @@ def main():
             print(f'  ({name}: {note})')
         if name != 'test_sha256':
             runner.check(name, binary, expected)
+            if name in ('test_a830fence', 'test_p1vm', 'test_poolbypass'):
+                runner.check(name, binary, None, arguments=('--route3',), label=name + ' (Route 3)')
             continue
         runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
         if not args.firmware:

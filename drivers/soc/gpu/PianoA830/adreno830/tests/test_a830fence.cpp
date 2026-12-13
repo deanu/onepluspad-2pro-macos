@@ -16,6 +16,8 @@
 #include <chrono>
 #include <random>
 #include <thread>
+#include <memory>
+#include <vector>
 
 namespace {
 unsigned checks;
@@ -33,6 +35,9 @@ struct Rig {
     A830Irq irq;
 };
 
+/* Scheduled calls borrow rigs until a830HostShutdown joins their threads. */
+std::vector<std::unique_ptr<Rig>> rigs;
+std::unique_ptr<A830Fence> late;
 Rig *previous;
 Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t slice_ms=0,uint32_t initial_fence=0)
 {
@@ -42,7 +47,8 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
     adreno830_status_reset();
     gGic.reset();
     sink=Sink{};
-    Rig *rig=new Rig;
+    rigs.emplace_back(new Rig);
+    Rig *rig=rigs.back().get();
     rig->gpu.mask=A8XX_INT_MASK;
     gGic.level=[rig](uint32_t) {return rig->gpu.asserted();};
     A830FenceConfig fc{};
@@ -258,9 +264,9 @@ void watchdogHang()
     EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
-    /* the first look sets the signature; four more 500 ms looks without any change make 2 s: a hang */
-    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
-    for(int i=1;i<4;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    /* The first tick counts from arm. Four ticks with no fence progress make 2 s. */
+    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==500 && sink.lost==0);
+    for(int i=1;i<3;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
     EXPECT(rig->fence.watchdogStats().stalled_ms==1500);
     EXPECT(a830HostRunCalls(true)>=1);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
@@ -276,8 +282,8 @@ void watchdogProgress()
     Rig *rig=fresh(true,500,2000);
     rig->memptrs[1]=20;
     rig->fence.submitted(21);
-    /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
-    for(uint32_t i=0;i<12;++i) {
+    /* After the initial sample, CP-only progress can defer a hang three times. */
+    for(uint32_t i=0;i<4;++i) {
         rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,1000-i);
         EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
     }
@@ -430,7 +436,7 @@ void queueMeter()
     ++queueCases;
     /* The meter starts at the fence the CP reached before start(). */
     static uint32_t early[16]={0,50};
-    A830Fence *late=new A830Fence;   /* kept, like the rigs: its watchdog call stays allocated */
+    late.reset(new A830Fence);   /* kept, like the rigs: its watchdog call stays allocated */
     A830FenceConfig config{};config.memptrs=early;config.watchdog_period_ms=3600000;config.hang_ms=3600000;
     EXPECT(late->start(config)==kIOReturnSuccess && late->queueSeen()==50);
     late->stopWatchdog();
@@ -475,13 +481,13 @@ void retirementWrap()
     EXPECT(adreno830_status.retired==2);
     rig->memptrs[1]=1;f.queueCompleted(a830Now(),true);
     f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);   /* fence zero is reserved */
     rig->memptrs[1]=0xffffffffu;f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     f.forceComplete(3);f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     rig->memptrs[1]=5;f.queueCompleted(a830Now(),true);
-    EXPECT(adreno830_status.retired==6);
+    EXPECT(adreno830_status.retired==5);
 }
 
 /* The accountant's second look: a completion that arrives in the middle of a pass (its interrupt on another CPU finds the accountant at
@@ -726,12 +732,15 @@ void statusPage()
     Rig *rig=fresh();
     volatile NativeAdrenoSharedStatus page{};
     volatile uint32_t suspends=0,recovery=0;
+    EXPECT(!rig->fence.publishesStatus(&page));
     rig->fence.setSharedStatus(&page,&suspends,&recovery);
+    EXPECT(rig->fence.publishesStatus(&page));
     EXPECT(page.magic==NativeAdrenoStatusPageMagic && page.version==NativeAdrenoStatusPageVer &&
            !(page.seq&1u) && page.submitted==0 && page.global_retired==0 && page.fault_epoch==0);
     A830WaitStats s{};
     const uint32_t seq0=page.seq;
     rig->fence.submitted(11);   /* the submit path hands the seqno to the fence before the CP sees it */
+    EXPECT(page.submitted==11 && page.global_retired==0 && !(page.seq&1u));
     complete(rig,11);           /* the CP's fence interrupt publishes both pages */
     EXPECT(rig->fence.wait(11,0,&s)==kIOReturnSuccess && page.submitted==11 && page.global_retired==11 &&
            page.ring_retired[0]==11 && page.ring_retired[1]==0 && (page.flags&NativeAdrenoStatusIrqRetire) &&
@@ -757,12 +766,24 @@ void statusPage()
     }
     writer.join();
     EXPECT(!bad);
+    auto faults=[&] {for(unsigned i=0;i<10000;++i)rig->fence.noteStatusFault();};
+    std::thread irq(faults);
+    faults();
+    irq.join();
+    EXPECT(page.fault_epoch==20002 && !(page.seq&1u) && page.global_retired==page.ring_retired[0]);
     rig->fence.clearLost();
     rig->fence.stopWatchdog();
 }
 
-int main()
+int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"--route3")) {
+        statusPage();
+        a830HostRunCalls(true);
+        a830HostShutdown();
+        std::puts("PASS: concurrent STAT publication");
+        return 0;
+    }
     basics();
     statusPage();
     racingWakeups();

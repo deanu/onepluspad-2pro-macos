@@ -9,7 +9,7 @@
 //   * 'FN'  page: unchanged in this work; a failure means the baseline itself is broken.
 //   * 'STAT' page: did not exist; kIOReturnNotFound / kIOReturnNotReady means stage 1.2 is absent.
 //   * method 17 with TWO u32: old kernel's dispatch entry required DisplayHold's 16 B record, so
-//     IOKit refused the size before reaching the core; kIOReturnSuccess proves SetPriority is live.
+//     IOKit refused the size before reaching the core; the FIFO driver rejects a valid hint as unsupported.
 //   * method 17 with 16 B op=NoteSync: proves DisplayHold still owns the other spelling of 17.
 //   * method 18: a bounded note, kIOReturnSuccess proves the case reached NativeAdrenoUserClient.
 //   * method 19: old kernel returned kIOReturnUnsupported for every well-sized record. Any other
@@ -19,7 +19,7 @@
 //
 // Build on the device (macOS 27.3 / CommandLineTools):
 //   clang -O2 -Wall -Wextra -o /tmp/stage1_probe stage1_probe.c
-// Run as root:
+// Run as root after selecting native-gpu-backend=hybrid agx-nmv2=stage1_probe:
 //   sudo /tmp/stage1_probe
 // Exit 0 means every check passed; any other exit means stop and roll back.
 
@@ -123,13 +123,18 @@ static void probe_fence_page(io_connect_t c)
     IOConnectUnmapMemory64(c, NM_FN_TYPE, mach_task_self(), addr);
 }
 
-static void probe_status_page(io_connect_t c)
+static void probe_status_page(io_connect_t c, int scoped)
 {
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     kern_return_t kr = IOConnectMapMemory64(c, NM_STAT_TYPE, mach_task_self(), &addr, &size,
                                             kIOMapAnywhere | kIOMapReadOnly);
     char detail[220];
+    if (scoped) {
+        check(kr == kIOReturnNotReady, "scoped STAT unavailable", kr_name(kr));
+        if (kr == KERN_SUCCESS) IOConnectUnmapMemory64(c, NM_STAT_TYPE, mach_task_self(), addr);
+        return;
+    }
     if (kr != KERN_SUCCESS || !addr || size < 64) {
         snprintf(detail, sizeof(detail), " %s size=%llu", kr_name(kr), (unsigned long long)size);
         check(0, "STAT page", detail);
@@ -148,15 +153,24 @@ static void probe_status_page(io_connect_t c)
     IOConnectUnmapMemory64(c, NM_STAT_TYPE, mach_task_self(), addr);
 }
 
-static void probe_methods(io_connect_t c)
+static void probe_methods(io_connect_t c, int scoped)
 {
     kern_return_t kr;
     char detail[160];
 
+    struct { uint32_t version, in_bits, out_bits, flags; uint64_t max_bytes; } params = {0};
+    kr = method(c, 1, NULL, 0, &params, sizeof(params));
+    snprintf(detail, sizeof(detail), " %s flags=%#x", kr_name(kr), params.flags);
+    check(kr == KERN_SUCCESS && params.version == 2 && (params.flags & (4u|8u|16u|32u)) == (scoped ? 8u : (8u|32u)),
+          "native query (run under hybrid with stage1_probe listed)", detail);
+
     uint32_t prio[2] = {1, 2};
     kr = method(c, kNmMethodSetPriority, prio, sizeof(prio), NULL, 0);
     snprintf(detail, sizeof(detail), " %s (two-u32 spelling)", kr_name(kr));
-    check(kr == KERN_SUCCESS, "M17 priority", detail);
+    check((unsigned)kr == kIOReturnUnsupported, "M17 FIFO priority", detail);
+    prio[0] = 3;
+    kr = method(c, kNmMethodSetPriority, prio, sizeof(prio), NULL, 0);
+    check((unsigned)kr == kIOReturnBadArgument, "M17 invalid priority", kr_name(kr));
 
     struct nm_display_hold hold = {0, 2u, 0};    /* op 2 = NoteSync, no state change */
     struct nm_display_reply hold_reply = {0};
@@ -176,17 +190,18 @@ static void probe_methods(io_connect_t c)
 
     /* Well-formed envelope but zero IB buffers: the submit path must refuse by Count, not by
      * dispatch Unsupported. Nothing is queued, so no GPU work can start. */
+    uint64_t fence = 0;  /* Method 19 requires an eight-byte output even on negative tests. */
     struct nm_manifest manifest;
     memset(&manifest, 0, sizeof(manifest));
     manifest.manifest_flags = kNmManifestFlagHas | kNmManifestFlagComplete;
     manifest.manifest_seq = 1;
-    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), NULL, 0);
+    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), &fence, sizeof(fence));
     snprintf(detail, sizeof(detail), " %s (zero buffers)", kr_name(kr));
     check((unsigned)kr != kIOReturnUnsupported && (unsigned)kr == kIOReturnBadArgument, "M19 manifest", detail);
 
     /* Unknown flag bit: submitManifest must validate before taking any reference. */
     manifest.manifest_flags |= 1u << 16;
-    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), NULL, 0);
+    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), &fence, sizeof(fence));
     snprintf(detail, sizeof(detail), " %s (unknown flag)", kr_name(kr));
     check((unsigned)kr == kIOReturnBadArgument, "M19 malformed", detail);
 
@@ -196,7 +211,7 @@ static void probe_methods(io_connect_t c)
     manifest.access_count = 1;
     manifest.accesses[0].handle = 1;
     manifest.accesses[0].pages_and_flags = kNmAccessRead;
-    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), NULL, 0);
+    kr = method(c, kNmMethodSubmitManifest, &manifest, sizeof(manifest), &fence, sizeof(fence));
     snprintf(detail, sizeof(detail), " %s (zero pages)", kr_name(kr));
     check((unsigned)kr == kIOReturnBadArgument, "M19 bad access", detail);
 
@@ -207,8 +222,10 @@ static void probe_methods(io_connect_t c)
     check((unsigned)kr == kIOReturnUnsupported, "M20 gen", detail);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int scoped = argc == 2 && !strcmp(argv[1], "--scoped");
+    if (argc != 1 && !scoped) return 2;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
                                                        IOServiceMatching("AGXAccelerator"));
     if (service == IO_OBJECT_NULL) {
@@ -225,8 +242,8 @@ int main(void)
 
     printf("STAGE1 ABI PROBE: uid=%u\n", (unsigned)getuid());
     probe_fence_page(conn);
-    probe_status_page(conn);
-    probe_methods(conn);
+    probe_status_page(conn, scoped);
+    probe_methods(conn, scoped);
     IOServiceClose(conn);
 
     printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);

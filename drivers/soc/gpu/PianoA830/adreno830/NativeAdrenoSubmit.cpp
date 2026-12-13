@@ -92,6 +92,12 @@ void NativeAdrenoSubmit::dropReferences(const uint64_t *handles,size_t count)
 }
 IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
 {
+    if(job.acquire_count) {
+        const NativeAdrenoVmScope scope{job.acquire,job.acquire_count,true,false};
+        if(job.fence && !job.cancelled && atOrAfter(completedValue(),job.fence) &&
+           vm_->acquireImportedScoped(&scope)!=kIOReturnSuccess)return poison();
+        job.acquire_count=0;
+    }
     IOReturn status=kIOReturnSuccess;
     uint32_t pending=0;
     for(uint32_t i=0;i<job.count;++i) {
@@ -240,6 +246,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         ++stats_.busy;
         return SUBMIT_REFUSE(QueueFull,kIOReturnBusy);
     }
+    job->acquire_count=0;
     for(size_t i=0;i<handle_count;++i) {
         const IOReturn status=vm_->holdJob(handles[i]);
         if(status) {
@@ -255,6 +262,11 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);
     }
+    /* Only an enabled, complete manifest can narrow completion maintenance.
+     * Legacy and incomplete submissions keep their existing unmap contract. */
+    const bool acquire=scope && scope->complete && scope->count && scope->entries &&
+        scope->count<=NativeAdrenoVmScopeMaxEntries && NativeAdrenoVm::scopedMaintenance() &&
+        vm_->needsAcquireWork(scope);
     if(context)ring_->useContext(context);
     uint32_t value=0;
     status=ring_->submitFramed(words,word_count,&value,source);
@@ -283,6 +295,10 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         /* kIOReturnNoResources: not even the drained ring takes it (only a larger submission than this object builds). */
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);
+    }
+    if(acquire) {
+        for(uint32_t i=0;i<scope->count;++i)job->acquire[i]=scope->entries[i];
+        job->acquire_count=scope->count;
     }
     job->fence=value;job->queue=queue;job->count=(uint32_t)handle_count;job->active=true;
     /* The packets as the ring got them, for a recovery's replay (2 KiB at most, into the replay store; the ring copied them already). */
@@ -317,6 +333,8 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
             const NativeAdrenoRingFence result=state(fence,nullptr);
             if(result==NativeAdrenoRingFenceArgument)return kIOReturnBadArgument;
             if(result==NativeAdrenoRingFenceComplete) {
+                /* A wait on the last fence also covers earlier scoped writes on this FIFO. */
+                if(NativeAdrenoVm::scopedMaintenance())return retireCompletedLocked();
                 if(Job *job=findLocked(fence)) {
                     const IOReturn status=releaseLocked(*job);
                     if(status)return status;

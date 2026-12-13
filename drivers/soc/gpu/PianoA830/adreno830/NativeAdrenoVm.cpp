@@ -1886,6 +1886,15 @@ uint64_t NativeAdrenoVm::pagedLeaf(uint64_t iova) const
     uint64_t descriptor=0;
     return ArmSmmu4KPagedLookup(&pg_->space,iova,&descriptor)?0:descriptor;
 }
+#ifdef ADRENO830_HOST_TEST
+/* Only after the host model stops. The fixture owns the quarantined pages and metadata. */
+void NativeAdrenoVm::discardHostFixture()
+{
+    delete pg_;pg_=nullptr;
+    if(lock_) {lockFree(lock_);lock_=nullptr;}
+    if(grow_lock_) {growLockFree(grow_lock_);grow_lock_=nullptr;}
+}
+#endif
 IOReturn NativeAdrenoVm::releasePaged()
 {
     if(!paged_ || attached_ || objects_)return kIOReturnBusy;

@@ -730,6 +730,7 @@ IOReturn NativeAdrenoUserClient::submitScoped(const NativeAdrenoAbiSubmit *reque
 #ifdef ADRENO830_MACOS
     submit_refusal_={};submit_refusal_.index=UINT32_MAX;
 #endif
+    (void)clock;  /* Wait fences are ordered on the ring. */
     if(!request || !reply)return SUBMIT_REFUSE(Other,kIOReturnBadArgument,0);
 #ifdef ADRENO830_MACOS
     submit_refusal_.count=request->buffer_count;
@@ -794,10 +795,16 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
     reply->fence=0;retry_fence_=0;
     if(!open_)return kIOReturnNotReady;
     /* Only the flags this kernel understands; a manifest that does not claim to be one is a malformed method 19. */
+    static_assert(uint32_t(NativeAdrenoVmScopeMaxEntries)==uint32_t(NativeAdrenoAbiMaxManifestLegacyAccesses));
+    const bool tagged=(request->manifest_flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
+    const size_t stride=tagged?sizeof(NativeAdrenoAbiSubmitAccess):sizeof(NativeAdrenoAbiSubmitAccessLegacy);
+    const uint32_t limit=tagged?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses;
     if((request->manifest_flags&~NativeAdrenoManifestFlagKnownMask) || !(request->manifest_flags&NativeAdrenoManifestFlagHasManifest) ||
-        request->access_count>NativeAdrenoAbiMaxManifestAccesses)return kIOReturnBadArgument;
+        request->access_count>limit)return kIOReturnBadArgument;
     for(uint32_t i=0;i<request->access_count;++i) {
-        const NativeAdrenoAbiSubmitAccess &access=request->accesses[i];
+        /* Both layouts share the first 16 bytes. Never fetch cpu_tag on an untagged record. */
+        NativeAdrenoAbiSubmitAccessLegacy access{};
+        memcpy(&access,reinterpret_cast<const uint8_t *>(request->accesses)+i*stride,sizeof access);
         const uint32_t pages=access.pages_and_flags&NativeAdrenoAccessPageCountMask;
         const uint8_t kind=uint8_t((access.pages_and_flags>>30)&3u);
         if(!access.handle || !pages || !kind)return kIOReturnBadArgument;
@@ -852,17 +859,13 @@ IOReturn NativeAdrenoUserClient::attachStatus(const NativeAdrenoStatus *status)
     status_=status;
     return kIOReturnSuccess;
 }
-/* Route 3 method 17: record the requested priority. This kernel has no Route 3
- * priority switch (Adreno740's driveSwitch is not present here), so the values
- * are diagnostic only and do not change submission ordering. 3 is reserved by
- * the upstream ABI, 4/5 are not valid priorities. */
+/* One FIFO ring, no priority scheduler. The plugin treats this as a hint.
+ * Never acknowledge a scheduling change that did not happen. */
 IOReturn NativeAdrenoUserClient::setPriority(uint32_t foreground,uint32_t background)
 {
     if(!open_)return kIOReturnNotReady;
     if(foreground>5 || background>5 || foreground==3)return kIOReturnBadArgument;
-    priority_foreground_=foreground;
-    priority_background_=background;
-    return kIOReturnSuccess;
+    return kIOReturnUnsupported;
 }
 
 /* Route 3 method 18: a bounded diagnostic note. The request is size-checked by
@@ -1065,7 +1068,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         if(!status)memcpy(output,&reply,sizeof(reply));
         break;
     }
-    /* Route 3 methods, stage 1. 17, 18 and 19 are implemented: 17 records a priority (advisory), 18 validates a bounded note, 19 is
+    /* Route 3 methods, stage 1. 17 rejects priority changes on a single ring, 18 validates a bounded note, 19 is
      * method 5's submission plus a resolved access manifest. 20 (GetSurfaceGen) still returns unsupported: it needs the per-BO surface
      * generation the paged VM does not track, so a client must not rely on it (Params.flags negotiation, stage 1.4b). */
     case NativeAdrenoMethodSetPriority: {

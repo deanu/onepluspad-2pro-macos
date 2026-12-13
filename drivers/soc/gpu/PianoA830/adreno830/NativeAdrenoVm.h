@@ -140,7 +140,7 @@ extern "C" int (*native_adreno_line_audit)(uint64_t physical,size_t bytes,uint32
  * Turnip path and any manifest-less submit keep today's behaviour byte for byte. */
 extern "C" volatile uint32_t native_adreno_vm_scoped;
 extern "C" volatile uint32_t native_adreno_vm_scope[4];   /* [0] scoped submits, [1] entries, [2] mappings skipped, [3] fallbacks */
-enum : uint32_t {NativeAdrenoVmScopeMaxEntries=40};   /* ABI: NativeAdrenoAbiMaxManifestAccesses */
+enum : uint32_t {NativeAdrenoVmScopeMaxEntries=60};   /* 960 bytes of 16-byte legacy entries */
 enum : uint8_t {NativeAdrenoVmScopeRead=1,NativeAdrenoVmScopeWrite=2};
 struct NativeAdrenoVmScopeEntry {
     uint64_t handle;   /* the VM map handle of the BO */
@@ -411,6 +411,9 @@ public:
     void pagedStats(NativeAdrenoVmPagedStats *out) const;
     /* After detach (no mapping left) and once no walker can reach the space (the bank disabled): every table and chunk back. */
     IOReturn releasePaged();
+#ifdef ADRENO830_HOST_TEST
+    void discardHostFixture();
+#endif
     /* The leaf the tables hold for iova (0: none), for tests and the fault detail. */
     uint64_t pagedLeaf(uint64_t iova) const;
 #ifdef ADRENO830_MACOS

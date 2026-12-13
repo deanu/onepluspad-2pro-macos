@@ -132,8 +132,9 @@ static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova
 }
 static NativeAdrenoVmPagedStats stats(const NativeAdrenoVm &vm) {NativeAdrenoVmPagedStats s;vm.pagedStats(&s);return s;}
 /* A poisoned VM keeps every page and reference by design; the host frees the doubles' storage by hand. */
-static void scrap()
+static void scrap(Paged &p)
 {
+    p.vm.discardHostFixture();
     for(auto *d:fixture.live) {std::free(d->raw);delete d;}
     fixture.live.clear();
     for(void *m:fixture.metadata)std::free(m);
@@ -351,7 +352,7 @@ static void trimOrder()
     OK(clientMap(p.vm,&bo,UINT64_C(0x100000000),3,&h,true)==kIOReturnNotReady);
     prog.tlb_limit=0;
     OK(!bo.release() && p.vm.detach()==kIOReturnBusy && p.vm.releasePaged()==kIOReturnBusy);   /* nothing is given back */
-    scrap();
+    scrap(p);
 }
 /* P1b: one tick's trim stops once its budget is spent and the next tick goes on; neighbouring unmaps share a 2 MiB-block range;
  * more pending ranges than slots start a sweep that also resumes tick by tick. */
@@ -404,7 +405,7 @@ static void publishFailure()
        bo.quarantined());
     fixture.cache_fail_call=0;
     OK(p.vm.detach()==kIOReturnBusy && p.vm.releasePaged()==kIOReturnBusy);
-    scrap();
+    scrap(p);
 }
 
 /* ---- the gpu-paged0c H-on peak (console.out:48282-48300) ------------------------------------------------------------------------- */
@@ -656,6 +657,11 @@ static void scoped()
 
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"--route3")) {
+        scoped();
+        std::puts("PASS: scoped VM maintenance");
+        return 0;
+    }
     const bool full=argc>1 && !strcmp(argv[1],"--replay");
     if(full) {replay(true);return 0;}
     image();
