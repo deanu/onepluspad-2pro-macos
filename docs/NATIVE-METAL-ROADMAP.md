@@ -1,5 +1,7 @@
 # A830 原生 Metal（Route 3）迁移路线图
 
+> 历史记录。双仓库开发、固定版本和启动参数以 [nm-plan.md](../nm-plan.md) 为准。受控实验使用 hybrid。
+
 分支：`nm-native-a830`。策略：**前期 Turnip / Route 3 并行，长期转向原生 Metal**。
 本分支由维护者自行维护，不与上游 `dev` 对齐，也不以性能对比作为前置条件。
 
