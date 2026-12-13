@@ -27,7 +27,7 @@ def main():
         if not cond:
             ok = False
 
-    header = HEADER.read_text()
+    header = HEADER.read_text() + (HEADER.parents[1] / "native-metal/NativeMetalABI.h").read_text()
     rs = ABI_RS.read_text()
     expected = int(sys.argv[2]) if len(sys.argv) > 2 else 2
     check("ABI version", re.search(rf"NativeAdrenoAbiVersion\s*=\s*{expected}\b", header))
