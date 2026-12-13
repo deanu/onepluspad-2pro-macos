@@ -31,6 +31,7 @@ def main():
     rs = ABI_RS.read_text()
     expected = int(sys.argv[2]) if len(sys.argv) > 2 else 2
     check("ABI version", re.search(rf"NativeAdrenoAbiVersion\s*=\s*{expected}\b", header))
+    check("Rust ABI version", f"pub const NATIVE_ADRENO_ABI_VERSION: u32 = {expected};" in rs)
     slots = re.findall(r"NativeAdrenoMethod\w+\s*=\s*(\d+)\b", header)
     check("unique method IDs", len(slots) == len(set(map(int, slots))))
 
