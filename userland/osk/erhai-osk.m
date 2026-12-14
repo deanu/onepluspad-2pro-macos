@@ -5,7 +5,7 @@
 //
 // Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist. Uses
 // IOKit notifications on dispatch_get_main_queue() with zero polling:
-//   - ErhaiKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
+//   - ErhaiKeyboard's "erhai-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - External keyboard IOHIDDevice arrival/termination (usage page 0x01, usage 0x06)
 //
 // Diagnostics:
@@ -27,7 +27,7 @@
 
 #define APP_ID "org.erhai.osk"
 #define COVER_CLASS "ErhaiKeyboard"
-#define COVER_ATTACH_KEY "piano-keyboard-attached"
+#define COVER_ATTACH_KEY "erhai-keyboard-attached"
 
 typedef Boolean (*UABoolGetFn)(void);
 typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,

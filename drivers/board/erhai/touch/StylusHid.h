@@ -2,14 +2,14 @@
 // Copyright (c) 2026 Leo Zhang.
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // Pen descriptor and report codec adapted for NT36536.
-#ifndef PIANO_TOUCH_STYLUS_HID_MODEL_H
-#define PIANO_TOUCH_STYLUS_HID_MODEL_H
+#ifndef SM8750_TOUCH_STYLUS_HID_MODEL_H
+#define SM8750_TOUCH_STYLUS_HID_MODEL_H
 
 #include "TouchRotation.h"
 #include <stdint.h>
 #include <stddef.h>
 
-namespace pianotouch::stylus {
+namespace erhaitouch::stylus {
 constexpr int32_t kPanelW=33920,kPanelH=24000;
 inline uint16_t le16(const uint8_t *p){return p[0]|uint16_t(p[1])<<8;}
 template<class T> constexpr T clamp(T x,T lo,T hi){return x<lo?lo:x>hi?hi:x;}
@@ -204,7 +204,7 @@ inline void put16(uint8_t *out, int32_t value)
 }
 }  // namespace detail
 
-// Clamp in panel space, then rotate clockwise as PianoTouch does. Scale the
+// Clamp in panel space, then rotate clockwise as ErhaiTouch does. Scale the
 // rotated desktop onto the descriptor's fixed logical bounds, rounding to the
 // nearest integer. The signed tilt components follow the same clockwise transform.
 inline PenSample mapPen(PenSample sample, uint32_t degrees)
@@ -297,5 +297,5 @@ bool scanCommand(bool enabled,Write write,Read read,Sleep sleep){
     }
     return false;
 }
-} // namespace pianotouch::stylus
+} // namespace erhaitouch::stylus
 #endif

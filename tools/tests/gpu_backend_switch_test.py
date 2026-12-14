@@ -24,7 +24,7 @@ def boot_arg_value(line: str, name: str):
 
 CASES = [
     ("", "nmm5", False, "no args: turnip default"),
-    ("piano-gpu=2", "nmm5", False, "unrelated args: turnip default"),
+    ("sm8750-gpu=2", "nmm5", False, "unrelated args: turnip default"),
     ("native-gpu-backend=turnip", "nmm5", False, "explicit turnip"),
     ("native-gpu-backend=native", "nmm5", True, "native, unrestricted"),
     ("native-gpu-backend=native agx-nmv2=nmm5", "nmm5", True, "whitelisted client"),
@@ -46,7 +46,7 @@ CASES = [
 
 
 def main():
-    header = ROOT / "drivers/soc/gpu/PianoA830/native-metal/BackendSelector.h"
+    header = ROOT / "drivers/soc/gpu/Sm8750Gpu/native-metal/BackendSelector.h"
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "policy.cpp"
         binary = Path(d) / "policy"
@@ -57,7 +57,7 @@ def main():
             if 'agx-nmv2=' in line:
                 names = line.split('agx-nmv2=', 1)[1]
             args = [json.dumps(mode), 'nullptr' if names is None else json.dumps(names), json.dumps(process)]
-            lines.append(f'if (pianoSelectNative({", ".join(args)}) != {str(expected).lower()}) return {i+1};')
+            lines.append(f'if (sm8750SelectNative({", ".join(args)}) != {str(expected).lower()}) return {i+1};')
         src.write_text("\n".join(lines + ["}"]))
         subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)], check=True)
         rc = subprocess.run([str(binary)]).returncode
@@ -76,10 +76,10 @@ def main():
         "boot_build_kc", ROOT / "tools/boot-build-kc.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    line = ("-v sheng-smp=1 native-gpu-backend=turnip agx-nmv2=nmm5 piano-gpu=2 "
-            "rootauth=0 piano-usb=2 piano-wifi=8 piano-rotate=3 sm8750-bt=1 "
+    line = ("-v sheng-smp=1 native-gpu-backend=turnip agx-nmv2=nmm5 sm8750-gpu=2 "
+            "rootauth=0 sm8750-usb=2 sm8750-wifi=8 sm8750-rotate=3 sm8750-bt=1 "
             "offline-apfs-load=1 native-ufs-root=1 union-hide-lower=1 "
-            "piano-usb-shell=1 data-persist=2 " + "piano-gpu-trace=1 k27-deny-exec=/a,/b,/c " * 30)
+            "sm8750-usb-shell=1 data-persist=2 " + "sm8750-gpu-trace=1 k27-deny-exec=/a,/b,/c " * 30)
     head, tail = mod.split_boot_args(line)
     head = head.decode() if isinstance(head, bytes) else (head or "")
     tail = tail.decode() if isinstance(tail, bytes) else (tail or "")
@@ -90,7 +90,7 @@ def main():
     print(f"PASS  both tokens in CommandLine head ({len(head)} B, cap {mod.COMMAND_LINE_HEAD_CAP})")
 
     # The kernel helper must be wired into all three copyProperty overloads.
-    src = (ROOT / "drivers/soc/gpu/PianoA830/board/PianoA830.cpp").read_text()
+    src = (ROOT / "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp").read_text()
     if src.count("backendProperty(") < 4:
         print("FAIL  backendProperty not wired into all copyProperty overloads")
         return 1

@@ -6,11 +6,11 @@
 // models wired to a simulated controller and can make any step fail. Nothing here maps memory, sleeps by itself or reaches an address
 // outside the windows the owner mapped.
 //
-// Level 2 (power), steps 201..205: the PMU lock; the shared rails (PianoWcnRails.h get, PIANO_WCN_BT); BT_EN's APID and owner (EE 0,
+// Level 2 (power), steps 201..205: the PMU lock; the shared rails (Sm8750WcnRails.h get, SM8750_WCN_BT); BT_EN's APID and owner (EE 0,
 // else stop: the apps processor cannot write it), its kind (an LV/MV PMIC GPIO) and registers; the DT's configuration when it is not
 // already there (BtHw.h: VIN, pull, mode, enable, level low first); low for 100 ms when it was found high; high, read back; the lock
 // given back; the PMU's 50 ms.
-// Level 3 (UART), steps 301..306: the QUP2 votes (the five bits of 0x52010 under PianoA830's GCC vote lock, only ever added) and the
+// Level 3 (UART), steps 301..306: the QUP2 votes (the five bits of 0x52010 under Sm8750Gpu's GCC vote lock, only ever added) and the
 // five branches running; SE6's protocol (UART), FIFO interface and FIFO depths; the SE6 clock source (a DFS level when the boot chain
 // enabled DFS, else the RCG programmed to its table entry for 115200 x 16); the engine's set-up at 115200 8N1 with hardware flow
 // control (GeniUart.h planUart), polled, FIFO mode, and its receiver started; then the four pins to qup2_se6 with the DT's pulls and 2 mA; the
@@ -87,10 +87,10 @@ struct Hw {
   void (*udelay)(void *ctx, unsigned us) = nullptr;
   void (*msleep)(void *ctx, unsigned ms) = nullptr;
   uint64_t (*nowUs)(void *ctx) = nullptr;
-  int (*voteLock)(void *ctx, int take) = nullptr;     // PianoA830's sm8750_gcc_vote_owner around 0x52010. 0: taken (or given)
-  int (*pmuLock)(void *ctx, int take) = nullptr;      // PianoWcnRails.h piano_wcn_pmu_lock. 0, or negative (busy)
-  int (*railsGet)(void *ctx) = nullptr;               // piano_wcn_rails_get(PIANO_WCN_BT). 0, or negative
-  unsigned (*railsPut)(void *ctx, bool release) = nullptr;   // piano_wcn_rails_put(PIANO_WCN_BT [| PIANO_WCN_RELEASE]): owners left
+  int (*voteLock)(void *ctx, int take) = nullptr;     // Sm8750Gpu's sm8750_gcc_vote_owner around 0x52010. 0: taken (or given)
+  int (*pmuLock)(void *ctx, int take) = nullptr;      // Sm8750WcnRails.h sm8750_wcn_pmu_lock. 0, or negative (busy)
+  int (*railsGet)(void *ctx) = nullptr;               // sm8750_wcn_rails_get(SM8750_WCN_BT). 0, or negative
+  unsigned (*railsPut)(void *ctx, bool release) = nullptr;   // sm8750_wcn_rails_put(SM8750_WCN_BT [| SM8750_WCN_RELEASE]): owners left
   int (*btEnInfo)(void *ctx, BtEnInfo *out) = nullptr;       // BT_EN's APID, owner, TYPE/SUBTYPE. 0, or negative
   int (*pmicRead)(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) = nullptr;   // observer channel. 0, or negative
   int (*pmicWrite)(void *ctx, uint8_t reg, uint8_t value) = nullptr;   // the owner channel (EE 0 only). 0, or negative
@@ -107,7 +107,7 @@ struct FwIo {
 
 struct Options {
   unsigned level = 0;                  // sm8750-bt: 2 power, 3 + UART, 4 + controller
-  bool release = true;                 // the rails put with PIANO_WCN_RELEASE when this driver gives them up
+  bool release = true;                 // the rails put with SM8750_WCN_RELEASE when this driver gives them up
   unsigned btEnLowMs = kBtEnLowMs, pmuMs = kPmuPowerUpMs;
   int32_t maxClockErrorPpm = 25000;    // a serial clock further than 2.5 % from the baud rate is refused
   SetupOptions setup;                  // level 4
@@ -145,7 +145,7 @@ struct UartState {
 };
 
 // ------------------------------------------------------------------------------------------------------------ small helpers
-// The TLMM control word of a pin state: pull (-1 down, 0 none, 1 up), function, drive in mA (2..16), output enable (PianoWifi's).
+// The TLMM control word of a pin state: pull (-1 down, 0 none, 1 up), function, drive in mA (2..16), output enable (Sm8750Wifi's).
 inline uint32_t pinConfig(int pull, unsigned function, unsigned driveMa, bool output)
 {
   const uint32_t pullBits = pull < 0 ? 1u : pull > 0 ? 3u : 0u;
@@ -556,7 +556,7 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
   if (!hwUsable(hw) || !hw.pmuLock || !hw.railsGet || !hw.railsPut || !hw.btEnInfo || !hw.pmicRead || !hw.pmicWrite)
     return s.step = -kStepRails, s.error = kBtArgument;
 
-  announce(hw, kStepRails, "the PMU lock and the shared rails (PianoWcnRails.h)");
+  announce(hw, kStepRails, "the PMU lock and the shared rails (Sm8750WcnRails.h)");
   if (hw.pmuLock(hw.ctx, 1)) return s.step = -kStepRails, s.error = kBtPmuLock;
   s.railsRc = hw.railsGet(hw.ctx);
   if (s.railsRc) return failed(kStepRails, kBtRails, true);

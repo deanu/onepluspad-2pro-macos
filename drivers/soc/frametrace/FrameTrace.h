@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Frame timeline ring shared by the GPU (PianoA830) and display (NativeGopDisplay) drivers and read by userland/bench.
+// Frame timeline ring shared by the GPU (Sm8750Gpu) and display (NativeGopDisplay) drivers and read by userland/bench.
 //
 // Off by default. While off, a trace point costs one relaxed load of the ring's `on` word and a predicted branch: no clock read,
 // no store, no lock. Root turns a ring on with machdep.erhai_trace_<name>_on=1 (the first time allocates the entries, every time
@@ -14,7 +14,7 @@
 
 // Event kinds. a/b/c meaning per kind; 0 when unused.
 enum {
-  // GPU ring (PianoA830)
+  // GPU ring (Sm8750Gpu)
   kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: queue
   kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one, c: 1 when the pass came from a poll
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
@@ -32,8 +32,8 @@ enum {
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: GPU fence the frame waits for (0: none), c: content generation (low 32 bits)
   kErhaiTraceFenceDone = 18,    // a: content, b: fence, c: bit0 retired, bit1 GPU answered, bit2 fenced, bit3 refresh job
-  kErhaiTraceFlipRequest = 19,  // a: content (PianoDpu flip call starts)
-  kErhaiTraceFlipDone = 20,     // a: content, b: PianoDpu result | latched << 16, c: flush-to-latch us (the call returned)
+  kErhaiTraceFlipRequest = 19,  // a: content (Sm8750Dpu flip call starts)
+  kErhaiTraceFlipDone = 20,     // a: content, b: Sm8750Dpu result | latched << 16, c: flush-to-latch us (the call returned)
   kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 cont time - latchAbs; 0x80000000 if 0)
   kErhaiTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options

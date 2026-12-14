@@ -23,29 +23,29 @@ taken over.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
-diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index d8bb95c..fc3c1a8 100644
---- a/osfmk/arm64/piano_pm.c
-+++ b/osfmk/arm64/piano_pm.c
-@@ -295,6 +295,8 @@ piano_tcs_wr32_sync(uint32_t off, uint32_t val)
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -295,6 +295,8 @@ sm8750_tcs_wr32_sync(uint32_t off, uint32_t val)
  	}
  }
  
-+static void piano_rpmh_emit_printf(void *ctx, const char *line);
++static void sm8750_rpmh_emit_printf(void *ctx, const char *line);
 +
  static void
- piano_rpmh_ensure_init(void)
+ sm8750_rpmh_ensure_init(void)
  {
-@@ -330,6 +332,16 @@ piano_rpmh_ensure_init(void)
- 	if (piano_rsc_drv2 != NULL) {
- 		for (uint32_t t = 0; t < PIANO_RPMH_TOTAL_TCS; t++) {
- 			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
-+			if (t < PIANO_RPMH_ACTIVE_TCS_CNT) {
+@@ -330,6 +332,16 @@ sm8750_rpmh_ensure_init(void)
+ 	if (sm8750_rsc_drv2 != NULL) {
+ 		for (uint32_t t = 0; t < SM8750_RPMH_TOTAL_TCS; t++) {
+ 			uint32_t en = sm8750_rsc_rd32(sm8750_tcs_off(t, SM8750_RSC_TCS_CMD_ENABLE));
++			if (t < SM8750_RPMH_ACTIVE_TCS_CNT) {
 +				/* The boot chain's completed transfers: CMD_ENABLE is cleared, its bus votes stand. */
-+				for (uint32_t c = 0; c < piano_rpmh_ncpt; c++) {
-+					uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR));
-+					uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA));
-+					if (piano_rpmh_seed_boot_word(&piano_rpmh_cache, a, d)) {
++				for (uint32_t c = 0; c < sm8750_rpmh_ncpt; c++) {
++					uint32_t a = sm8750_rsc_rd32(sm8750_tcs_cmd_off(t, c, SM8750_RSC_TCS_CMD_ADDR));
++					uint32_t d = sm8750_rsc_rd32(sm8750_tcs_cmd_off(t, c, SM8750_RSC_TCS_CMD_DATA));
++					if (sm8750_rpmh_seed_boot_word(&sm8750_rpmh_cache, a, d)) {
 +						en &= ~(1u << c);
 +					}
 +				}
@@ -53,19 +53,19 @@ index d8bb95c..fc3c1a8 100644
  			if (en == 0u) {
  				continue;
  			}
-@@ -356,6 +368,7 @@ piano_rpmh_ensure_init(void)
+@@ -356,6 +368,7 @@ sm8750_rpmh_ensure_init(void)
  	 */
- 	piano_rpmh_preserve_mmcx_sleep(&piano_rpmh_cache);
- 	printf("piano-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
-+	piano_rpmh_emit_boot_votes(&piano_rpmh_cache, piano_rpmh_emit_printf, NULL);
- 	os_atomic_store(&piano_rpmh_init_state, 2u, release);
+ 	sm8750_rpmh_preserve_mmcx_sleep(&sm8750_rpmh_cache);
+ 	printf("sm8750-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
++	sm8750_rpmh_emit_boot_votes(&sm8750_rpmh_cache, sm8750_rpmh_emit_printf, NULL);
+ 	os_atomic_store(&sm8750_rpmh_init_state, 2u, release);
  }
  
-diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
 index a168830..2ee24dc 100644
---- a/osfmk/arm64/piano_rpmh.h
-+++ b/osfmk/arm64/piano_rpmh.h
-@@ -179,6 +179,8 @@ struct piano_rpmh_cache_entry {
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -179,6 +179,8 @@ struct sm8750_rpmh_cache_entry {
  	bool     keepalive;
  	bool     is_adsp_proxy;
  	bool     arc_withdraw; /* true for SM8750 SLV_ARC entries */
@@ -73,8 +73,8 @@ index a168830..2ee24dc 100644
 +	bool     boot_word;    /* the awake value is the boot chain's word left in an ACTIVE TCS */
  };
  
- struct piano_rpmh_name {
-@@ -247,6 +249,26 @@ piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
+ struct sm8750_rpmh_name {
+@@ -247,6 +249,26 @@ sm8750_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
  	return false;
  }
  
@@ -84,14 +84,14 @@ index a168830..2ee24dc 100644
 + * unless a path is tagged ALWAYS; so none of them keeps a vote the boot chain left once the CPUs are down.
 + */
 +static inline bool
-+piano_rpmh_is_hlos_bcm_name(const uint8_t id[8])
++sm8750_rpmh_is_hlos_bcm_name(const uint8_t id[8])
 +{
 +	static const char *const bcms[] = {
 +		"ACV", "CE0", "CN0", "CN1", "CO0", "LP0", "MC0", "MM0", "MM1", "QUP0",
 +		"QUP1", "QUP2", "SH0", "SH1", "SN0", "SN2", "SN3", "SN4", "UBW0",
 +	};
 +	for (uint32_t i = 0; i < (uint32_t)(sizeof(bcms) / sizeof(bcms[0])); i++) {
-+		if (piano_rpmh_name_eq8(id, bcms[i])) {
++		if (sm8750_rpmh_name_eq8(id, bcms[i])) {
 +			return true;
 +		}
 +	}
@@ -99,9 +99,9 @@ index a168830..2ee24dc 100644
 +}
 +
  static inline bool
- piano_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
+ sm8750_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
  {
-@@ -763,6 +785,8 @@ piano_rpmh_cache_get_or_add(struct piano_rpmh_cache *c, uint32_t addr, uint8_t s
+@@ -763,6 +785,8 @@ sm8750_rpmh_cache_get_or_add(struct sm8750_rpmh_cache *c, uint32_t addr, uint8_t s
  	}
  	e->is_adsp_proxy = false;
  	e->arc_withdraw = false;
@@ -110,23 +110,23 @@ index a168830..2ee24dc 100644
  	return e;
  }
  
-@@ -875,6 +899,15 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
- 						e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
+@@ -875,6 +899,15 @@ sm8750_rpmh_seed_from_cmddb(struct sm8750_rpmh_cache *c, const void *blob, size_t
+ 						e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
  						c->dirty = true;
  					}
-+				} else if (piano_rpmh_is_hlos_bcm_name(ent_id)) {
++				} else if (sm8750_rpmh_is_hlos_bcm_name(ent_id)) {
 +					/* 0 in the SLEEP set even before a driver or the boot chain's word names its awake value. */
-+					struct piano_rpmh_cache_entry *e =
-+					    piano_rpmh_cache_get_or_add(c, ent_addr, PIANO_CMD_DB_SLV_BCM);
++					struct sm8750_rpmh_cache_entry *e =
++					    sm8750_rpmh_cache_get_or_add(c, ent_addr, SM8750_CMD_DB_SLV_BCM);
 +					if (e != NULL) {
 +						e->bcm_withdraw = true;
-+						e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++						e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
 +						c->dirty = true;
 +					}
  				}
- 			} else if (slv_id == PIANO_CMD_DB_SLV_ARC) {
- 				if (piano_rpmh_name_eq8(ent_id, "mmcx.lvl")) {
-@@ -897,6 +930,31 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+ 			} else if (slv_id == SM8750_CMD_DB_SLV_ARC) {
+ 				if (sm8750_rpmh_name_eq8(ent_id, "mmcx.lvl")) {
+@@ -897,6 +930,31 @@ sm8750_rpmh_seed_from_cmddb(struct sm8750_rpmh_cache *c, const void *blob, size_t
  	return true;
  }
  
@@ -135,21 +135,21 @@ index a168830..2ee24dc 100644
 + * CMD_ENABLE when a transfer completes but keeps ADDR/DATA, and RPMh keeps the DRV's last vote, so a bus
 + * vote seen here is still in force. Read in TCS then command order, a later word replaces an earlier one.
 + * A non-keepalive BCM's word becomes its awake value and its SLEEP value is 0 (Linux's icc_sync_state
-+ * leaves no boot vote in the SLEEP bucket); ARC and VRM words are left to piano_rpmh_seed_tcs_slot.
++ * leaves no boot vote in the SLEEP bucket); ARC and VRM words are left to sm8750_rpmh_seed_tcs_slot.
 + * Returns true when the word was taken.
 + */
 +static inline bool
-+piano_rpmh_seed_boot_word(struct piano_rpmh_cache *c, uint32_t addr, uint32_t data)
++sm8750_rpmh_seed_boot_word(struct sm8750_rpmh_cache *c, uint32_t addr, uint32_t data)
 +{
-+	if (addr == 0u || piano_rpmh_find_bcm_meta(c, addr) == NULL) {
++	if (addr == 0u || sm8750_rpmh_find_bcm_meta(c, addr) == NULL) {
 +		return false;
 +	}
-+	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, addr, PIANO_CMD_DB_SLV_BCM);
++	struct sm8750_rpmh_cache_entry *e = sm8750_rpmh_cache_get_or_add(c, addr, SM8750_CMD_DB_SLV_BCM);
 +	if (e == NULL || e->keepalive) {
 +		return false; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
 +	}
-+	e->wake_val = data & ~PIANO_BCM_COMMIT_BIT;
-+	e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++	e->wake_val = data & ~SM8750_BCM_COMMIT_BIT;
++	e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
 +	e->boot_word = true;
 +	c->dirty = true;
 +	return true;
@@ -157,18 +157,18 @@ index a168830..2ee24dc 100644
 +
  /* Record an existing TCS slot vote discovered at UEFI boot handoff. */
  static inline void
- piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
-@@ -911,6 +969,9 @@ piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t ad
+ sm8750_rpmh_seed_tcs_slot(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
+@@ -911,6 +969,9 @@ sm8750_rpmh_seed_tcs_slot(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t ad
  	if (e->keepalive) {
  		return; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
  	}
-+	if (state == PIANO_RPMH_STATE_SLEEP && (e->slv_id == PIANO_CMD_DB_SLV_BCM || e->arc_withdraw)) {
++	if (state == SM8750_RPMH_STATE_SLEEP && (e->slv_id == SM8750_CMD_DB_SLV_BCM || e->arc_withdraw)) {
 +		return; /* The boot chain's SLEEP set is not carried over: BCMs and SM8750 ARCs sleep at 0 (Linux rpmh_flush). */
 +	}
- 	if (e->slv_id == PIANO_CMD_DB_SLV_BCM && !e->keepalive && state != PIANO_RPMH_STATE_SLEEP) {
- 		e->wake_val = data & ~PIANO_BCM_COMMIT_BIT;
+ 	if (e->slv_id == SM8750_CMD_DB_SLV_BCM && !e->keepalive && state != SM8750_RPMH_STATE_SLEEP) {
+ 		e->wake_val = data & ~SM8750_BCM_COMMIT_BIT;
  		if (e->sleep_val == UINT32_MAX) {
-@@ -955,7 +1016,7 @@ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t add
+@@ -955,7 +1016,7 @@ sm8750_rpmh_cache_update(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t add
  		}
  	}
  	if (e->sleep_val != old_s || e->wake_val != old_w) {
@@ -177,7 +177,7 @@ index a168830..2ee24dc 100644
  			c->dirty = true;
  		}
  	}
-@@ -988,7 +1049,7 @@ piano_rpmh_entry_emit_sleep(const struct piano_rpmh_cache *c, const struct piano
+@@ -988,7 +1049,7 @@ sm8750_rpmh_entry_emit_sleep(const struct sm8750_rpmh_cache *c, const struct piano
  		*emit_wake = true;
  		return true;
  	}
@@ -186,8 +186,8 @@ index a168830..2ee24dc 100644
  		*emit_wake = false;
  		return true;
  	}
-@@ -1521,6 +1582,55 @@ piano_disp_rsc_format_snap(const struct piano_rpmh_cache *c, const struct piano_
- 	piano_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
+@@ -1521,6 +1582,55 @@ sm8750_disp_rsc_format_snap(const struct sm8750_rpmh_cache *c, const struct piano_
+ 	sm8750_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
  }
  
 +/*
@@ -196,7 +196,7 @@ index a168830..2ee24dc 100644
 + * until a driver votes, still 0 after the wake, as Linux's icc_sync_state leaves an unused BCM).
 + */
 +static inline void
-+piano_rpmh_emit_boot_votes(const struct piano_rpmh_cache *c, piano_rpmh_line_emit_fn emit, void *ctx)
++sm8750_rpmh_emit_boot_votes(const struct sm8750_rpmh_cache *c, sm8750_rpmh_line_emit_fn emit, void *ctx)
 +{
 +	if (c == NULL || emit == NULL) {
 +		return;
@@ -204,41 +204,41 @@ index a168830..2ee24dc 100644
 +	for (uint32_t pass = 0u; pass < 2u; pass++) {
 +		uint32_t total = 0u;
 +		for (uint32_t i = 0u; i < c->count; i++) {
-+			const struct piano_rpmh_cache_entry *e = &c->entries[i];
++			const struct sm8750_rpmh_cache_entry *e = &c->entries[i];
 +			total += pass == 0u ? (e->boot_word ? 1u : 0u) : (e->bcm_withdraw && e->wake_val == UINT32_MAX ? 1u : 0u);
 +		}
 +		char head[96];
-+		size_t p = piano_rpmh_append_str(head, sizeof(head), 0u,
-+		    pass == 0u ? "piano-rpmh: boot bus votes in DRV-2 (" : "piano-rpmh: HLOS BCMs with no vote yet (");
-+		p = piano_rpmh_append_u32(head, sizeof(head), p, total);
-+		(void)piano_rpmh_append_str(head, sizeof(head), p,
++		size_t p = sm8750_rpmh_append_str(head, sizeof(head), 0u,
++		    pass == 0u ? "sm8750-rpmh: boot bus votes in DRV-2 (" : "sm8750-rpmh: HLOS BCMs with no vote yet (");
++		p = sm8750_rpmh_append_u32(head, sizeof(head), p, total);
++		(void)sm8750_rpmh_append_str(head, sizeof(head), p,
 +		    pass == 0u ? ", 0 asleep, back at the wake): " : ", 0 asleep and after the wake): ");
-+		struct piano_line_packer packer;
-+		piano_line_packer_init_fixed(&packer, head, emit, ctx);
++		struct sm8750_line_packer packer;
++		sm8750_line_packer_init_fixed(&packer, head, emit, ctx);
 +		if (total == 0u) {
-+			piano_line_packer_add(&packer, "none", NULL);
++			sm8750_line_packer_add(&packer, "none", NULL);
 +		}
 +		for (uint32_t i = 0u; i < c->count; i++) {
-+			const struct piano_rpmh_cache_entry *e = &c->entries[i];
++			const struct sm8750_rpmh_cache_entry *e = &c->entries[i];
 +			char item[56];
 +			if (pass == 0u && e->boot_word) {
-+				piano_rpmh_format_cmd(c, e->addr, e->wake_val, item, sizeof(item));
++				sm8750_rpmh_format_cmd(c, e->addr, e->wake_val, item, sizeof(item));
 +			} else if (pass == 1u && e->bcm_withdraw && e->wake_val == UINT32_MAX) {
 +				char name[24];
-+				piano_rpmh_decode_addr(c, e->addr, name, sizeof(name));
-+				size_t q = piano_rpmh_append_str(item, sizeof(item), 0u, name);
-+				q = piano_rpmh_append_str(item, sizeof(item), q, "(");
-+				q = piano_rpmh_append_hex(item, sizeof(item), q, e->addr);
-+				(void)piano_rpmh_append_str(item, sizeof(item), q, ")");
++				sm8750_rpmh_decode_addr(c, e->addr, name, sizeof(name));
++				size_t q = sm8750_rpmh_append_str(item, sizeof(item), 0u, name);
++				q = sm8750_rpmh_append_str(item, sizeof(item), q, "(");
++				q = sm8750_rpmh_append_hex(item, sizeof(item), q, e->addr);
++				(void)sm8750_rpmh_append_str(item, sizeof(item), q, ")");
 +			} else {
 +				continue;
 +			}
-+			piano_line_packer_add(&packer, item, ", ");
++			sm8750_line_packer_add(&packer, item, ", ");
 +		}
-+		piano_line_packer_finish(&packer);
++		sm8750_line_packer_finish(&packer);
 +	}
 +}
 +
  static inline void
- piano_rpmh_preserve_mmcx_sleep(struct piano_rpmh_cache *c)
+ sm8750_rpmh_preserve_mmcx_sleep(struct sm8750_rpmh_cache *c)
  {

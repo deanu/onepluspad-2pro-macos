@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Event-driven UCSI observation wake slot and change tracker shared between ErhaiPower and PianoUsbHost, and the USB-C presence
-// word ErhaiPower publishes for PianoDwc3.
+// Event-driven UCSI observation wake slot and change tracker shared between ErhaiPower and Sm8750UsbHost, and the USB-C presence
+// word ErhaiPower publishes for Sm8750Dwc3.
 #pragma once
 #include <stdint.h>
 #ifdef KERNEL
@@ -12,7 +12,7 @@ namespace erhaipower {
 
 // The port as UCSI last confirmed it, in one word ErhaiPower's worker alone writes (on IOResources as kResource): bits 1:0 the
 // state, bits 31:2 the detaches, each a port read empty after a partner or after not knowing. Known: a committed connector status
-// stands (no failure, link change or change indication since). PianoDwc3 ends its session at a detach, as Linux's dwc3-qcom does
+// stands (no failure, link change or change indication since). Sm8750Dwc3 ends its session at a detach, as Linux's dwc3-qcom does
 // when the role leaves device; a refresh or a repeated status changes nothing.
 struct UsbcPresence {
     static constexpr const char *kResource = "ErhaiUsbcPresence";

@@ -113,7 +113,15 @@ def compiler_inputs(group=None):
         PROJECT / 'tools/build-support/kdk-headers.py',
         PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
         PROJECT / 'tools/xnu-tree',
+        *sorted((PROJECT / 'drivers/common/include').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/irq').glob('*.h')),
         *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/scm').glob('*.*')),
+        *sorted((PROJECT / 'drivers/common/mdt').glob('*.*')),
+        *sorted((PROJECT / 'drivers/common/fat').glob('*.*')),
+        *sorted((PROJECT / 'drivers/common/rpmh').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/hid').glob('*.h')),
+        PROJECT / 'drivers/common/kext/NativeKextGlue.cpp',
         *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
         *sorted((PROJECT / 'drivers/common/privilege').glob('*.h')),
         PROJECT / 'drivers/common/network/include',
@@ -130,10 +138,9 @@ def version():
     digest = hashlib.sha256(repr((board['audio'], board['adsp'])).encode())
     digest.update(compiler_inputs('audio'))
     files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin',
-             PROJECT/'drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h']
+             PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
     power = PROJECT/'drivers/soc/power'
-    for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output',
-                   power/'PianoPower', power/'include'):
+    for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
         files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
     for path in files:
         digest.update(path.read_bytes())

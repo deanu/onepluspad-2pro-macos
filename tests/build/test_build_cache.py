@@ -321,24 +321,28 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         artifact = out / 'linked'
         artifact.write_bytes(b'linked')
         items = [('linked', artifact)]
-        cache = self.root / 'cache'
+        image = 'sha256:' + '1' * 64
         with patch.object(sys, 'platform', 'linux'):
-            linux = build['graphics_versions']()
+            linux = build['graphics_versions'](image=image)
         with patch.object(sys, 'platform', 'darwin'):
-            initial = build['graphics_versions']()
+            initial = build['graphics_versions'](image=image)
             with patch.dict(build['PIN']['cltools'], sha256='a' * 64):
-                upgraded = build['graphics_versions']()
+                upgraded = build['graphics_versions'](image=image)
             bridge = repo / 'tools/build-support/darling_macos.py'
             bridge.write_text(bridge.read_text() + '\n')
-            changed = build['graphics_versions']()
+            changed = build['graphics_versions'](image=image)
             for name in ('turnip', 'graphics'):
                 self.assertEqual(len({keys[name] for keys in (linux, initial, upgraded, changed)}), 4)
                 stamp = out / f'{name}.inputs.sha256'
-                for stale in (linux[name], initial[name], upgraded[name]):
-                    stamp.write_text(stale)
-                    product_cache.store_tree(cache, name, stale, items)
-                    self.assertFalse(build['graphics_current'](out, name))
-                    self.assertIsNone(product_cache.restore_tree(cache, name, changed[name], items))
+                for i, stale in enumerate((linux[name], initial[name], upgraded[name])):
+                    # Neither the local stamp nor the shared cache of a stale key makes the product current.
+                    inputs = self.root / f'inputs-{name}-{i}'
+                    stamp.write_text(f'{stale}\n{image}')
+                    product_cache.store_tree(product_cache.resolve(inputs), name, stale, items)
+                    rebuilt = []
+                    build['graphics_product'](out, inputs, name, items, None, image, rebuilt.append)
+                    self.assertEqual(rebuilt, [image])
+                    self.assertEqual(stamp.read_text(), f'{changed[name]}\n{image}')
 
     def test_desktop_linker_changes_invalidate_only_darwin(self):
         repo = cloned_repo(self.root, ['tools'])
@@ -460,6 +464,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(digests['Data'], base_digests['Data'])
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
+
+    def test_metal2vulkan_pin_invalidates_metal_and_graphics_only(self):
+        repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        base = build_mod['graphics_versions']()
+        pin = repo / 'pins/metal2vulkan.lock.toml'
+        pin.write_text(pin.read_text() + '\n# bump\n')
+        after_pin = build_mod['graphics_versions']()
+        self.assertNotEqual(after_pin['metal'], base['metal'])
+        self.assertNotEqual(after_pin['graphics'], base['graphics'])
+        self.assertEqual(after_pin['turnip'], base['turnip'])
+        lock = repo / 'userland/metal/Cargo.lock'
+        lock.write_text(lock.read_text() + '\n# bump\n')
+        after_lock = build_mod['graphics_versions']()
+        self.assertNotEqual(after_lock['metal'], after_pin['metal'])
+        self.assertNotEqual(after_lock['graphics'], after_pin['graphics'])
+        self.assertEqual(after_lock['turnip'], base['turnip'])
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
@@ -612,24 +633,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         merge, valid = build_mod['merge_boot_args'], build_mod['BOOT_ARG'].fullmatch
         with patch('sys.stdout', io.StringIO()):
-            self.assertEqual(merge('-v piano-reset-after=900 a=1', ['piano-reset-after=600', 'piano-panic-test=1', '-v']),
-                             '-v piano-reset-after=600 a=1 piano-panic-test=1')
-        self.assertTrue(valid('piano-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
+            self.assertEqual(merge('-v erhai-reset-after=900 a=1', ['erhai-reset-after=600', 'erhai-panic-test=1', '-v']),
+                             '-v erhai-reset-after=600 a=1 erhai-panic-test=1')
+        self.assertTrue(valid('erhai-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
         self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
-
-    def test_ensure_native_checkout_checks_head_when_git_exists(self):
-        build_mod = runpy.run_path(str(REPO / 'tools/build'))
-        out = self.root / 'out'
-        native = out / 'driver-inputs/native'
-        native.mkdir(parents=True)
-        subprocess.run(['git', 'init', '-q', native], check=True)
-        (native / 'a.txt').write_text('wrong-commit')
-        subprocess.run(['git', '-C', native, 'add', 'a.txt'], check=True)
-        subprocess.run(['git', '-C', native, '-c', 'user.name=t', '-c', 'user.email=t@t',
-                        'commit', '-q', '-m', 'wrong'], check=True)
-        with self.assertRaises(SystemExit) as ctx:
-            build_mod['ensure_native_checkout'](out, self.root / 'inputs')
-        self.assertIn('expected', str(ctx.exception))
 
     def test_drivers_py_drops_removed_legacy_cli_and_groups(self):
         source = (REPO / 'tools/build-support/drivers.py').read_text()
@@ -642,9 +649,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         u0 = build_mod['usb_version']()
         for rel in (
-            'drivers/soc/usb/PianoDwc3/PianoDwc3.cpp',
-            'drivers/soc/usb/common/PianoIrq.h',
-            'drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp',
+            'drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp',
+            'drivers/common/irq/Sm8750Irq.h',
+            'drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp',
             'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
             'drivers/soc/power/UsbcWake.h',
         ):
@@ -653,7 +660,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p.write_text(orig + '\n')
             self.assertNotEqual(build_mod['usb_version'](), u0, f'{rel} did not invalidate usb_version()')
             p.write_text(orig)
-        test_file = repo / 'drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp'
+        test_file = repo / 'drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp'
         test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
@@ -669,7 +676,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         s0 = build_mod['sensors_version']()
-        p = repo / 'drivers/soc/sensors/PianoSensors/PianoSensors.cpp'
+        p = repo / 'drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp'
         p.write_text(p.read_text() + '\n')
         self.assertNotEqual(build_mod['sensors_version'](), s0)
 
@@ -748,7 +755,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
-        self.assertNotIn('usr/local/bin/piano-torch', util['BINARIES'])
+        self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
@@ -760,7 +767,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
             'userland/torch/erhai-torch.c',
-            'userland/usb-shell/nonblocking-relay.patch',
+            'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',
             'userland/thermald/build.py',
@@ -789,7 +796,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(wifi['artifacts_version'](), w0)
 
         # Rotate tracks its in-tree sources.
-        source = repo / 'drivers/soc/sensors/PianoAuto/daemon/piano-rotated.m'
+        source = repo / 'drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m'
         source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
 
@@ -819,7 +826,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/common/platform/KeyStoreStandIn.cpp',
             'drivers/common/platform/ARMPlatformStandIn.json',
             'drivers/common/crypto/SoftwareAES.json',
-            'pins/keystore.lock.toml',
             'drivers/common/crypto/NativeAES.cpp',
         ):
             p = repo / rel
@@ -985,11 +991,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0')
         self.assertIn('System/Library/LaunchAgents/org.erhai.boot-healthy.plist', prof0.read_text())
         staged = {f['path']: f for f in tomllib.loads(prof0.read_text())['file']}
-        job = plistlib.loads(Path(staged['System/Library/LaunchDaemons/org.erhai.offline-services.plist']['source']).read_bytes())
-        self.assertEqual(job['ProgramArguments'][1], '/opt/erhai/libexec/erhai-offline-services')
-        self.assertIn('com.apple.security.cryptexd', job['ProgramArguments'])
-        self.assertNotIn('com.apple.apsd', job['ProgramArguments'])
-        self.assertEqual(staged['opt/erhai/libexec/erhai-offline-services']['volume'], 'Project')
+        self.assertNotIn('System/Library/LaunchDaemons/org.erhai.offline-services.plist', staged)
+        self.assertNotIn('opt/erhai/libexec/erhai-offline-services', staged)
+        self.assertNotIn('erhai-offline-services', prof0.read_text())
+        self.assertNotIn('com.apple.security.cryptexd', prof0.read_text())
         pk0 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof0)['Project'], tools_lock)
         plist.write_text(orig_plist + '<!-- changed -->\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
@@ -1073,8 +1078,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_display_abi = build_mod['display_abi_version']()
         base_kernel = build_mod['kernel_version']()
 
-        # (a) Changes in the nested in-tree display sources (drivers/soc/display/PianoDpu) MUST invalidate backlight_version() only.
-        nested_source = repo / 'drivers/soc/display/PianoDpu/DpuSlices.cpp'
+        # (a) Changes in the nested in-tree display sources (drivers/soc/display/Sm8750Dpu) MUST invalidate backlight_version() only.
+        nested_source = repo / 'drivers/soc/display/Sm8750Dpu/DpuSlices.cpp'
         orig_nested = nested_source.read_text()
         nested_source.write_text(orig_nested + '\n')
         after_nested = build_mod['driver_versions']()
@@ -1088,8 +1093,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # (b) Editing one driver's recipe in drivers.py ONLY changes that driver group's version.
         drivers_py = repo / 'tools/build-support/drivers.py'
         orig_drivers_py = drivers_py.read_text()
-        self.assertIn("'common/policy/PianoPolicy'", orig_drivers_py)
-        drivers_py.write_text(orig_drivers_py.replace("'common/policy/PianoPolicy'", "'common/policy/PianoPolicyTest'"))
+        self.assertIn("'common/policy/Sm8750Policy'", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'common/policy/Sm8750Policy'", "'common/policy/Sm8750PolicyTest'"))
         after_policy_spec = build_mod['driver_versions']()
         self.assertNotEqual(after_policy_spec['policy'], base_versions['policy'])
         self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
@@ -1098,7 +1103,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 self.assertEqual(after_policy_spec[grp], ver, f'{grp} changed when only policy spec in drivers.py changed')
 
         # Changing shared compile_driver() in drivers.py still invalidates all driver groups deterministically.
-        drivers_py.write_text(orig_drivers_py.replace('PIANO_KEXT_NAME=', 'PIANO_KEXT_TAG='))
+        drivers_py.write_text(orig_drivers_py.replace('SM8750_KEXT_NAME=', 'SM8750_KEXT_TAG='))
         after_shared = build_mod['driver_versions']()
         for grp, ver in base_versions.items():
             self.assertNotEqual(after_shared[grp], ver, f'{grp} missed shared drivers.py change')
@@ -1125,7 +1130,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # (d) Incremental kernel-update classification allows bsd/ and iokit/ .h edits while gating KDK headers and build configs.
         classify = build_mod['classify_kernel_update']
         self.assertEqual(classify(['bsd/kern/kern_descrip.c']), 'incremental')
-        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'osfmk/arm64/piano_rpmh.h']), 'refresh-headers')
+        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'osfmk/arm64/sm8750_rpmh.h']), 'refresh-headers')
         self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'bsd/sys/k27_fd_clofork.h']), 'refresh-headers')
         self.assertEqual(classify(['iokit/IOKit/IOService.h']), 'refresh-headers')
         self.assertEqual(classify(['EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h']), 'full')

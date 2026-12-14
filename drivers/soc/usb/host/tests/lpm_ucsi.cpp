@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for ErhaiPower -> PianoUsbHost event-driven UCSI wakeups, and ErhaiPower's USB-C presence word for PianoDwc3.
+// Host tests for ErhaiPower -> Sm8750UsbHost event-driven UCSI wakeups, and ErhaiPower's USB-C presence word for Sm8750Dwc3.
 #include <cstdio>
 #include "ChargeContract.h"
 #include "UsbcWake.h"
@@ -76,31 +76,31 @@ static void testUsbcWakeSlot()
 // The worker's word after each UCSI frame (ErhaiPower publishPresence), against the contract that commits the statuses.
 static void testPresence()
 {
-    PianoChargeContract c;
-    piano_contract_init(&c);
+    Sm8750ChargeContract c;
+    sm8750_contract_init(&c);
     uint32_t word = 0;
     const auto sample = [&] { word = UsbcPresence::next(word, c.status_valid, c.connected); };
     const auto relink = [&] {
-        piano_contract_link(&c, 1);
+        sm8750_contract_link(&c, 1);
         c.initialized = 1;
         sample();
     };
     const auto frame = [&](uint32_t opcode, uint32_t cci, uint32_t flags, bool inFlight) {
         uint8_t f[64] = {};
-        piano_contract_put32(f, PIANO_CONTRACT_OWNER);
-        piano_contract_put32(f + 4, 1);
-        piano_contract_put32(f + 8, opcode);
+        sm8750_contract_put32(f, SM8750_CONTRACT_OWNER);
+        sm8750_contract_put32(f + 4, 1);
+        sm8750_contract_put32(f + 8, opcode);
         f[13] = 1;  // UCSI 1.0
-        piano_contract_put32(f + 16, cci);
-        piano_contract_put32(f + 28, flags);
-        if (inFlight) c.in_flight = PIANO_CONTRACT_READ;
-        piano_contract_receive(&c, 1, f, opcode == PIANO_CONTRACT_NOTIFY ? 24 : sizeof f);
+        sm8750_contract_put32(f + 16, cci);
+        sm8750_contract_put32(f + 28, flags);
+        if (inFlight) c.in_flight = SM8750_CONTRACT_READ;
+        sm8750_contract_receive(&c, 1, f, opcode == SM8750_CONTRACT_NOTIFY ? 24 : sizeof f);
         sample();
     };
     const auto status = [&](uint32_t flags) {  // GET_CONNECTOR_STATUS, then the ACK that commits it
-        c.stage = PianoContractStatus;
-        frame(PIANO_CONTRACT_READ, (1u << 31) | (9u << 8), flags, true);
-        frame(PIANO_CONTRACT_READ, 1u << 29, 0, true);
+        c.stage = Sm8750ContractStatus;
+        frame(SM8750_CONTRACT_READ, (1u << 31) | (9u << 8), flags, true);
+        frame(SM8750_CONTRACT_READ, 1u << 29, 0, true);
     };
     const auto is = [&](uint32_t state, uint32_t detaches) {
         return (word & 3u) == state && UsbcPresence::detaches(word) == detaches;
@@ -117,17 +117,17 @@ static void testPresence()
     check(is(UsbcPresence::kEmpty, 1) && UsbcPresence::empty(word), "the port empty: one detach");
     status(0);
     check(is(UsbcPresence::kEmpty, 1), "a refresh of the empty port is no detach");
-    frame(PIANO_CONTRACT_READ, 1u << 29, 0, false);
+    frame(SM8750_CONTRACT_READ, 1u << 29, 0, false);
     check(is(UsbcPresence::kEmpty, 1), "a repeated reply, nothing in flight, is no detach");
-    frame(PIANO_CONTRACT_NOTIFY, 0, 0, false);
+    frame(SM8750_CONTRACT_NOTIFY, 0, 0, false);
     check(is(UsbcPresence::kEmpty, 1), "a notification leaves the status standing");
-    piano_contract_link(&c, 0);
+    sm8750_contract_link(&c, 0);
     sample();
     check(is(UsbcPresence::kUnknown, 1), "UCSI lost: nothing known, the detaches kept");
     relink();
     status(0);
     check(is(UsbcPresence::kEmpty, 2), "empty again after not knowing: a detach");
-    piano_contract_timeout(&c, 1);
+    sm8750_contract_timeout(&c, 1);
     sample();
     check(is(UsbcPresence::kUnknown, 2), "a quarantined link: nothing known");
     relink();

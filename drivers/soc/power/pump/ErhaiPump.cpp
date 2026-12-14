@@ -39,9 +39,9 @@
 
 // Sm8750Thermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
 extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
-// Kernel PSCI cpuidle exit-latency hold (piano_pm.c / piano_pm.h, matched with NativeUfs.cpp).
-extern "C" int piano_cpuidle_latency_hold(uint32_t max_exit_us);
-extern "C" void piano_cpuidle_latency_release(int handle);
+// Kernel PSCI cpuidle exit-latency hold (sm8750_pm.c / sm8750_pm.h, matched with NativeUfs.cpp).
+extern "C" int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void sm8750_cpuidle_latency_release(int handle);
 
 namespace erhaipump {
 namespace {
@@ -58,7 +58,7 @@ constexpr uint32_t kStretchNs = 1000000;          // a clock held low this long 
 constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
 constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
 constexpr uint32_t kTelemetryMs = 1000;
-// Bounded idle wait when no pump or telemetry deadline is active (PianoIrq.h wakeLogMs 60 s window).
+// Bounded idle wait when no pump or telemetry deadline is active (Sm8750Irq.h wakeLogMs 60 s window).
 constexpr uint32_t kIdleWaitMs = 60000;
 // Bounded wait for wcd939x_usbss_switch_update over 100 kHz I2C (~15 transfers + 50 us settling).
 constexpr uint64_t kDpReqTimeoutMs = 500;
@@ -67,8 +67,8 @@ constexpr uint64_t kDpReqTimeoutMs = 500;
 constexpr integer_t kImportance = 95 - 81;
 
 struct KernelCpuLatencyPort {
-    int hold(uint32_t limitUs) { return piano_cpuidle_latency_hold(limitUs); }
-    void release(int handle) { piano_cpuidle_latency_release(handle); }
+    int hold(uint32_t limitUs) { return sm8750_cpuidle_latency_hold(limitUs); }
+    void release(int handle) { sm8750_cpuidle_latency_release(handle); }
 };
 
 uint64_t uptimeMs()
@@ -274,7 +274,7 @@ class ErhaiPump : public IOService {
     Bus pumps[2], usbss;
     Gpio irqGpio;
     sm8750tlmm::Pin irqPin{};
-    pianoirq::Waiter own{};
+    sm8750irq::Waiter own{};
     volatile uint32_t *word = nullptr;   // the thread's wake-up word: the pin's while it has one
     Session *session = nullptr;
     CpuLatencyHold cpuHold{};
@@ -308,7 +308,7 @@ class ErhaiPump : public IOService {
     static void entry(void *self, wait_result_t) { static_cast<ErhaiPump *>(self)->run(); }
     static void wakeEntry(void *self);
     static IOReturn sleepEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
-    void kick() { pianoirq::kick(__atomic_load_n(&word, __ATOMIC_ACQUIRE)); }
+    void kick() { sm8750irq::kick(__atomic_load_n(&word, __ATOMIC_ACQUIRE)); }
     void run();
     void setUp();
     void tearDown();
@@ -574,7 +574,7 @@ void ErhaiPump::setUp()
             irqGpio.write(0, (irqGpio.ctl & ~kCtlConfig) | kCtlPullUp);
             char why[160] = {};
             irqAttached = irqPin.open("ErhaiPump", kIrqGpio, reinterpret_cast<uintptr_t>(irqGpio.regs),
-                                      pianoirq::tlmm::Trigger::falling, why, sizeof why, true);
+                                      sm8750irq::tlmm::Trigger::falling, why, sizeof why, true);
             if (irqAttached) __atomic_store_n(&word, &irqPin.s->gen[irqPin.slot], __ATOMIC_RELEASE);
             else irq.text("why", why);
         }
@@ -727,7 +727,7 @@ void ErhaiPump::wakeEntry(void *target)
 void ErhaiPump::sleepUntil(uint32_t seen, uint64_t deadline)
 {
     event_t event = reinterpret_cast<event_t>(const_cast<uint32_t *>(word));
-    if (pianoirq::generation(word) != seen) return;
+    if (sm8750irq::generation(word) != seen) return;
     if (deadline) {
         assert_wait_deadline_with_leeway(event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
     } else {
@@ -737,7 +737,7 @@ void ErhaiPump::sleepUntil(uint32_t seen, uint64_t deadline)
                                          TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
                                          now + waitTicks, waitTicks / 8);
     }
-    if (pianoirq::generation(word) != seen) {
+    if (sm8750irq::generation(word) != seen) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
     }
@@ -861,7 +861,7 @@ void ErhaiPump::run()
     uint64_t nextAt = 0;         // absolute time of the next step(), 0 none
     uint64_t sleepRetryAt = 0;   // uptime ms
     for (;;) {
-        const uint32_t seen = pianoirq::generation(word);
+        const uint32_t seen = sm8750irq::generation(word);
         const uint64_t wokeAt = mach_absolute_time();
         IOLockLock(lock);
         const bool leaving = quit, resume = resumed && held;

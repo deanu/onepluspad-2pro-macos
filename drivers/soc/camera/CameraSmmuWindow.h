@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// package/PianoWifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
+// package/Sm8750Wifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
 // with the namespace changed to sm8750camera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
-// below), and these lines added: PianoWifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
+// below), and these lines added: Sm8750Wifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
 // the boot chain left the stream no route (CameraSmmu.h decides). The original's comment follows; "level 4/5", "the chip" and "the
-// firmware's regions" are PianoWifi's.
+// firmware's regions" are Sm8750Wifi's.
 // Translating context bank with a bounded 32-bit DMA window and 2 MiB blocks.
 #pragma once
 #include <stdint.h>

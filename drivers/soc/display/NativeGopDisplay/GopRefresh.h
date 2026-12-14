@@ -64,7 +64,7 @@ struct VblDecision {
     bool darkStopped = false;
 };
 
-// Decide whether VBL ticks come from PianoDpu's INTF1 vsync interrupt or fall back to the software timer.
+// Decide whether VBL ticks come from Sm8750Dpu's INTF1 vsync interrupt or fall back to the software timer.
 // When hwIrqLive is true, the software timer never runs; otherwise
 // the existing idle/dark software timer rules apply while preserving active VSync clients or held timed swaps.
 constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool idleStop, bool darkStop, unsigned refreshLeft, bool unfinished,

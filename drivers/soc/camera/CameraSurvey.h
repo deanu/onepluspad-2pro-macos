@@ -398,7 +398,7 @@ class Surveyor {
 
   // ARM SMMUv2 (MMU-500): SCR0 +0, IDR0 +0x20, IDR1 +0x24 (31 PAGESIZE 64K, 30:28 NUMPAGENDXB, 7:0 NUMCB), IDR0 7:0 NUMSMRG; SMR n
   // +0x800 + 4 n (31 valid, 30:16 mask, 14:0 id), S2CR n +0xc00 + 4 n (17:16 type: 0 translate via bank 7:0, 1 bypass, 2 fault),
-  // CBAR n +0x1000 + 4 n; bank n's SCTLR at (1 << (NUMPAGENDXB + 1)) pages + n pages. As PianoVideo's and PianoDpu's surveys.
+  // CBAR n +0x1000 + 4 n; bank n's SCTLR at (1 << (NUMPAGENDXB + 1)) pages + n pages. As Sm8750Video's and Sm8750Dpu's surveys.
   void smmu(Survey &s)
   {
     SmmuState &m = s.smmu;

@@ -374,14 +374,14 @@ class FakeFastboot:
             if main.STAGE0_META_MAGIC in booted:
                 self.trial_boots += 1
                 toml_bytes = self.channel.files.get('/run/esp/EFI/UniXNU/unixnu.toml', b'')
-                if f'piano-reset-after={main.TRIAL_RESET_SECONDS}'.encode() not in toml_bytes:
+                if f'erhai-reset-after={main.TRIAL_RESET_SECONDS}'.encode() not in toml_bytes:
                     raise AssertionError(
-                        f'verify_boot_target must stage piano-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
+                        f'verify_boot_target must stage erhai-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
                     )
                 mode = self.channel.trial_boot_mode
                 xnu_logs = (
                     f'[0.100] DarwinBoot XNU entry\n'
-                    f'[0.500] piano-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
+                    f'[0.500] erhai-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
                 )
                 if mode == 'healthy':
                     self.channel.sdam = bytearray(8)
@@ -995,7 +995,7 @@ class Acceptance(unittest.TestCase):
                     parsed = HOOK['read_android_v4'](written_boot)
                     self.assertEqual(parsed['kernel'], self.android_kernel)
 
-                # Clean unixnu.toml (without trial piano-reset-after) is restored on ESP before reboot.
+                # Clean unixnu.toml (without trial erhai-reset-after) is restored on ESP before reboot.
                 esp_toml = app.channel.files['/run/esp/EFI/UniXNU/unixnu.toml'].decode('utf-8')
                 self.assertNotIn(main.TRIAL_BOOT_ARGS, esp_toml)
                 self.assertEqual(esp_toml, app.file('unixnu_toml').read_text(encoding='utf-8'))

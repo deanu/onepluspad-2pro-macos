@@ -7,21 +7,20 @@ import os
 from pathlib import Path
 import runpy
 import shutil
-import struct
 import subprocess
 import sys
 import tarfile
 import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
-NAME = 'piano-rotated'
-JOB = 'com.unixnu.piano-rotated.plist'
+NAME = 'sm8750-rotated'
+JOB = 'org.erhai.sm8750-rotated.plist'
 SENSORS = PROJECT / 'drivers/soc/sensors'
-AUTO = SENSORS / 'PianoAuto'
-POLICY = SENSORS / 'PianoSensors'
-SOURCES = [AUTO / 'daemon/piano-rotated.m', AUTO / 'AutoRotate.c',
+AUTO = SENSORS / 'Sm8750Rotate'
+POLICY = SENSORS / 'Sm8750Sensors'
+SOURCES = [AUTO / 'daemon/sm8750-rotated.m', AUTO / 'AutoRotate.c',
            *(POLICY / n for n in ('SensorsPolicy.c', 'SensorsOrient.c', 'SensorsFixed.c'))]
-INCLUDES = [AUTO, POLICY, PROJECT / 'drivers/soc/power/include']
+INCLUDES = [AUTO, POLICY, PROJECT / 'drivers/common/include']
 
 
 def install_entries(directory):
@@ -30,7 +29,7 @@ def install_entries(directory):
 
 
 def version():
-    """Content key covering every source, patch, pin and tool that builds piano-rotated."""
+    """Content key covering every source, patch, pin and tool that builds sm8750-rotated."""
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
     meta = {
         'builder': pin['builder'],
@@ -77,7 +76,7 @@ def _container_compile():
                     '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
     subprocess.run(['/build/graphics-tools/rcodesign', 'sign', '--config-file', '/dev/null',
-                    '--binary-identifier', 'com.unixnu.piano-rotated', binary], check=True)
+                    '--binary-identifier', 'org.erhai.sm8750-rotated', binary], check=True)
 
 
 def artifacts(output, inputs, build):
@@ -101,7 +100,7 @@ def artifacts(output, inputs, build):
     shutil.rmtree(root, ignore_errors=True)
     subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
                     work / 'ErhaiSensorsBoard.h'], check=True)
-    build['graphics_compile'](output, inputs, 'rotate.py')
+    build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
     temp = work / 'install.tar.tmp'
     with tarfile.open(temp, 'w') as tar:
         for (path, mode), src in zip(install_entries(root), (work / NAME, AUTO / 'daemon' / JOB)):
@@ -120,25 +119,12 @@ def artifacts(output, inputs, build):
 
 
 def trust(output, base_trustcache):
-    tooling = output / 'driver-inputs/native/tooling/k27'
-    sys.path[:0] = [str(tooling), str(PROJECT / 'image')]
-    os.environ['PIANO_K27_TREE'] = str(output)
-    stage = runpy.run_path(str(tooling / 'stage-soft-metal.py'))
+    tc = runpy.run_path(str(PROJECT / 'tools/build-support/trustcache.py'))
     binary, _ = install_entries(output / 'rotate/install')[0]
-    digest = stage['cdhash'](binary)
+    digest = tc['cdhash'](binary)
     if not digest or len(digest) != 20:
         raise ValueError('Missing rotation agent CDHash')
-    result = stage['trust_bundle']([digest], base_trustcache)
-    count, = struct.unpack_from('<I', base_trustcache)
-    if not count:
-        return result
-    first, second = struct.unpack_from('<II', result, 4)
-    module = result[first:second]
-    offsets = struct.unpack_from(f'<{count}I', base_trustcache, 4)
-    for start, end in zip(offsets, (*offsets[1:], len(base_trustcache))):
-        if base_trustcache[start:end] == module:
-            return base_trustcache
-    return result
+    return tc['trust_bundle']([digest], base_trustcache, namespace='org.erhai.rotate')
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The host session's boundary (PortRole.h PortSession, ControllerLoan.h): ErhaiPower's contract commits the UCSI statuses and
 // publishes the observation and the presence word as its worker does after each pass; the port manager's decisions for each pass
-// are PianoUsbHost.cpp portManager's. A status in flight leaves the session; a detach UCSI confirmed ends it; the next plug enters
+// are Sm8750UsbHost.cpp portManager's. A status in flight leaves the session; a detach UCSI confirmed ends it; the next plug enters
 // host mode again.
 #include <cstdio>
 #include "ChargeContract.h"
@@ -11,7 +11,7 @@
 
 namespace {
 
-using namespace pianousbhost;
+using namespace sm8750usbhost;
 using erhaipower::UsbcPresence;
 
 int gFailures = 0;
@@ -29,47 +29,47 @@ constexpr uint32_t kDfp = 1u << 19 | 1u << 29;              // connected, we sin
 
 // ErhaiPower's side: the UCSI contract, and after each frame the word and the observation its worker publishes.
 struct Power {
-  PianoChargeContract c;
+  Sm8750ChargeContract c;
   uint32_t word = 0;
   uint64_t now = 1000;
-  Power() { piano_contract_init(&c); }
+  Power() { sm8750_contract_init(&c); }
   void sample() { word = UsbcPresence::next(word, c.status_valid, c.connected); }
-  PianoUsbcObservation observation() const { return piano_usbc_observe(&c, 1, 1, now); }
+  Sm8750UsbcObservation observation() const { return sm8750_usbc_observe(&c, 1, 1, now); }
   void link(bool up)
   {
-    piano_contract_link(&c, up);
+    sm8750_contract_link(&c, up);
     c.initialized = up;
     sample();
   }
   void frame(uint32_t opcode, uint32_t cci, uint32_t flags, bool inFlight)
   {
     uint8_t f[64] = {};
-    piano_contract_put32(f, PIANO_CONTRACT_OWNER);
-    piano_contract_put32(f + 4, 1);
-    piano_contract_put32(f + 8, opcode);
+    sm8750_contract_put32(f, SM8750_CONTRACT_OWNER);
+    sm8750_contract_put32(f + 4, 1);
+    sm8750_contract_put32(f + 8, opcode);
     f[13] = 1;  // UCSI 1.0
-    piano_contract_put32(f + 16, cci);
-    piano_contract_put32(f + 28, flags);
-    if (inFlight) c.in_flight = PIANO_CONTRACT_READ;
-    piano_contract_receive(&c, now, f, opcode == PIANO_CONTRACT_NOTIFY ? 24 : sizeof f);
+    sm8750_contract_put32(f + 16, cci);
+    sm8750_contract_put32(f + 28, flags);
+    if (inFlight) c.in_flight = SM8750_CONTRACT_READ;
+    sm8750_contract_receive(&c, now, f, opcode == SM8750_CONTRACT_NOTIFY ? 24 : sizeof f);
     sample();
   }
   void status(uint32_t flags)  // GET_CONNECTOR_STATUS, then the ACK that commits it
   {
-    c.stage = PianoContractStatus;
-    frame(PIANO_CONTRACT_READ, 1u << 31 | 9u << 8, flags, true);
-    frame(PIANO_CONTRACT_READ, 1u << 29, 0, true);
+    c.stage = Sm8750ContractStatus;
+    frame(SM8750_CONTRACT_READ, 1u << 31 | 9u << 8, flags, true);
+    frame(SM8750_CONTRACT_READ, 1u << 29, 0, true);
   }
-  void notify() { frame(PIANO_CONTRACT_NOTIFY, 0, 0, false); }
+  void notify() { frame(SM8750_CONTRACT_NOTIFY, 0, 0, false); }
   void commandComplete()  // the notification read: a command's completion, then its ACK
   {
-    frame(PIANO_CONTRACT_READ, 1u << 31, 0, true);
-    frame(PIANO_CONTRACT_READ, 1u << 29, 0, true);
+    frame(SM8750_CONTRACT_READ, 1u << 31, 0, true);
+    frame(SM8750_CONTRACT_READ, 1u << 29, 0, true);
   }
-  void connectorChange() { frame(PIANO_CONTRACT_READ, 1u << 1, 0, true); }  // the notification read: connector 1 changed
+  void connectorChange() { frame(SM8750_CONTRACT_READ, 1u << 1, 0, true); }  // the notification read: connector 1 changed
 };
 
-// PianoUsbHost's port manager, one pass's decisions in portManager's order; the loan's hardware steps succeed.
+// Sm8750UsbHost's port manager, one pass's decisions in portManager's order; the loan's hardware steps succeed.
 struct Manager {
   PortWitnesses w;
   PortView v;
@@ -83,7 +83,7 @@ struct Manager {
     rs.enabled = true;
     rs.debounceMs = 1000;
   }
-  SwitchAction pass(const PianoUsbcObservation &o, const uint32_t *presence, uint64_t now)
+  SwitchAction pass(const Sm8750UsbcObservation &o, const uint32_t *presence, uint64_t now)
   {
     fresh = observePort(w, o, now);
     v = portView(w);
@@ -145,7 +145,7 @@ void testStatusInFlight()
   p.status(kUfp);
   check(m.pass(p) == SwitchAction::none && m.hosting() && m.clean(), "the 5 s refresh's notification and status: the session goes on");
 
-  p.now += PIANO_CONTRACT_FRESH_MS + 1;
+  p.now += SM8750_CONTRACT_FRESH_MS + 1;
   check(m.pass(p) == SwitchAction::none && !m.fresh && m.hosting() && m.clean(), "a snapshot past its age: the session goes on");
 
   p.link(false);
@@ -222,7 +222,7 @@ void testNoUcsi()
     Power p;
     Manager m;
     for (int i = 0; i < 3; ++i, p.now += 2000)
-      check(m.pass(PianoUsbcObservation{}, published ? &p.word : nullptr, p.now) == SwitchAction::none && m.loan.phase == LoanPhase::idle &&
+      check(m.pass(Sm8750UsbcObservation{}, published ? &p.word : nullptr, p.now) == SwitchAction::none && m.loan.phase == LoanPhase::idle &&
                 m.rs.current == Role::device && !m.rs.deadline(),
             published ? "UCSI never up, the word unknown: device mode, no loan" : "no presence word: device mode, no loan");
   }

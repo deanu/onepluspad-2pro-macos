@@ -39,8 +39,8 @@
 #include "../privilege/CallerPrivilege.h"
 
 extern "C" {
-int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
-int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 }
 
 namespace {
@@ -118,7 +118,7 @@ int ErhaiBootMailbox::sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val)
 {
     auto *self = static_cast<ErhaiBootMailbox *>(ctx);
     uint8_t v = 0;
-    if (piano_sdam_read8(self->fSdamPpid, reg, &v) != 0) return -1;
+    if (sm8750_sdam_read8(self->fSdamPpid, reg, &v) != 0) return -1;
     *val = v;
     return 0;
 }
@@ -126,7 +126,7 @@ int ErhaiBootMailbox::sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val)
 int ErhaiBootMailbox::sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val)
 {
     auto *self = static_cast<ErhaiBootMailbox *>(ctx);
-    return piano_sdam_write8(self->fSdamPpid, reg, val) == 0 ? 0 : -1;
+    return sm8750_sdam_write8(self->fSdamPpid, reg, val) == 0 ? 0 : -1;
 }
 
 struct stage0_sdam_io ErhaiBootMailbox::sdamIo()

@@ -37,7 +37,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 能用 App Store 和 iCloud 吗
 
-App Store 可以，iCloud 暂时还不行。从 0.8.0 起可以登录 Apple 账户和 App Store；iCloud 暂不可用，正在修复。FileVault 暂不支持。
+可以。Apple 账户、App Store 与基础 iCloud 服务（系统推送、日历、查找、iCloud 云盘等）均可用（自 0.9.1 起修复了 802.11 链路质量上报后系统推送与 iCloud 登录已打通）。由于平板没有 Apple 安全芯片，依赖安全芯片的 iCloud 高级数据保护与 FileVault 磁盘加密暂不支持。
 
 系统在线更新也用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，需要重新安装才能换版本；[升级](INSTALL.md#升级)只更新本项目自己的组件。
 
@@ -65,7 +65,7 @@ App Store 可以，iCloud 暂时还不行。从 0.8.0 起可以登录 Apple 账�
 
 不能用：
 
-- iCloud（见[上文](#能用-app-store-和-icloud-吗)）；
+- 依赖 Apple 安全芯片的 iCloud 高级数据保护（基础 iCloud 服务可用，见[上文](#能用-app-store-和-icloud-吗)）；
 - 系统在线更新；
 - FileVault 磁盘加密；
 - x86 应用。
@@ -76,7 +76,7 @@ App Store 可以，iCloud 暂时还不行。从 0.8.0 起可以登录 Apple 账�
 - 接入部分 USB-C 扩展坞或有线键鼠可能触发硬件复位（#13）。
 - 暂不支持 8 GB 内存版本（12 GB / 16 GB 内存搭配 256 GB 或 512 GB 存储均可使用 `--disk-gib` 与 `--android-gib` / `--linux-gib` 规划分区）。
 
-计划中的，按大致先后排列，不承诺具体版本：iCloud；定时唤醒；外接显示器、给手写笔充电。
+计划中的，按大致先后排列，不承诺具体版本：定时唤醒；外接显示器、给手写笔充电。
 
 ## 装完和原生 macOS 有哪些设置不同
 
@@ -89,7 +89,7 @@ App Store 可以，iCloud 暂时还不行。从 0.8.0 起可以登录 Apple 账�
 | 自动登录 `erhai`，管理员 | 开 | 同上 |
 | 账户的 SecureToken | 不启用 | 平板没有 Apple 的安全芯片，启用后改不了密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
-| 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、cryptexd、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
+| 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 

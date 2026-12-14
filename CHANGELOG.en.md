@@ -3,6 +3,19 @@
 
 [中文](CHANGELOG.md)
 
+## 0.10.0
+
+2026-12-14
+
+This release focuses on performance, compatibility and architectural convergence. It strips hot-path XNU debug overhead and enables the global shared-region TLB, adds a `DMA4+DMA5` hardware cursor plane for the 4-LM display pipeline, tightens the touch hot path with a 100 ms input boost, enables persistent Turnip `ir3` disk shader caching and prebuilt builtin shader packs, scales the GPU paged VM cap dynamically on 16 GB tablets, and fixes iOS Simulator and CoreML Metal/runtime compatibility gaps. It also consolidates external pins, merges duplicate shared headers, brings the kernel-collection linker in-tree, and completes the repo-wide rename to `Sm8750*`/`Erhai*`. Upgrade from `0.8.2`, `0.9.0` or `0.9.1` with `tools/install update`.
+
+- **XNU hot-path stripping and global shared-region TLB**: removes UBSan and development tracking overhead from the kernel hot paths, scales the free-page reserve by RAM size, and enables the global shared-region TLB and idle stats gating on bare metal. Median of three runs vs `0.9.1` (same-device Ubuntu reference): `erhai-bench cpu 3 8` 1-thread `398.2 → 460.8 Miter/s` (`+15.7%`, Ubuntu `451.5`), 8-thread `2724.3 → 3070.6 Miter/s` (`+12.7%`, 6 s sustained `3177.1`, Ubuntu `3250.5`); `getppid` syscall latency `419.4 → 355.4 ns` (`-15.3%`, P-core `278.6 ns` `-33.6%`, Ubuntu `167.9 ns`); `spawn /usr/bin/true` `5.54 → 4.95 ms` (`-10.6%`, Ubuntu `0.64 ms`).
+- **4-LM hardware cursor plane (`DMA4+DMA5`)**: adds a dedicated hardware cursor plane across the 3392×2400 4-LM dual-split display pipeline (`DMA4` left half, `DMA5` right half, seamless crossing at `x=1696`, and 120 Hz cursor-only flips). Publishes `IOMFBNumLayers.MaxNumLayers=2` (Pipe 1 capped at 256×256) with general RGB and YUV detachment explicitly disabled. Continuous HID cursor sweeps across the `x=1696` seam during 120 Hz animation rise from `112.08 fps` to `119.89 fps` (`+7.0%`, `+132` hardware cursor flips, `+131` cursor-only flips, `0` CPU fallback copies, `0` underruns).
+- **Touch hot path and input boost**: uses 65-byte non-pen SPI reads, inline `cntvct_el0` timestamps, and a static report buffer in NT36536 touch handling, and wires a 100 ms touch/keyboard boost into `Sm8750Thermal` (`erhai-bench touchlat` submit median `5.26 ms`).
+- **GPU, Metal and Turnip shader caches**: enables persistent Turnip `ir3` disk shader caching (sandbox-guarded to prevent violation logs and eliminate repeated cold-launch compilation), integrates prebuilt Turnip builtin shader packs (#134), tightens `VkRenderPassBeginInfo.render_area` for non-inline partial passes, and scales the paged GPU VM cap dynamically from physical RAM (`7168 → 11264 MiB` on 16 GB models, `+57.1%`). Desktop 120 Hz animations hold `116.5–119.97 fps`, and settled idle system load measures `4.68 W` (`kernel_task 0.0%`, `cpu_idle 89.3%`, hottest `44.4 °C`).
+- **iOS Simulator and CoreML compatibility** (#223, #228, #232, #236, #192): implements `_MTLIndirectArgumentBufferLayout` SPI via `metal2vulkan`, fixing indirect argument buffer crashes in the iOS Simulator (#223); implements CoreML Espresso URL loading and `IOSurface` buffer SPI; adds request-15 function specialization support to `newLibraryWithDAG`; and keeps `com.apple.security.cryptexd` enabled for iOS Simulator runtimes.
+- **Architecture convergence and naming cleanup**: retires 5 stale small-repo lockfiles, brings the 9 kernel-collection linker and ABI scripts in-tree under `tools/build-support/kc/` (removing `kc-patches/` and runtime patching), unifies 4 duplicated shared-header trees (~15,000 duplicate lines removed), and renames all kexts, boot arguments, sysctls, USB debug strings and Metal cache paths to `Sm8750*`/`sm8750-*` (SoC-common) and `Erhai*`/`erhai-*` (board-specific), removing legacy `Piano*` identifiers.
+
 ## 0.9.1
 
 2026-12-13

@@ -56,7 +56,7 @@ int main(void)
     if (!port) return 1;
     CFRunLoopAddSource(CFRunLoopGetCurrent(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
     io_iterator_t iterator = 0;
-    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, IOServiceMatching("PianoA830"),
+    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, IOServiceMatching("Sm8750Gpu"),
                                                          matched, NULL, &iterator);
     if (kr == KERN_SUCCESS) {
         matched(NULL, iterator);

@@ -7,10 +7,10 @@
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
-static const Adreno830Level bins[][16] = {PIANO_GPU_BIN0_LEVELS, PIANO_GPU_BIN1_LEVELS,
-    PIANO_GPU_BIN2_LEVELS, PIANO_GPU_BIN3_LEVELS, PIANO_GPU_BIN4_LEVELS, PIANO_GPU_BIN5_LEVELS};
-static const unsigned counts[] = {PIANO_GPU_BIN0_COUNT, PIANO_GPU_BIN1_COUNT, PIANO_GPU_BIN2_COUNT,
-    PIANO_GPU_BIN3_COUNT, PIANO_GPU_BIN4_COUNT, PIANO_GPU_BIN5_COUNT};
+static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
+    SM8750_GPU_BIN2_LEVELS, SM8750_GPU_BIN3_LEVELS, SM8750_GPU_BIN4_LEVELS, SM8750_GPU_BIN5_LEVELS};
+static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
+    SM8750_GPU_BIN3_COUNT, SM8750_GPU_BIN4_COUNT, SM8750_GPU_BIN5_COUNT};
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
@@ -116,7 +116,7 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1);
 
-    // 7. Runtime toggle (machdep.piano_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
+    // 7. Runtime toggle (machdep.sm8750_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
     gOps.lastSubmitted=2;gOps.retired=1;
     dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);

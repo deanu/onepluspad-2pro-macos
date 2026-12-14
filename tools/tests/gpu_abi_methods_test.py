@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CPP = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.cpp"
-SUBMIT = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoSubmit.cpp"
-HDR = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoUserClient.h"
+CPP = ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoUserClient.cpp"
+SUBMIT = ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoSubmit.cpp"
+HDR = ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoUserClient.h"
 
 
 def count_block(text, start_marker):
@@ -79,8 +79,8 @@ def main():
     check("all legacy methods 1..16 still in inputSize", not missing, str(missing))
 
     # Stage 1.2: a second user-mapped page, 'STAT', beside the untouched 'FN' fence page.
-    publish = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoPublish.cpp").read_text()
-    fence = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/A830Fence.cpp").read_text()
+    publish = (ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.cpp").read_text()
+    fence = (ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Fence.cpp").read_text()
     check("clientMemoryForType maps 'FN' and 'STAT' separately",
           "if(type==NativeAdrenoFencePageType)" in publish and "if(type==NativeAdrenoStatusPageType)" in publish)
     check("the IRQ fence path publishes the status page",
@@ -105,8 +105,8 @@ def main():
           probe.count("sizeof(manifest), &fence, sizeof(fence)") == 3)
 
     # Stage 1.5: staged module, not shipped until the A830 CP_CONTEXT_SWITCH offsets are probed on the device.
-    build = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/scripts/build-adreno830.py").read_text()
-    module = (ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoPreempt.cpp").read_text()
+    build = (ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/scripts/build-adreno830.py").read_text()
+    module = (ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPreempt.cpp").read_text()
     check("preempt module is EXCLUDED from the kernel archive, not silently linked",
           "'NativeAdrenoPreempt.cpp': 'Route 3 preempt module staged for host tests; A830 register offsets unverified'" in build)
     check("the ARM barrier has a host-test path", "#ifdef ADRENO830_HOST_TEST" in module and "dsb sy" in module)

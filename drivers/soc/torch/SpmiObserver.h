@@ -1,7 +1,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Read-only access to piano's PMICs through the SPMI PMIC arbiter v7 of SM8750 (DT spmi@c400000, qcom,ee = 0), for EE 0 (the
-// application processor). The same windows and reads as package/PianoInput/SpmiObserver.h, plus reads of up to 8 bytes and the
+// application processor). The same windows and reads as package/ErhaiButtons/SpmiObserver.h, plus reads of up to 8 bytes and the
 // owner of an APID:
 //   core  0x0C400000: version at +0, peripheral count at +4 (bits 10:0), the APID map at +0x2000 (4 bytes an APID, PPID in 19:8);
 //   cnfg  0x0C42D000: the owner table, 4 bytes an APID, owner EE in bits 2:0;
@@ -9,12 +9,12 @@
 // Command = opcode << 27 | register << 4 | (bytes - 1), opcode 1 = extended read; status bit 0 done, bits 1-3 failure, denied,
 // dropped. Nothing here writes a PMIC register: the only store is the observer channel's command. The observer channel reads any
 // mapped peripheral; writing one needs the APID's owner EE, which for the charger is not ours (ChargerPmic.h logs it).
-#ifndef PIANO_POWER_SPMI_OBSERVER_H
-#define PIANO_POWER_SPMI_OBSERVER_H
+#ifndef SM8750_POWER_SPMI_OBSERVER_H
+#define SM8750_POWER_SPMI_OBSERVER_H
 #include <stdint.h>
 #include "Sm8750Spmi.h"   // the SPMI lock and the transactions every kext shares
 
-namespace pianopower {
+namespace sm8750power {
 
 #ifdef KERNEL
 inline uint64_t kSpmiCore, kSpmiCnfg, kSpmiObsv;
@@ -116,5 +116,5 @@ inline ReadResult spmiReadStable(const Io &io, int apid, uint8_t reg, uint8_t *v
 
 inline const char *resultName(ReadResult r) { return r == ReadResult::ok ? "ok" : r == ReadResult::error ? "error" : "timeout"; }
 
-}  // namespace pianopower
+}  // namespace sm8750power
 #endif

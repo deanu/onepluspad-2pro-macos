@@ -100,7 +100,7 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         raise ValueError(f"SDAM2 image too short ({len(data)} bytes) for offset {poll_offset:#x}")
     raw = data[poll_offset:poll_offset + 8]
     # The wake reason's byte also carries how the last macOS session ended in its high half (board.toml [reset]); the kernel
-    # reports that one, as machdep.piano_last_reset. The forensics are the rest.
+    # reports that one, as machdep.sm8750_last_reset. The forensics are the rest.
     raw_hex = raw.hex()
     reset_cause = raw[6] >> 4
     raw = raw[:6] + bytes([raw[6] & 0x0F]) + raw[7:]

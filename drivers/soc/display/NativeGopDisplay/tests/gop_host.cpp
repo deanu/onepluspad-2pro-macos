@@ -19,7 +19,7 @@
 //   - the panel before the first frame (startPlan): the rule's table, XNU's console choice, and a model of the text console's painting
 //     rules over twenty screens of log: the framebuffer kept under -v is exactly the console's text; the old fill (#203050) stays
 //     behind the text with black stroke lines through it (the bluish background of 2026-11-12, reproduced).
-//   - the copy's prepare of a surface PianoDpu's window also holds (pianoPrepareSurface against XNU's read-only rule): never refused,
+//   - the copy's prepare of a surface Sm8750Dpu's window also holds (sm8750PrepareSurface against XNU's read-only rule): never refused,
 //     whichever came first and however the other prepared it (the black copies after the first flips of 2026-11-15, reproduced).
 //   - the fixed refresh contract (GopRefresh.h): the 32.32 periods against the family's own constants (60 Hz
 //     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
@@ -39,8 +39,8 @@
 #include "GopFence.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
-#include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
-#include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
+#include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
+#include "../../Sm8750Dpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
 using namespace gopcompose;
 static int failures, checks;
@@ -154,7 +154,7 @@ static void testPixels()
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
-// native-gop-display-flip-lossless: which layout a flip offers PianoDpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
+// native-gop-display-flip-lossless: which layout a flip offers Sm8750Dpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
 static void testFlipLayout()
 {
   // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
@@ -162,7 +162,7 @@ static void testFlipLayout()
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
   l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true);
   CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 13632);
-  // disabled: the original layout and format (PianoDpu refuses it by format, the frame is copied)
+  // disabled: the original layout and format (Sm8750Dpu refuses it by format, the frame is copied)
   l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false);
   CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3392);
   // no plane, two planes, other element sizes: unchanged
@@ -672,6 +672,31 @@ static void testPanel()
   Job hidden = cj;
   hidden.overlay = nullptr;
   CHECK(planJob(f, hidden, Rect{}, whole).count == 0);   // still no cursor over the flipped frame
+
+  // flip mode with hardware cursor (hwCursor = true): desktop + cursor flip atomically, cursor-only updates keep base
+  PanelState hc;
+  fj.overlay = K;
+  plan = planJob(hc, fj, cursorA, whole, false, true);
+  CHECK(plan.tryFlip && !plan.cursorOnlyFlip && !plan.cursorForced && plan.bootBack && plan.full);
+  commitJob(hc, plan, true, cursorA);
+  CHECK(hc.flipped && !hc.current && (hc.cursor == cursorA));
+  // Cursor moves over flipped desktop: cursor-only DPU flip.
+  plan = planJob(hc, cj, cursorB, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && !plan.cursorForced && plan.bootBack && plan.full);
+  commitJob(hc, plan, true, cursorB);
+  CHECK(hc.flipped && (hc.cursor == cursorB));
+  // Cursor hides over flipped desktop: cursor-only DPU hide, then second hide is a no-op.
+  plan = planJob(hc, hidden, Rect{}, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && !plan.cursorForced);
+  commitJob(hc, plan, true, Rect{});
+  CHECK(hc.flipped && hc.cursor.empty());
+  plan = planJob(hc, hidden, Rect{}, whole, false, true);
+  CHECK(!plan.tryFlip && plan.count == 0);
+  // If DPU refuses cursor-only flip, fallback composes into boot framebuffer and clears flipped.
+  plan = planJob(hc, cj, cursorA, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && plan.full && plan.bootBack);
+  commitJob(hc, plan, false, cursorA);
+  CHECK(!hc.flipped && hc.current && (hc.cursor == cursorA));
 }
 
 // --------------------------------------------------------------------------------------------------------------------- refresh
@@ -708,7 +733,7 @@ static void testRefresh()
   frame.fenced = true;
   CHECK(verdict(frame, true, kRefreshUncovered, true, true) == Verdict::Draw);
   CHECK(verdict(frame, false, kRefreshUncovered, false, false) == Verdict::Unfinished);
-  frame.fenced = false;   // no GPU fences (no PianoA830): drawn at once, as before
+  frame.fenced = false;   // no GPU fences (no Sm8750Gpu): drawn at once, as before
   CHECK(verdict(frame, false, kRefreshUncovered, false, true) == Verdict::Draw);
   Job again;
   again.kind = Job::kFull;
@@ -1878,38 +1903,38 @@ static void testStartFill()
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): after the first flips every copied frame was black, with one "IOMemoryDescriptor ... prepared read
-// only" report per frame from this driver and "cannot map a 3392x2400 surface": PianoDpu's windows had prepared WindowServer's three
+// only" report per frame from this driver and "cannot map a 3392x2400 surface": Sm8750Dpu's windows had prepared WindowServer's three
 // frames read-only first and kept them; the copy's prepare (the memory's own direction) was refused for as long. The copy now prepares
-// by pianoPrepareSurface: its own direction first, read-only when that is refused.
+// by sm8750PrepareSurface: its own direction first, read-only when that is refused.
 static void testSharedPrepare()
 {
   // the tablet's sequence with the old window (read-only first): the old copy's prepare was refused, the rule reads read-only
   for (int frame = 0; frame < 3; ++frame) {
     PrepareModel md;
-    CHECK(md.prepare(true));                                   // the window (old PianoDpu)
+    CHECK(md.prepare(true));                                   // the window (old Sm8750Dpu)
     CHECK(!md.prepare(false) && md.refusals == 1);             // the old copy: refused, black
-    CHECK(md.prepareShared() == pianoPrepareReadOnly);         // the copy now: read through a read-only prepare
+    CHECK(md.prepareShared() == sm8750PrepareReadOnly);         // the copy now: read through a read-only prepare
     md.complete();                                             // the copy's map dropped (evicted from its 8 slots)
     CHECK(md.wired == 1 && md.readOnly);                       // the window still holds it read-only
-    CHECK(md.prepareShared() == pianoPrepareReadOnly && md.refusals == 3);   // mapped again: read (one refused try per map)
+    CHECK(md.prepareShared() == sm8750PrepareReadOnly && md.refusals == 3);   // mapped again: read (one refused try per map)
     md.complete();
     md.complete();                                             // the window let go
     CHECK(md.wired == 0 && !md.readOnly);
   }
   // the fixed window (shared) and the copy, in either order: never refused, never read-only
   PrepareModel flippedFirst, copiedFirst;
-  CHECK(flippedFirst.prepareShared() == pianoPrepareShared && copiedFirst.prepareShared() == pianoPrepareShared);
-  CHECK(flippedFirst.prepareShared() == pianoPrepareShared && copiedFirst.prepareShared() == pianoPrepareShared);
+  CHECK(flippedFirst.prepareShared() == sm8750PrepareShared && copiedFirst.prepareShared() == sm8750PrepareShared);
+  CHECK(flippedFirst.prepareShared() == sm8750PrepareShared && copiedFirst.prepareShared() == sm8750PrepareShared);
   CHECK(!flippedFirst.readOnly && !copiedFirst.readOnly && flippedFirst.refusals + copiedFirst.refusals == 0);
   // a copy first, then (with the old window) the read-only prepare: allowed and no mark (the copy held it): why copies were right on
   // boots whose first frames were copied (zcflip-off1, zcflip-key1)
   PrepareModel offBoot;
-  CHECK(offBoot.prepareShared() == pianoPrepareShared && offBoot.prepare(true) && !offBoot.readOnly);
-  CHECK(offBoot.prepareShared() == pianoPrepareShared && offBoot.refusals == 0);
+  CHECK(offBoot.prepareShared() == sm8750PrepareShared && offBoot.prepare(true) && !offBoot.readOnly);
+  CHECK(offBoot.prepareShared() == sm8750PrepareShared && offBoot.refusals == 0);
   // memory that cannot be prepared at all: none (the copy draws black, counted as a map failure)
   PrepareModel broken;
   broken.broken = true;
-  CHECK(broken.prepareShared() == pianoPrepareNone && broken.wired == 0);
+  CHECK(broken.prepareShared() == sm8750PrepareNone && broken.wired == 0);
 }
 
 static void testRefreshContract()
@@ -1961,7 +1986,7 @@ static void testRefreshContract()
 static void testFencePoll()
 {
     using namespace gopfence;
-    // A fake piano-gpu-fence-wait: what it was asked, and the status it answers.
+    // A fake sm8750-gpu-fence-wait: what it was asked, and the status it answers.
     uint32_t askedFence = 0;
     uint64_t askedDeadline = 1;
     int32_t answer = kSuccess, callResult = kSuccess;
@@ -2023,10 +2048,10 @@ static void testColorLog()
 static void testShotBusyDiagnostics()
 {
     using namespace gopshot;
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::initialLock) == BusyReason::initialLock);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::finalLock) == BusyReason::finalLock);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::changed) == BusyReason::scanoutChanged);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::none) == BusyReason::dpuBusy);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::initialLock) == BusyReason::initialLock);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::finalLock) == BusyReason::finalLock);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::changed) == BusyReason::scanoutChanged);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::none) == BusyReason::dpuBusy);
     CHECK(!std::strcmp(busyReasonName(BusyReason::oddEpoch), "odd-epoch"));
     CHECK(!std::strcmp(busyReasonName(BusyReason::finalEpoch), "final-epoch"));
 

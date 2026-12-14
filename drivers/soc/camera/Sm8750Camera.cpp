@@ -13,7 +13,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include "CameraPower.h"
 #include "CameraStream.h"
 #include "CameraRpmh.h"
@@ -26,22 +26,22 @@
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 using namespace sm8750camera;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
-// PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
-// Sm8750Camera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
+// Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): Sm8750Gpu is listed before this kext and named as a library in
+// Sm8750Camera.json, so the KC link resolves both to its one copy (as for Sm8750Wifi, ErhaiTouch, Sm8750Bluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-// The shared multimedia votes (package/include/PianoMmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
-extern volatile uint32_t piano_mm_votes_owner;
-extern volatile uint32_t piano_mm_votes[32];
+// The shared multimedia votes (package/include/Sm8750MmVotes.h: MXC, MMCX, MM1 with Sm8750Video), Sm8750Gpu's words too.
+extern volatile uint32_t sm8750_mm_votes_owner;
+extern volatile uint32_t sm8750_mm_votes[32];
 // XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
 vm_offset_t ml_stack_remaining(void);
 }
-#include <PianoMmVotes.h>
+#include <Sm8750MmVotes.h>
 
 namespace {
 
@@ -216,13 +216,13 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-pianopower::Arbiter gArbiter;
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750power::Arbiter gArbiter;
 bool gSpmiTried, gSpmiOk;
 
 bool mapSpmi()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (gSpmiTried) return gSpmiOk;
   gSpmiTried = true;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
@@ -238,7 +238,7 @@ bool mapSpmi()
 int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 {
   if (!mapSpmi()) return -19;
-  const pianopower::Apid a = pianopower::spmiFindApid(gIo, gArbiter, ppid);
+  const sm8750power::Apid a = sm8750power::spmiFindApid(gIo, gArbiter, ppid);
   *apid = a.apid;
   *owner = a.owner;
   return a.apid < 0 ? -19 : 0;
@@ -246,7 +246,7 @@ int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 int pmicRead(void *, int apid, uint8_t reg, uint8_t *value, unsigned n)
 {
   if (!mapSpmi()) return -19;
-  return pianopower::spmiRead(gIo, apid, reg, value, n) == pianopower::ReadResult::ok ? 0 : -5;
+  return sm8750power::spmiRead(gIo, apid, reg, value, n) == sm8750power::ReadResult::ok ? 0 : -5;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- cmd-db
@@ -271,7 +271,7 @@ int cmdDbLookup(void *, const char *name, uint32_t *address)
     map->release();
     gCmdDb = copy;
   }
-  return pianokeyboard::cmdDbFind(gCmdDb, kCmdDbBytes, name, address);
+  return sm8750_rpmh::cmdDbFind(gCmdDb, kCmdDbBytes, name, address);
 }
 const Pmic gPmic = {nullptr, pmicApid, pmicRead, cmdDbLookup};
 
@@ -322,15 +322,15 @@ bool mapRsc()
   }
   gRscVa = uintptr_t(gRscMap->getVirtualAddress());
   const uint32_t id = rd32(gRscVa);
-  gRsc.layout = pianokeyboard::rscLayout(id);
+  gRsc.layout = sm8750_rpmh::rscLayout(id);
   note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, kRscTcsBlock);
   return true;
 }
 
-// ------------------------------------------------------------------ the shared multimedia votes (PianoMmVotes.h): MXC, MMCX, MM1
+// ------------------------------------------------------------------ the shared multimedia votes (Sm8750MmVotes.h): MXC, MMCX, MM1
 // This kext is the helper's camera client: CAMCC's domains (levels 2 and 3), MM1 for the camera NoC (level 3). The resources from
 // the cmd-db copy (the helper's reader), each transaction one TCS on apps DRV-2 under the DRV-2 lock (rpmhSend).
-PianoMmArc gArc[2];   // mxc.lvl, mmcx.lvl
+Sm8750MmArc gArc[2];   // mxc.lvl, mmcx.lvl
 uint32_t gMm1Addr;
 int gMmLookup = 1;    // 1 not looked up, 0 found, negative missing
 const char *gMmMissing = "";
@@ -343,10 +343,10 @@ int mmLookup()
     gMmMissing = "cmd-db";
     return gMmLookup = -12;
   }
-  int rc = piano_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mxc.lvl", &gArc[0]);
+  int rc = sm8750_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mxc.lvl", &gArc[0]);
   if (rc) gMmMissing = "mxc.lvl";
-  if (!rc && (rc = piano_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mmcx.lvl", &gArc[1]))) gMmMissing = "mmcx.lvl";
-  if (!rc && (rc = piano_mm_cmd_db(gCmdDb, kCmdDbBytes, "MM1", PIANO_MM_SLAVE_BCM, &gMm1Addr, nullptr, nullptr))) gMmMissing = "MM1";
+  if (!rc && (rc = sm8750_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mmcx.lvl", &gArc[1]))) gMmMissing = "mmcx.lvl";
+  if (!rc && (rc = sm8750_mm_cmd_db(gCmdDb, kCmdDbBytes, "MM1", SM8750_MM_SLAVE_BCM, &gMm1Addr, nullptr, nullptr))) gMmMissing = "MM1";
   if (!rc && (gArc[0].addr == gArc[1].addr || gMm1Addr == gArc[0].addr || gMm1Addr == gArc[1].addr)) {
     rc = -3;
     gMmMissing = "distinct addresses";
@@ -357,49 +357,49 @@ int mmLookup()
          gArc[0].vlvl[gArc[0].count - 1], gArc[1].addr, gArc[1].count, gMm1Addr);
   return gMmLookup;
 }
-uint32_t mmAddress(void *, unsigned r) { return r == PIANO_MM_MXC ? gArc[0].addr : r == PIANO_MM_MMCX ? gArc[1].addr : r == PIANO_MM_MM1 ? gMm1Addr : 0; }
-int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? piano_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
-int mmSend(void *, const PianoMmCmd *cmds, unsigned n)
+uint32_t mmAddress(void *, unsigned r) { return r == SM8750_MM_MXC ? gArc[0].addr : r == SM8750_MM_MMCX ? gArc[1].addr : r == SM8750_MM_MM1 ? gMm1Addr : 0; }
+int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? sm8750_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
+int mmSend(void *, const Sm8750MmCmd *cmds, unsigned n)
 {
   if (!mapRsc()) return -19;
   RpmhCmd c[3];
   for (unsigned i = 0; i < n && i < 3; ++i) c[i] = {cmds[i].addr, cmds[i].data};
   VrmResult res;
   const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
-  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via piano_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
+  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via sm8750_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
        n > 1 ? ", ..." : "", rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", rc);
   return rc;
 }
 void mmSleep(void *, uint32_t ms) { IOSleep(ms); }
 void mmReport(void *, uint32_t event, uint32_t a, uint32_t b)
 {
-  if (event == PianoMmLockWaiting) note("votes: the shared vote lock is held by %#x; waiting", a);
-  else if (event == PianoMmLockGot) note("votes: the shared vote lock taken after %u ms (from %#x)", b, a);
-  else if (event == PianoMmLockBusy) note("votes: the shared vote lock stayed held by %#x for %u ms: nothing voted", a, b);
-  else if (event == PianoMmLockLost) note("votes: the shared vote lock was found held by %#x when given back", a);
+  if (event == Sm8750MmLockWaiting) note("votes: the shared vote lock is held by %#x; waiting", a);
+  else if (event == Sm8750MmLockGot) note("votes: the shared vote lock taken after %u ms (from %#x)", b, a);
+  else if (event == Sm8750MmLockBusy) note("votes: the shared vote lock stayed held by %#x for %u ms: nothing voted", a, b);
+  else if (event == Sm8750MmLockLost) note("votes: the shared vote lock was found held by %#x when given back", a);
 }
-const PianoMmVotesOps gMmOps = {nullptr, mmAddress, mmLevel, mmSend, mmSleep, mmReport};
-PianoMmVotes gMm;
-int mmUpdate(uint32_t mask, const uint32_t need[PIANO_MM_RESOURCES], const char *what)
+const Sm8750MmVotesOps gMmOps = {nullptr, mmAddress, mmLevel, mmSend, mmSleep, mmReport};
+Sm8750MmVotes gMm;
+int mmUpdate(uint32_t mask, const uint32_t need[SM8750_MM_RESOURCES], const char *what)
 {
   if (mmLookup()) {
     note("votes: %s: cmd-db lacks %s: nothing voted", what, gMmMissing);
     return -19;
   }
-  gMm.words = piano_mm_votes;
-  gMm.lock = &piano_mm_votes_owner;
-  gMm.tag = PianoMmTagCamera;
-  gMm.client = PIANO_MM_CAMERA;
-  gMm.floor[PIANO_MM_MMCX] = kCamMmcxFloor;
+  gMm.words = sm8750_mm_votes;
+  gMm.lock = &sm8750_mm_votes_owner;
+  gMm.tag = Sm8750MmTagCamera;
+  gMm.client = SM8750_MM_CAMERA;
+  gMm.floor[SM8750_MM_MMCX] = kCamMmcxFloor;
   gMm.ops = &gMmOps;
-  const int rc = piano_mm_votes_update(&gMm, mask, need);
-  if (mask & (1u << PIANO_MM_MXC))
+  const int rc = sm8750_mm_votes_update(&gMm, mask, need);
+  if (mask & (1u << SM8750_MM_MXC))
     note("votes: %s: %s; mxc hlvl %u (vlvl %#x, others %#x), mmcx hlvl %u (vlvl %#x, floor %#x, others %#x); %u command(s) sent", what,
-         rc ? "FAILED" : "ok", gMm.level[PIANO_MM_MXC], gMm.vote[PIANO_MM_MXC], gMm.others[PIANO_MM_MXC], gMm.level[PIANO_MM_MMCX],
-         gMm.vote[PIANO_MM_MMCX], kCamMmcxFloor, gMm.others[PIANO_MM_MMCX], gMm.count);
+         rc ? "FAILED" : "ok", gMm.level[SM8750_MM_MXC], gMm.vote[SM8750_MM_MXC], gMm.others[SM8750_MM_MXC], gMm.level[SM8750_MM_MMCX],
+         gMm.vote[SM8750_MM_MMCX], kCamMmcxFloor, gMm.others[SM8750_MM_MMCX], gMm.count);
   else
-    note("votes: %s: %s; MM1 %08x (other clients %s it); %u command(s) sent", what, rc ? "FAILED" : "ok", gMm.level[PIANO_MM_MM1],
-         gMm.others[PIANO_MM_MM1] ? "need" : "do not need", gMm.count);
+    note("votes: %s: %s; MM1 %08x (other clients %s it); %u command(s) sent", what, rc ? "FAILED" : "ok", gMm.level[SM8750_MM_MM1],
+         gMm.others[SM8750_MM_MM1] ? "need" : "do not need", gMm.count);
   return rc;
 }
 
@@ -523,16 +523,16 @@ class Ops {
   };
   bool rearReset(bool high) {
     if (!mapSpmi()) return false;
-    auto a = pianopower::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
+    auto a = sm8750power::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
     if (a.apid < 0 || a.owner != 0) return false;
     Region channel = {};
     if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
     const bool ok = erhaicamera::pmicReset(high,
       [&](uint8_t reg, uint8_t &value) { return pmicRead(nullptr,a.apid,reg,&value,1)==0; },
       [&](uint8_t reg, uint8_t value) {
-        return pianospmi::write([&](uint32_t off) { return rd32(channel.va+off); },
+        return sm8750spmi::write([&](uint32_t off) { return rd32(channel.va+off); },
           [&](uint32_t off,uint32_t v) { wr32(channel.va+off,v); },
-          [&](unsigned us) { IODelay(us); },reg,&value,1)==pianospmi::Result::ok;
+          [&](unsigned us) { IODelay(us); },reg,&value,1)==sm8750spmi::Result::ok;
       });
     unmapRegion(channel);
     return ok;
@@ -624,13 +624,13 @@ class Ops {
   }
   int mmRails(bool on)
   {
-    const uint32_t need[PIANO_MM_RESOURCES] = {on ? kCamMxcNeed : 0u, on ? kCamMmcxNeed : 0u, 0u};
-    return mmUpdate(1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need, on ? "CAMCC's domains up" : "CAMCC's domains withdrawn");
+    const uint32_t need[SM8750_MM_RESOURCES] = {on ? kCamMxcNeed : 0u, on ? kCamMmcxNeed : 0u, 0u};
+    return mmUpdate(1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need, on ? "CAMCC's domains up" : "CAMCC's domains withdrawn");
   }
   int mmBus(bool on)
   {
-    const uint32_t need[PIANO_MM_RESOURCES] = {0u, 0u, on ? PIANO_MM_BCM_ON : 0u};
-    return mmUpdate(1u << PIANO_MM_MM1, need, on ? "the camera NoC (MM1) on" : "the camera NoC (MM1) withdrawn");
+    const uint32_t need[SM8750_MM_RESOURCES] = {0u, 0u, on ? SM8750_MM_BCM_ON : 0u};
+    return mmUpdate(1u << SM8750_MM_MM1, need, on ? "the camera NoC (MM1) on" : "the camera NoC (MM1) withdrawn");
   }
   void step(int n, const char *what)
   {
@@ -898,7 +898,7 @@ bool Sm8750Camera::start(IOService *provider)
     return true;
   }
   thread_deallocate(t);
-  pianopower::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
+  sm8750power::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
   registerService();
   return true;
 }
@@ -1228,7 +1228,7 @@ IOReturn Sm8750CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
 // Block new capture requests and signal live cancellation before waiting for the hardware sequence.
 IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
 {
-  const bool off = state == pianopower::kOff;
+  const bool off = state == sm8750power::kOff;
   if (gServeLock) {
     IOLockLock(gServeLock);
     gSuspended = off;
@@ -1239,5 +1239,5 @@ IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
     IOLockLock(gSequenceLock);
     IOLockUnlock(gSequenceLock);
   }
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }

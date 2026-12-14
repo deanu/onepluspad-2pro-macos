@@ -38,7 +38,7 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
 }
 
 // Classify a keyboard-capable IOHIDDevice (usage page 0x01, usage 0x06). The tablet's own HID services publish Built-In
-// (the pogo cover's keyboard is tracked through ErhaiKeyboard's piano-keyboard-attached instead), and software keyboards must
+// (the pogo cover's keyboard is tracked through ErhaiKeyboard's erhai-keyboard-attached instead), and software keyboards must
 // not hide the on-screen keyboard: only real external USB and Bluetooth keyboards count.
 static inline bool erhai_osk_is_external_keyboard(bool builtIn,
                                                   uint32_t vendorId,

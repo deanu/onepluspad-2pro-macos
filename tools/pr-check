@@ -483,11 +483,7 @@ def _check_gpl_spdx(path, inner_target, where, line_text, notice_text):
                    'list the imported GPL file or directory in NOTICE in the same commit, or use BSD/MIT')
 
 
-LEGACY_PATCH_PREFIXES = (
-    'drivers/common/network/', 'drivers/common/policy/', 'drivers/board/erhai/input/',
-    'drivers/soc/display/', 'drivers/soc/gpu/', 'drivers/soc/sensors/',
-    'drivers/soc/usb/', 'drivers/soc/wifi/', 'userland/usb-shell/',
-)
+LEGACY_PATCH_PREFIXES = ()
 IN_TREE_LEGACY_DEF = re.compile(
     r'\bclass\s+' + 'Piano' + r'\w+\b'
     r'|\bnamespace\s+' + 'piano' + r'\w+\b'

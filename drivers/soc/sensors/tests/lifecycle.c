@@ -7,7 +7,7 @@
 static uint64_t now(void *p) { (void)p; return 100; }
 static void wait(void *p,uint32_t ms) {(void)p;(void)ms;}
 int main(void) {
-    PianoAdspHealth h={.version=PIANO_ADSP_HEALTH_VERSION,.dsp_up=1,.fatal_reports=4};
+    Sm8750AdspHealth h={.version=SM8750_ADSP_HEALTH_VERSION,.dsp_up=1,.fatal_reports=4};
     h.crash[0]='x';
     SgDsp healthy=sensors_dsp_of(&h);
     assert(!healthy.fatal && !healthy.crash);

@@ -2,7 +2,7 @@
 #include "../StylusHid.h"
 #include <cassert>
 #include <cstdio>
-using namespace pianotouch::stylus;
+using namespace erhaitouch::stylus;
 int main(){
     assert(validatePenDescriptor(kPenDescriptor.bytes,kPenDescriptor.length));
     uint8_t frame[120]={};auto *p=frame+65;p[0]=1;p[1]=0x42;p[2]=0x40;p[3]=0x2e;p[4]=0xe0;

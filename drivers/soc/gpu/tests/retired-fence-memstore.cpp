@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host verification of the shared read-only retired-fence page ABI (v2), Turnip lockless poll
 // contract, and hang-containment / recovery / per-context loss semantics.
-// Runs standalone without $BUILD; when compiled with -DGPU_TEST_WITH_A830FENCE against PianoA830,
+// Runs standalone without $BUILD; when compiled with -DGPU_TEST_WITH_A830FENCE against Sm8750Gpu,
 // also exercises A830Fence::setFencePage(), signal(), forceComplete(), markLost(), clearLost(),
 // and syncFencePage() with external lost/recovering gates.
 #include <assert.h>

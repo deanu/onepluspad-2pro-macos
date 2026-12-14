@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Compare compiled PianoA830 kernel, C probe and NativeMetal Rust ABI views."""
+"""Compare compiled Sm8750Gpu kernel, C probe and NativeMetal Rust ABI views."""
 import argparse
 import json
 import re
@@ -13,7 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('userland', type=Path)
 args = parser.parse_args()
 abi = (args.userland / 'rust/backend-xnu-adreno/src/abi.rs').resolve(strict=True)
-gpu = root / 'drivers/soc/gpu/PianoA830/adreno830'
+gpu = root / 'drivers/soc/gpu/Sm8750Gpu/adreno830'
 probe = (root / 'tools/nm-abi-probe/stage1_probe.c').read_text()
 header = (gpu / 'NativeAdrenoABI.h').read_text() + (gpu.parent / 'native-metal/NativeMetalABI.h').read_text()
 rust = abi.read_text()

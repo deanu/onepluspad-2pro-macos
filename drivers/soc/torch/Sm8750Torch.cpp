@@ -21,13 +21,13 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include "TorchSpmi.h"
 #include <libkern/c++/OSData.h>
 #include "Sm8750TorchClient.h"
 
 using namespace sm8750torch;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -111,7 +111,7 @@ uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + o
 // The observer channel's command word (a read request). No PMIC register is written through it.
 void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w) + offset, value); }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
 // The flash APID's owner channel (level 2): the one page mapped, the only PMIC write path of this driver.
 uint32_t chRd(void *, uint32_t offset) { return rd32(gChnl.va + offset); }
@@ -119,8 +119,8 @@ void chWr(void *, uint32_t offset, uint32_t value) { wr32(gChnl.va + offset, val
 const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
 
 SpmiPort gPort;
-pianopower::Arbiter gArbiter;
-pianopower::Apid gApid;
+sm8750power::Arbiter gArbiter;
+sm8750power::Apid gApid;
 Survey gSurvey;
 
 // ------------------------------------------------------------------------------------------------------ the control state
@@ -278,8 +278,8 @@ bool Sm8750Torch::start(IOService *provider)
   };
   uint64_t sid, base, mask, maxMa;
   bool valid = read("sid", sid) && read("base", base) && read("channel-mask", mask) &&
-      read("max-milliamps", maxMa) && read("spmi-core", pianopower::kSpmiCore) &&
-      read("spmi-config", pianopower::kSpmiCnfg) && read("spmi-observer", pianopower::kSpmiObsv) &&
+      read("max-milliamps", maxMa) && read("spmi-core", sm8750power::kSpmiCore) &&
+      read("spmi-config", sm8750power::kSpmiCnfg) && read("spmi-observer", sm8750power::kSpmiObsv) &&
       read("spmi-channels", kSpmiChnls);
   board->release();
   if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
@@ -296,7 +296,7 @@ bool Sm8750Torch::start(IOService *provider)
     stage(-1, "no lock; nothing done");
     return true;
   }
-  if (gArgs.level >= 2) gPowerJoined = pianopower::join(this) == kIOReturnSuccess;
+  if (gArgs.level >= 2) gPowerJoined = sm8750power::join(this) == kIOReturnSuccess;
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Torch::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread; nothing done");
@@ -316,7 +316,7 @@ void Sm8750Torch::thread(void *self, wait_result_t)
 void Sm8750Torch::run()
 {
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
     stage(-1, "the SPMI arbiter windows do not map");
@@ -465,7 +465,7 @@ void Sm8750Torch::offNow(Reason why, const char *what)
   IOLockUnlock(gLock);
   if (act) {
     if (why == Reason::sleep && !o.steps.ok)
-      pianopower::cancelSystemSleep(kServiceClass, "torch OFF unconfirmed");
+      sm8750power::cancelSystemSleep(kServiceClass, "torch OFF unconfirmed");
     logOutcome(what, o, 0);
     publishState(this);
   }
@@ -473,14 +473,14 @@ void Sm8750Torch::offNow(Reason why, const char *what)
 
 IOReturn Sm8750Torch::setPowerState(unsigned long state, IOService *)
 {
-  if (state == pianopower::kOff) offNow(Reason::sleep, "system sleep");
-  else if (state == pianopower::kOn && gLock) {
+  if (state == sm8750power::kOff) offNow(Reason::sleep, "system sleep");
+  else if (state == sm8750power::kOn && gLock) {
     IOLockLock(gLock);
     gTorch.resume();
     IOLockWakeup(gLock, &gReq, false);
     IOLockUnlock(gLock);
   }
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }
 
 void Sm8750Torch::systemWillShutdown(IOOptionBits specifier)

@@ -109,7 +109,7 @@ python3 tools/stock-inputs.py --ssh user@tablet --inputs /path/to/inputs
 tools/build boot --inputs /path/to/inputs --output /path/to/build
 ```
 
-入口构建打过补丁的 arm64e XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，链接 mac17j 内核集合，再编入带 DarwinBoot 的板级 UEFI。产物 `boot.img` 为临时启动用的 Android v2 镜像。不提供 Data 种子时执行诊断内核启动。仅构建一个组件可将目标改为 `kernel`、`collection` 或 `firmware`，对应产物为 `builder/out/k27/kernel.macho`、`kernelcollection.bin` 和 `erhai.fd`。
+入口构建打过补丁的 arm64e XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经仓内 `tools/build-support/kc/` 链接器脚本生成 mac17j 内核集合，再编入带 DarwinBoot 的板级 UEFI。产物 `boot.img` 为临时启动用的 Android v2 镜像。不提供 Data 种子时执行诊断内核启动。仅构建一个组件可将目标改为 `kernel`、`collection` 或 `firmware`，对应产物为 `builder/out/k27/kernel.macho`、`kernelcollection.bin` 和 `erhai.fd`。
 
 打包已配好的桌面时，加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`。空种子、项目映像和信任缓存须与准备好的系统盘匹配。`desktop` 会自动生成相互匹配的输入。
 
@@ -137,6 +137,27 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 使用 Darling 内的 Apple ld-classic 编译链接 arm64e 动态库。`graphics` 另外链接原生 Metal bundle，用固定版本的 rcodesign 完成封装签名，并构建固件加载器和 Metal 探测工具，输出位于 `graphics/`。本段可选的本地下载缓存为 `debs_20260608.zip` 和 `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`。Darling 在独立本地 Docker 容器中使用 SYS_ADMIN 和 SYS_PTRACE 运行。Linux 交叉编译器通过本地链接请求套接字调用 ld-classic。
 
+### 导出 A830 内置着色器包
+
+在构建主机运行以下命令。平板需运行 macOS，并有可加载 arm64e 驱动的 Python 3。先构建 `turnip` 取得源标识，再从 `graphics` 取已签名的动态库。这两步和最后的重建使用同一份源码、输入和构建镜像。
+
+```sh
+unset TU_BUILTIN_PACK
+out=/path/to/build
+inputs=/path/to/inputs
+tools/build turnip --inputs "$inputs" --output "$out"
+tools/build graphics --inputs "$inputs" --output "$out"
+ssh user@tablet 'mkdir -p turnip-export'
+scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
+    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
+    user@tablet:turnip-export/
+ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
+scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
+TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
+```
+
+导出工具用指定的驱动创建 Vulkan 设备，调用驱动导出并校验着色器包，再把包内源标识与动态库旁的 `tu-builtin-source-id` 对照。匹配后才写入目标文件。成功退出码为 0，参数错误为 2，其余失败为 1。
+
 ## 内核源码
 
 ```sh
@@ -149,30 +170,30 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 ## 在现有 Data 卷上增加 Wi-Fi（开发调试）
 
-新建 `desktop` 已包含 PianoWifi、PianoWifiEthernet、WCN7860 固件、固件加载器、supplicant、桌面开关、CoreWLAN 入网程序和 launchd 服务；常规更新请用 `tools/install update` 更换 `BOOT.BIN`（只读项目映像），见[升级](INSTALL.md#升级)。下面的独立 `wifi` 目标仅用于开发调试已有持久 Data 时单独构建内核集合与 Wi-Fi 文件，需传入当前使用的信任缓存：
+新建 `desktop` 已包含 Sm8750Wifi、Sm8750WifiEthernet、WCN7860 固件、固件加载器、supplicant、桌面开关、CoreWLAN 入网程序和 launchd 服务；常规更新请用 `tools/install update` 更换 `BOOT.BIN`（只读项目映像），见[升级](INSTALL.md#升级)。下面的独立 `wifi` 目标仅用于开发调试已有持久 Data 时单独构建内核集合与 Wi-Fi 文件，需传入当前使用的信任缓存：
 
 ```sh
 tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/build \
   --trust-cache /path/to/current.trustcache
 ```
 
-产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。默认 Wi‑Fi 启动参数以 [`tools/build`](../tools/build) 为准，其中 `piano-wifi-country=<国家码>` 随桌面系统地区设置（简体中文为 `CN`）。桌面开关及入网程序从 PianoWifi80211 查询实际 BSD 接口名。
+产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。默认 Wi‑Fi 启动参数以 [`tools/build`](../tools/build) 为准，其中 `sm8750-wifi-country=<国家码>` 随桌面系统地区设置（简体中文为 `CN`）。桌面开关及入网程序从 Sm8750Wifi80211 查询实际 BSD 接口名。
 
 在 macOS 上以 root 执行 `/usr/bin/tar -xpf /path/to/install.tar -C /`，将 16 个 Wi-Fi 文件装入 Data。下次用匹配内核集合及信任缓存启动时，launchd 自动加载服务。若当前系统已经使用这套内核集合及信任缓存，解包后可直接注册：
 
 ```sh
-for job in com.unixnu.piano-wifi-join com.unixnu.piano-wifi-supplicant \
-           com.unixnu.piano-wifi-controls org.erhai.wcn7860-firmware \
-           com.unixnu.piano-airportd-kick; do
+for job in com.unixnu.sm8750-wifi-join com.unixnu.sm8750-wifi-supplicant \
+           com.unixnu.sm8750-wifi-controls org.erhai.wcn7860-firmware \
+           com.unixnu.sm8750-airportd-kick; do
   /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
 done
 ```
 
-回退时恢复此前的启动载荷，并删除 `tar -tf install.tar` 所列的 Wi-Fi 文件。如果安装前已有同名文件，请先备份。网络凭据保存在 macOS 本机。离线编译可提供 `inputs/git/wifi` 固定源码缓存。[Wi-Fi 源码及工具锁](../pins/wifi.lock.toml)
+回退时恢复此前的启动载荷，并删除 `tar -tf install.tar` 所列的 Wi-Fi 文件。如果安装前已有同名文件，请先备份。网络凭据保存在 macOS 本机。Wi-Fi 用户态服务直接在仓内 `userland/wifi-services/` 维护。
 
 ## 通过 USB NCM 传输安装包
 
-桌面启动参数 `piano-usb-net=1` 启用 USB 以太网。在 Linux 构建主机上连接平板，为 NCM 接口添加临时 IPv6 链路本地地址，并在该接口提供安装包。
+桌面启动参数 `sm8750-usb-net=1` 启用 USB 以太网。在 Linux 构建主机上连接平板，为 NCM 接口添加临时 IPv6 链路本地地址，并在该接口提供安装包。
 
 ```sh
 ncm=$(ip -o link | awk '/link\/ether 02:50:49:41:4e:03 / {gsub(/:$/, "", $2); print $2; exit}')
@@ -204,16 +225,16 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`PianoPolicy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
+桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`Sm8750Policy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
 
 ## 原生显示（DPU 零拷贝与 PCC）、硬件视频解码、传感器与 USB 主机
 
-桌面启动配方默认启用以下四项原生子系统，完整启动参数以 [`tools/build`](../tools/build) 为准（命令行超过 896 字节上限时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/piano-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
+桌面启动配方默认启用以下四项原生子系统，完整启动参数以 [`tools/build`](../tools/build) 为准（命令行超过 896 字节上限时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/erhai-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
 
-- **原生显示链（`PianoDpu` + `NativeGopDisplay`）**：启用 4 条 VIG 管线零拷贝 `'&BGA'` 帧翻转与 DSPP 色彩矩阵（适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
+- **原生显示链（`Sm8750Dpu` + `NativeGopDisplay`）**：启用 4 条 VIG 主管线零拷贝 `'&BGA'` 帧翻转、`DMA4+DMA5` 硬件光标平面（`IOMFBNumLayers.MaxNumLayers=2`）与 DSPP 色彩矩阵（适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
 - **硬件视频编解码（`Sm8750Video` SM8750 Iris VPU 3.5 + VideoToolbox）**：默认在开机时保留解码器的 256 MiB DMA 缓冲并将硬件解码器发布到 VideoToolbox（`kern.sm8750_video_vt` 为 `2`；如需退回软件解码并跳过 256 MiB 缓冲，改用 `sm8750-video-vt=0`）。`vpu35_4v.mbn` 固件随仓提供（位于 `firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn`，哈希钉在 `pins/vendor-firmware.lock.toml`），构建时核对哈希并打入项目映像的 `/Library/Firmware/Sm8750Video/vpu35_4v.mbn`，所有启动路径自动携带，无须手工提取。
-- **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoAuto`）**：将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
-- **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`PianoXhciHost`，`AppleUSBXHCI` 子类）间切换。
+- **传感器、自动亮度与自动旋屏（`Sm8750Sensors` + `Sm8750Rotate`）**：将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `sm8750-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
+- **USB-C 主机角色与 Apple xHCI（`Sm8750UsbHost` + `Sm8750XhciHost`）**：通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`Sm8750XhciHost`，`AppleUSBXHCI` 子类）间切换。
 
 ## 背光标定
 

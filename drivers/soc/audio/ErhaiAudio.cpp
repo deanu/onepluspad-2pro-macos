@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One ADSP client services both directions and dispatches their independent graph and data replies.
-// Portable AudioReach encoders, sequencing and completion tracking are from PianoAudio.
+// Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <kern/thread.h>
@@ -12,9 +12,9 @@
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
 #include "AudioSequence.h"
-#include "PianoGpr.h"
-#include "PianoAdspContract.h"
-#include "PianoPowerContract.h"
+#include "Sm8750Gpr.h"
+#include "Sm8750AdspContract.h"
+#include "Sm8750PowerContract.h"
 extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
 namespace {
 using namespace erhai;
@@ -26,7 +26,7 @@ constexpr unsigned answerMs=5000, spfPauseMs=500;
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
 IOLock *lock;
-PianoAdspChannel *channel;
+Sm8750AdspChannel *channel;
 struct Message { uint8_t bytes[GPR_MAX_PACKET]; unsigned size; uint64_t rxTime; };
 RxRing<Message,queueSize> rx;
 uint64_t rxOversize;
@@ -45,7 +45,7 @@ bool started, cleaning, streaming, tdmClockHeld, acquiringHeldClock, releasingHe
 DspSession dsp;
 GraphLeftovers leftovers;
 Amplifiers amps;
-PianoOutputSink outputSink;
+Sm8750OutputSink outputSink;
 uint32_t playbackEpoch, openedEpoch, attemptedEpoch=~0u, failedEpoch;
 bool priming, primeHaveBase, readyNotified;
 uint64_t primeBaseHost, lastWriteDoneTime, periodTicks;
@@ -61,9 +61,9 @@ void setStreaming(bool on) {
     streaming=on;
     IOLockUnlock(lock);
 }
-PianoOutputSink snapshotSink() {
+Sm8750OutputSink snapshotSink() {
     IOLockLock(lock);
-    PianoOutputSink s=outputSink;
+    Sm8750OutputSink s=outputSink;
     IOLockUnlock(lock);
     return s;
 }
@@ -100,9 +100,9 @@ unsigned play(void *,const int16_t *,unsigned count) {
     IOLockUnlock(lock);
     return 0;
 }
-void bindOutput(void *,const PianoOutputSink *sink) {
+void bindOutput(void *,const Sm8750OutputSink *sink) {
     IOLockLock(lock);
-    outputSink=sink?*sink:PianoOutputSink{};
+    outputSink=sink?*sink:Sm8750OutputSink{};
     IOLockUnlock(lock);
 }
 void control(void *,int level,int muted) {
@@ -124,7 +124,7 @@ void inputControl(void *,int level,int muted) {
     erhaicapture::controlLocked(level,muted);
     IOLockUnlock(lock);
 }
-const PianoPcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
+const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
                                     running,play,capture,control,inputControl,bindOutput};
 
 void publishReady(bool out,bool input) {
@@ -146,7 +146,7 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
         return;
     }
     int16_t stereo[periodFrames*2];
-    const PianoOutputSink sink=snapshotSink();
+    const Sm8750OutputSink sink=snapshotSink();
     unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
     if(n>periodFrames) n=periodFrames;
     IOLockLock(lock);
@@ -175,7 +175,7 @@ void abortGraph(int error, bool disconnected) {
 int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
 int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
 void notifyStopped() {
-    const PianoOutputSink sink=snapshotSink();
+    const Sm8750OutputSink sink=snapshotSink();
     if(sink.stopped) sink.stopped(sink.context,1);
 }
 void speakerPlan() {
@@ -206,7 +206,7 @@ bool beginGraph(uint32_t epoch) {
         cleaning=true;
         IOLog("ErhaiAudio: clearing the unconfirmed state of the last speaker graph before this open\n");
     } else {
-        const bool holdClock=!pianopower::llccIslandReady();
+        const bool holdClock=!sm8750power::llccIslandReady();
         acquiringHeldClock=!tdmClockHeld && holdClock;
         releasingHeldClock=tdmClockHeld && !holdClock;
         auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
@@ -292,7 +292,7 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
     }
     uint32_t n=allowCommand?ar_seq_next(&seq,packet,sizeof(packet)):0;
     if(n) {
-        if(piano_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
+        if(sm8750_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
         commandDeadline=now+answerMs;
     }
     if(!cleaning && seq.state==ArSeqUp && !streaming && output) {
@@ -316,7 +316,7 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
             const bool pullNow=!priming && readyNotified && pump.returned>depth;
             fill(slot,pullNow,lastWriteDoneTime);
             n=ar_pump_write(&pump,packet,sizeof(packet),uint32_t(now));
-            if(!n || piano_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
+            if(!n || sm8750_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
         }
         if(ar_pump_check(&pump,uint32_t(now))) { abortGraph(ArSeqErrTimeout,false); return; }
     }
@@ -361,7 +361,7 @@ void packet(const Message &m) {
                     const uint64_t anchor=primeBaseHost+uint64_t(depth)*periodTicks;
                     IOLockLock(lock);
                     const bool active=requested && openedEpoch==playbackEpoch;
-                    const PianoOutputSink sink=outputSink;
+                    const Sm8750OutputSink sink=outputSink;
                     IOLockUnlock(lock);
                     if(active && sink.ready) {
                         readyNotified=true;
@@ -392,7 +392,7 @@ void worker(void *,wait_result_t) {
     const bool captureResources=erhaicapture::initialize(service,lock,channel,wake);
     bool spfAnnounced=false;
     uint64_t dspCheck=0, droppedSeen=0;
-    PianoAdspHealth health={};
+    Sm8750AdspHealth health={};
     for(;;) {
         Message m;
         bool has,output;
@@ -407,7 +407,7 @@ void worker(void *,wait_result_t) {
             service->setProperty("AdspReceiveDropped",dropped,64);
         }
         const uint64_t now=nowMs();
-        if(now>=dspCheck) { piano_adsp_health(&health); dspCheck=now+100; }
+        if(now>=dspCheck) { sm8750_adsp_health(&health); dspCheck=now+100; }
         const unsigned events=dsp.observe(seen,health.fatal_reports,health.fatal!=0);
         if(events&DspSession::Lost) {
             IOLog("ErhaiAudio: DSP state lost (channel %s, fatal reports %u%s): graphs unwound, rebuilt on the next link\n",
@@ -432,7 +432,7 @@ void worker(void *,wait_result_t) {
             uint8_t message[GPR_HEADER_BYTES];
             const unsigned bytes=gpr_spf_next(&probe,message);
             if(bytes) {
-                const int result=piano_adsp_send(channel,message,bytes);
+                const int result=sm8750_adsp_send(channel,message,bytes);
                 if(probe.queries==1) {
                     IOLog("ErhaiAudio: first SPF enqueue rc %d token %u port %#x bytes %u\n",result,probe.token,probe.port,bytes);
                     service->setProperty("PlaybackFirstSpfEnqueueResult",uint64_t(uint32_t(result)),32);
@@ -492,7 +492,7 @@ void worker(void *,wait_result_t) {
     }
 }
 }
-extern "C" const PianoPcmTransport *piano_pcm_dsp() {
+extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
     if(!lock) return nullptr;
     IOLockLock(lock); bool ready=available||inputAvailable; IOLockUnlock(lock);
     return ready?&transport:nullptr;
@@ -503,7 +503,7 @@ public:
     bool start(IOService *provider) override {
         if(!IOService::start(provider)||service) return false;
         lock=IOLockAlloc(); if(!lock) return false;
-        static const PianoAdspClient client={linkState,receive};
+        static const Sm8750AdspClient client={linkState,receive};
         service=this;
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
@@ -516,7 +516,7 @@ public:
         }
         thread_deallocate(th);
         // The contract may notify synchronously and retains registered clients for the boot.
-        PianoAdspChannel *registered=piano_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
+        Sm8750AdspChannel *registered=sm8750_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
         if(registered) retain();
         IOLockLock(lock);
         channel=registered; gChannelRegistrationComplete=true;

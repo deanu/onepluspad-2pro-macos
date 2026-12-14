@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 
-[native-desktop-recipe]
-git = "https://github.com/lenzhang/UniXNU-xiaomipad8pro.git"
-commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
-
 [linux-apfs-rw]
 git = "https://github.com/linux-apfs/linux-apfs-rw"
 commit = "03187127cd2e62cf78321cdb942eb3a7b17981f9"

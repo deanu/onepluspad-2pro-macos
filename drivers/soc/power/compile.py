@@ -24,6 +24,6 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiPower',
     [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
-     here/'PianoPower/PortEvents.c'],
-    [here, here/'protocol', work, here/'include', here/'PianoPower'],
+     here/'Sm8750Power/PortEvents.c'],
+    [here, here/'protocol', work, here/'Sm8750Power'],
     descriptor=here/'ErhaiPower.json')

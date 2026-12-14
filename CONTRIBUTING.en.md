@@ -78,10 +78,10 @@ Testing on a device is yours to do. Nothing in this repository's documentation a
 ### Layered naming standard
 
 - Names that stock macOS components match or look up are macOS's interface and stay as macOS expects them: IOKit personalities, services a user-space component finds by class or property, and class names the system expects (such as `AppleSmartBattery`). This rule binds only such names.
-- This project's own `Piano*` classes and service names and its `piano-*` boot-args are not a stable interface: they keep their names only while their code tracks an upstream (see the last rule), and a change may rename them, saying so in the release notes.
+- This project's own `Sm8750*` / `Erhai*` classes, service names and `sm8750-*` / `erhai-*` boot-args are not a stable interface during preview; changes may rename them and note it in the release notes.
 - All **new** SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
 - All **new** OnePlus Pad 2 Pro board modules and user-facing tools must use `Erhai*` / `erhai-*`.
-- Zero new `Piano*` / `piano-*` source files or directories are allowed; a tree imported from upstream, with an `ORIGIN.toml` at its root, keeps the upstream names.
+- Zero legacy `Piano*` or `piano-*` identifiers are allowed in in-tree source files, kernel patches, boot arguments or build scripts.
 
 ### Hard rules
 

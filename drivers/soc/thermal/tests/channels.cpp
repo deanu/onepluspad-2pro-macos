@@ -3,7 +3,7 @@
 //   python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml OUT/ErhaiThermalConnectors.h
 //   c++ -std=c++17 -Wall -Wextra -Werror -I drivers/soc/thermal -I OUT -I NATIVE/package/include drivers/soc/thermal/tests/channels.cpp -o OUT/channels
 //   OUT/channels
-// NATIVE is the pinned native source (pins/kernel.lock.toml, origin "native"), for PianoSpmi.h.
+// NATIVE is the pinned native source (pins/kernel.lock.toml, origin "native"), for Sm8750Spmi.h.
 // The command bytes are those of adc5_gen3_configure() and the temperatures those of
 // qcom_adc5_gen4_scale_hw_calib_therm() and qcom_vadc_map_voltage_temp() (linux-sm8750
 // 923afcd8b90b809a1a2925408b03434fe92df3ce, drivers/iio/adc/qcom-spmi-adc5-gen3.c, qcom-vadc-common.c).

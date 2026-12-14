@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// GENI serial clock/line setup follows PianoBluetooth/GeniUart.h and BtBringup.h,
+// GENI serial clock/line setup follows Sm8750Bluetooth/GeniUart.h and BtBringup.h,
 // UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
 // The SE0 clocks/pins follow gcc-sm8750.c and sm8750-erhai.dts in Linux
 // 658c139dd9f3f51acd019545febb65f7a7956be2. The serial engine belongs to the cover.

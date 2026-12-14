@@ -21,9 +21,9 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 This command generates images and installation files on the host. The camera stages are listed below; `output` is the directory outside the repository selected by `--output`:
 
-1. `tools/build:extra_drivers()` obtains the common headers, SPMI/CmdDb headers and `NativeKextGlue.cpp` at the commit pinned in `pins/camera.lock.toml`, extracting them into `output/camera/`.
+1. `tools/build:extra_drivers()` compiles directly against the in-tree common headers, SPMI/CmdDb headers, and `drivers/common/kext/NativeKextGlue.cpp`.
 2. `tools/build-support/drivers.py:extra_driver('camera')` generates `ErhaiCameraBoard.h` from the board TOML, invokes `build-kext.py`, writes `output/native-kexts/Sm8750Camera/` and publishes the descriptor.
-3. `tools/build-support/collection.py` already includes `Sm8750Camera` in `MODULES`. Bundle `org.erhai.driver.Sm8750Camera` depends on `ARMPlatformStandIn` and `PianoA830` and uses the existing collection readback dependency checks.
+3. `tools/build-support/collection.py` already includes `Sm8750Camera` in `MODULES`. Bundle `org.erhai.driver.Sm8750Camera` depends on `ARMPlatformStandIn` and `Sm8750Gpu` and uses the existing collection readback dependency checks.
 4. `tools/build-support/utilities.py` invokes `userland/camera/build.py` to compile and sign the app and CLI, producing `output/utilities/install/` and `output/utilities/install.tar`.
 5. `tools/build-support/desktop.py` automatically adds the installation entries to the Data volume and merges the final signed executable CDHashes into the desktop TrustCache through `utilities.py:trust()`.
 
@@ -51,4 +51,4 @@ CLI `--probe` starts both sensors and takes frames; it is not the L1 survey. Clo
 
 The current path provides fixed-focus capture from both sensors with a userspace ISP. Autofocus, video encoding and an AVFoundation/CoreMediaIO camera plugin are not implemented. Capture through the dedicated app or CLI does not establish compatibility with third-party video-call applications.
 
-Provenance and licenses are recorded in the top-level [NOTICE](../../../NOTICE), [pins/camera.lock.toml](../../../pins/camera.lock.toml) and individual source files. Component details are in this directory's `NOTICE.md`.
+Provenance and licenses are recorded in the top-level [NOTICE](../../../NOTICE) and individual source files. Component details are in this directory's `NOTICE.md`.

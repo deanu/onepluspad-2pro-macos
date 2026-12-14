@@ -52,12 +52,10 @@ USERLAND_BOOT_PREFIXES = (
     "offline-apfs-load",
     "native-ufs-root",
     "data-",
-    "piano-wifi-",
-    "piano-rotate",
+    "sm8750-wifi-",
+    "sm8750-rotate",
     "sm8750-bt",
-    "piano-usb-shell",
-    # Phase 0.2: keep the backend selector in the head so the legacy
-    # kern.bootargs fallback (as well as kern.piano_bootargs) can read it.
+    "sm8750-usb-shell",
     "native-gpu-backend",
     "agx-nmv2",
 )
@@ -68,11 +66,11 @@ COMMAND_LINE_HEAD_CAP = 896
 
 
 def split_boot_args(text):
-    """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/piano-boot-args (<4096 B total).
+    """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/erhai-boot-args (<4096 B total).
 
-    Userland daemons (e.g. piano-airportd-kick, piano-rotated) inspect sysctl kern.bootargs,
+    Userland daemons (e.g. sm8750-airportd-kick, sm8750-rotated) inspect sysctl kern.bootargs,
     which XNU truncates at 1024 bytes, whereas kernel PE_parse_boot_argn reads the merged
-    buffer (CommandLine + /chosen/piano-boot-args). Keep userland-relevant tokens in head
+    buffer (CommandLine + /chosen/erhai-boot-args). Keep userland-relevant tokens in head
     while leaving room in CommandLine for DarwinLoader to append menu entry arguments.
     """
     raw = text.encode("ascii")
@@ -124,7 +122,7 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
         text = text.replace(section, section + "persistent_data = true\n", 1)
     values = runpy.run_path(str(ROOT / 'tools/project_identity.py'))['firmware']()
     if tail:
-        values['piano-boot-args'] = tail
+        values['erhai-boot-args'] = tail
     needle = "[adt.chosen.string]\n"
     if needle not in text:
         raise ValueError(f"missing {needle.strip()} section in {src}")
@@ -153,8 +151,9 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("kc", "fd", "dtb", "output", "adt-tools"):
+    for name in ("kc", "fd", "dtb", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--adt-tools", type=Path, default=ADT)
     parser.add_argument("--board-config", type=Path, default=BOARD / "board.toml")
     parser.add_argument("--root-volume-uuid")
     parser.add_argument("--abl-splash-region", action="store_true",
@@ -186,10 +185,10 @@ def main():
         args.root_volume_uuid = board["payload"]["adt"]["root_match_volume_uuid"]
     if args.boot_args is None:
         if args.data_seed and args.trust_cache:
-            args.boot_args = (BASE_ARGS + " sheng-smp=1 piano-reset-after=300 piano-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
+            args.boot_args = (BASE_ARGS + " sheng-smp=1 erhai-reset-after=300 erhai-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
                               " offline-apfs-load=1 data-persist=2 rootauth=0 stdio-log=apfs_boot_util")
         else:
-            args.boot_args = BASE_ARGS + " piano-reset-after=60"
+            args.boot_args = BASE_ARGS + " erhai-reset-after=60"
     if args.project_image and "project-image=1" not in args.boot_args.split():
         args.boot_args += " project-image=1"
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
@@ -203,8 +202,11 @@ def main():
         device = work / "board"
         for sub in ("tooling/adt", "dts", "configs"):
             (device / sub).mkdir(parents=True)
-        generator = device / "tooling/adt/make-piano-adt.py"
-        shutil.copyfile(args.adt_tools / generator.name, generator)
+        generator = device / "tooling/adt/make-erhai-adt.py"
+        src_gen = args.adt_tools / "make-erhai-adt.py"
+        if not src_gen.is_file():
+            src_gen = args.adt_tools / "make-sm8750-adt.py"
+        shutil.copyfile(src_gen, generator)
         try:
             command, boot_args_tail = split_boot_args(args.boot_args)
         except ValueError as err:
@@ -213,7 +215,7 @@ def main():
         persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
         write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
         (device / "board.toml").symlink_to(identity_path)
-        (device / "dts/piano.dts").write_text(dts)
+        (device / "dts/erhai.dts").write_text(dts)
         (device / "configs/k27-gop-display.toml").symlink_to(BOARD / "gop.toml")
         stage_adt_sources(work)
         common = work / "UniXNU-sm8750-common"

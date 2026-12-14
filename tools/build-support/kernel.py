@@ -185,7 +185,7 @@ def build_kernel(incremental=False):
     cflags = ('-DXNU_NATIVE_CS_HASH_CACHE=1 -DXNU_VM_GUEST=0 '
               '-DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_CACHE_MOUNT=1 '
               '-DXNU_OWNER_BOOT_MANIFEST=1 '
-              f'-DPIANO_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')
+              f'-DSM8750_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')
     firehose = X / 'fakeroot/usr/local/lib/kernel-arm64e'
     linker = f'-Wl,-no_fixup_chains -Wl,-threaded_starts_section -Wl,-oso_prefix,{WORK}/ -L{firehose} -lfirehose_kernel'
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))

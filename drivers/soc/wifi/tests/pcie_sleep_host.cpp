@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoWifi PCIe0 suspend power-down (WifiBringup.h pciePowerDown):
+// Host test of Sm8750Wifi PCIe0 suspend power-down (WifiBringup.h pciePowerDown):
 // verifies PARF_PHY_CTRL.PHY_TEST_PWR_DOWN, GCC vote clearing under sm8750_gcc_vote_owner,
 // pcie0/pcie0-phy GDSC collapse via gcc+0x5214c, TCSR clkref clearing, strict preservation of
 // unrelated GCC vote bits including GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x52010 PCIE_RSCC),
@@ -12,7 +12,7 @@
 #include <map>
 #include <vector>
 
-using namespace pianowifi;
+using namespace sm8750wifi;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 

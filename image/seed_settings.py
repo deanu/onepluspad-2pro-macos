@@ -26,13 +26,10 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union does not use this service.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
-
-# System-domain jobs with no hardware or network behind them on this tablet; Spotlight stays on.
+# System-domain jobs with no hardware or network behind them on this tablet; Spotlight and cryptexd stay on.
 DESKTOP_DISABLED = (
     'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.AppSSODaemon', *OFFLINE_SERVICES,
+    'com.apple.AppSSODaemon',
     'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
     'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
 )

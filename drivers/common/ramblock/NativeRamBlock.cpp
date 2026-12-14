@@ -37,7 +37,7 @@
 #include <IOKit/storage/IOStorage.h>
 #include "PowerHold.h"
 #include "../block-io/BlockIOQueue.h"
-#include <PianoPowerContract.h>   // The Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
+#include <Sm8750PowerContract.h>   // The Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -1472,14 +1472,14 @@ void NativeRamBlock::joinPower()
     return;
   }
   parent->addPowerChild(this);
-  const IOReturn r = registerPowerDriver(this, pianopower::powerStates(), pianopower::kStateCount);
+  const IOReturn r = registerPowerDriver(this, sm8750power::powerStates(), sm8750power::kStateCount);
   if (r != kIOReturnSuccess) {
     IOLog("NativeRamBlock: power: registerPowerDriver failed (%#x): the Data disk takes no part in a system sleep\n", r);
     PMstop();
     pmInitialized = false;
     return;
   }
-  changePowerStateTo(pianopower::kOn);
+  changePowerStateTo(sm8750power::kOn);
   powerJoined = true;
   IOLog("NativeRamBlock: power: native-ufs-suspend=1: the Data disk is NativeUfs's power child (a sleep syncs its store and holds "
         "its requests before the link goes down, and releases them once the link is back)\n");
@@ -1509,16 +1509,16 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
   // IOPM serializes transitions on this device. Order the first real suspend
   // with accepted writes. A repeated off, or the on that releases held I/O,
   // must not wait behind requests already sleeping for that on.
-  const bool fence = state == pianopower::kOff && powerSeenOn && !power.held;
+  const bool fence = state == sm8750power::kOff && powerSeenOn && !power.held;
   if (fence) {
     IOLockUnlock(gate);
     if (!beginAllBarriers()) return kIOPMAckImplied;
     IOLockLock(gate);
   }
-  if (state != pianopower::kOff) powerSeenOn = true;
-  if (state == pianopower::kOff && !powerSeenOn) {
+  if (state != sm8750power::kOff) powerSeenOn = true;
+  if (state == sm8750power::kOff && !powerSeenOn) {
     IOLog("NativeRamBlock: power: an off before the first on (not a system sleep): ignored\n");
-  } else if (state == pianopower::kOff) {
+  } else if (state == sm8750power::kOff) {
     const bool wasHeld = power.held;
     const uint64_t t0 = mach_absolute_time();
     const bool held = power.off(store, overlay.active && !overlay.readOnly);

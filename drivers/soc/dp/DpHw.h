@@ -75,7 +75,7 @@ constexpr uint32_t kOvrdDpReset = 1u << 0, kOvrdDpResetMux = 1u << 1, kOvrdUsbRe
 // INTF0 (+0x34000) is DP controller 0's stream interface, INTF3 (+0x37000) its MST pair; TOP0 interrupt bits 24/25 (INTF0 underrun /
 // vsync), 30/31 (INTF3). PINGPONG blocks have no registers on DPU 12 (catalog len 0): not read. msm's own snapshot
 // (dpu_kms_mdp_snapshot) reads every CTL, DSPP, INTF and LM with only the MDSS clocks on: the INTF0/INTF3 words are read under
-// PianoDpu's MDSS gate. TOP DP_PHY_INTF_SEL +0x460: which INTF feeds which DP PHY (dpu_hw_dp_phy_intf_sel).
+// Sm8750Dpu's MDSS gate. TOP DP_PHY_INTF_SEL +0x460: which INTF feeds which DP PHY (dpu_hw_dp_phy_intf_sel).
 constexpr unsigned kIntfDp = 0, kIntfDpMst = 3;
 
 // ------------------------------------------------------------------------------------------ the port notification (glink)

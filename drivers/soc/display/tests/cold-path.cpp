@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-using namespace pianodpu;
-using namespace pianodpu::cold;
+using namespace sm8750dpu;
+using namespace sm8750dpu::cold;
 
 static unsigned gChecks, gFailures;
 #define CHECK(cond)                                                                                              \

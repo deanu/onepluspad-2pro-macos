@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "ControllerLoan.h"
 #include <cassert>
-using namespace pianousbhost;
+using namespace sm8750usbhost;
 int main() {
     ControllerLoan c;
     assert(c.begin(100, 0, false)); c.started();

@@ -38,18 +38,21 @@ class NativeDefaults(unittest.TestCase):
 
     def test_a_carried_over_disabled_list_keeps_its_entries(self):
         # The seed adds its own disables to a recipe's disabled.plist and changes nothing else in it.
-        previous = plistlib.dumps({'com.apple.audiomxd': True, 'com.apple.apsd': True,
-                                   'com.apple.filesystems.fskitd': True, 'other.job': True})
-        for auto in (False, True):
-            with self.subTest(auto_login=auto):
-                updated = seed.launchd_overrides({'auto_login': auto}, previous)
-                overrides = plistlib.loads(updated)
-                self.assertIs(overrides['com.apple.audiomxd'], True)
-                self.assertIs(overrides['com.apple.apsd'], True)
-                self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
-                self.assertIs(overrides['other.job'], True)
-                self.assertEqual(updated == previous, not auto)
-                self.assertEqual(seed.launchd_overrides({'auto_login': auto}, updated), updated)
+        for cryptex_val in (True, False):
+            previous = plistlib.dumps({'com.apple.audiomxd': True, 'com.apple.apsd': True,
+                                       'com.apple.security.cryptexd': cryptex_val,
+                                       'com.apple.filesystems.fskitd': True, 'other.job': True})
+            for auto in (False, True):
+                with self.subTest(auto_login=auto, cryptexd=cryptex_val):
+                    updated = seed.launchd_overrides({'auto_login': auto}, previous)
+                    overrides = plistlib.loads(updated)
+                    self.assertIs(overrides['com.apple.audiomxd'], True)
+                    self.assertIs(overrides['com.apple.apsd'], True)
+                    self.assertIs(overrides['com.apple.security.cryptexd'], cryptex_val)
+                    self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
+                    self.assertIs(overrides['other.job'], True)
+                    self.assertEqual(updated == previous, not auto)
+                    self.assertEqual(seed.launchd_overrides({'auto_login': auto}, updated), updated)
 
     def test_wallpaper_screen_saver_and_lock_delay_stay_macos_defaults(self):
         for auto in (True, False):
@@ -57,14 +60,14 @@ class NativeDefaults(unittest.TestCase):
             self.assertFalse([p for p in entries if 'com.apple.wallpaper' in p or p.startswith('private/var/db/Wallpapers')])
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
 
-    def test_apsd_stays_enabled_while_cryptexd_stays_disabled(self):
-        self.assertNotIn('com.apple.apsd', seed.OFFLINE_SERVICES)
+    def test_apsd_and_cryptexd_stay_enabled(self):
+        self.assertFalse(hasattr(seed, 'OFFLINE_SERVICES'))
         self.assertNotIn('com.apple.apsd', seed.DESKTOP_DISABLED)
+        self.assertNotIn('com.apple.security.cryptexd', seed.DESKTOP_DISABLED)
         entries = seeded(auto_login=True)
         disabled, *_ = entries[seed.DISABLED]
         self.assertNotIn('com.apple.apsd', disabled)
-        self.assertTrue(disabled['com.apple.security.cryptexd'])
-        # The job that applies the same policy at boot is the project image's.
+        self.assertNotIn('com.apple.security.cryptexd', disabled)
         self.assertFalse([p for p in entries if p.startswith('Library/LaunchDaemons/')])
         self.assertFalse([p for p in entries if p.startswith('Library/Scripts/')])
 

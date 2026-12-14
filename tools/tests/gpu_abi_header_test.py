@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HEADER = ROOT / "drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoABI.h"
+HEADER = ROOT / "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h"
 SOURCE = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "third_party/nativemetal"
 ABI_RS = SOURCE / "rust/backend-xnu-adreno/src/abi.rs"
 

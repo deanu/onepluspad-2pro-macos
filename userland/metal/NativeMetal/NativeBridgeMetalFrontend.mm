@@ -1045,7 +1045,7 @@ static bool xpcCodeGen(uint32_t type,const std::vector<uint8_t> &request,NSData 
 static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
  static dispatch_once_t once;
  dispatch_once(&once,^{
-  gXpcQueue=dispatch_queue_create("org.unixnu.metal-compiler",nullptr);
+  gXpcQueue=dispatch_queue_create("org.erhai.metal-compiler",nullptr);
   // Read the compiler version directory from Metal.framework's __cstring without mapping MTLCompiler.framework.
   static const char kFrameworkVersions[]="/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions";
   unsigned long version=0;
@@ -1344,8 +1344,9 @@ static NBAsked *askedToken(unsigned kind,uint64_t bytes,const NmbTextureDescript
 @property(nonatomic) void *wrapped;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) NSUInteger heapOffset;
-// A surface import's own surface object, which the runtime buffer retains until it is freed (surfaceBuffer); nullptr otherwise.
+// A surface import's own surface object, which the runtime buffer retains until it is freed; nullptr otherwise.
 @property(nonatomic) IOSurfaceRef importedSurface;
+@property(nonatomic) NSUInteger surfaceLength;   // IOSurfaceGetAllocSize for newBufferWithIOSurface: (0: use runtime length)
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -1387,7 +1388,7 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
  if(_parentHeap)armPurgeAge();
 }
 - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_buffer_hold(_handle);nmb_buffer_unhold(_handle);return NO;}
-- (NSUInteger)length {return nmb_buffer_length(_handle);}
+- (NSUInteger)length {return _surfaceLength?_surfaceLength:nmb_buffer_length(_handle);}
 - (void *)contents {return nmb_buffer_contents(_handle);}
 - (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
 - (MTLResourceOptions)resourceOptions {return _options;}
@@ -1399,7 +1400,7 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
  return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
 }
 - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
-- (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
+- (IOSurfaceRef)iosurface {return _importedSurface;}
 NB_RESOURCE_SPI
 @end
 // Reuse only an import still held by a texture/view or pending command. Weak
@@ -1490,7 +1491,7 @@ static void watchImportPressure() {
  static dispatch_source_t source;
  static int reclaimToken=0;
  dispatch_once(&once,^{
-  (void)notify_register_dispatch("org.unixnu.piano.gpu-reclaim",&reclaimToken,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
+  (void)notify_register_dispatch("org.erhai.sm8750.gpu-reclaim",&reclaimToken,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
    ^(int){if(isRenderServer())trimHeldImports(false,0);});
   source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
    DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
@@ -1537,6 +1538,15 @@ static void watchIdleMemory() {
 static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
  if(!isRenderServer())pruneHeldImports(false,0,gone);
  gHeldImports.touch({identity,address,bytes},buffer,buffer.importedSurface,gone);
+}
+static bool validateIOSurfaceBacking(IOSurfaceRef surface,void **outBase,size_t *outAlloc,size_t *outBytes) {
+ if(!surface)return false;
+ void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+ if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return false;
+ if(outBase)*outBase=base;
+ if(outAlloc)*outAlloc=allocation;
+ if(outBytes)*outBytes=(allocation+page-1)&~(page-1);
+ return true;
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
@@ -2472,6 +2482,27 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  }
  return nbError(detail);
 }
+// Shared ABI-checked unpacker for MTLFunctionConstantValues (used by specialization and stitching).
+static bool unpackConstantValues(MTLFunctionConstantValues *values,NSArray **indexedOut,NSArray **namedOut,
+                                 const std::function<void(bool,NSUInteger,NSString *,NSUInteger,const void *,uint64_t)> &visit,
+                                 NSString **errorOut) {
+ if(!values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
+  if(errorOut)*errorOut=@"unqualified function constant values";return false;
+ }
+ NSArray *indexed=[values newIndexedConstantArray],*named=[values newNamedConstantArray];
+ if(indexedOut)*indexedOut=indexed;if(namedOut)*namedOut=named;
+ for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
+  if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
+     !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
+   if(errorOut)*errorOut=@"unqualified constant value ABI";return false;
+  }
+  id<NBOriginalConstantValue> v=value;
+  const uint64_t bytes=constantBytes(v.dataType);
+  if(!bytes || !v.data){if(errorOut)*errorOut=[NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType];return false;}
+  visit(group!=0,group?0:v.index,group?v.name:nil,v.dataType,v.data,bytes);
+ }
+ return true;
+}
 @implementation NBLibrary
 - (void)dealloc {DetailSpan timing(9,(uintptr_t)_handle);nmb_library_release(_handle);}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
@@ -2483,22 +2514,14 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
                                     error:(NSError **)error {
  if(NBFunction *kernel=ciKernelFunction(self,name)){if(error)*error=nil;return (id<MTLFunction>)kernel;}
  if(!values)values=[MTLFunctionConstantValues new];
- if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
-  if(error)*error=nbError(@"unqualified function constant values");return nil;
- }
+ if(!name){if(error)*error=nbError(@"unqualified function constant values");return nil;}
  MTLFunctionConstantValues *snapshot=[values copy];
- NSArray *indexed=[snapshot newIndexedConstantArray],*named=[snapshot newNamedConstantArray];
+ NSArray *indexed __attribute__((objc_precise_lifetime))=nil,*named __attribute__((objc_precise_lifetime))=nil;
  std::vector<NmbConstant> constants;
- for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
-  if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
-     !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
-   if(error)*error=nbError(@"unqualified constant value ABI");return nil;
-  }
-  id<NBOriginalConstantValue> v=value;
-  const uint64_t bytes=constantBytes(v.dataType);
-  if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
-  constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
- }
+ NSString *unpackErr=nil;
+ if(!unpackConstantValues(snapshot,&indexed,&named,[&](bool isNamed,NSUInteger idx,NSString *cname,NSUInteger dt,const void *data,uint64_t bytes) {
+  constants.push_back({dt,isNamed?0:idx,isNamed?cname.UTF8String:nullptr,data,bytes});
+ },&unpackErr)) {if(error)*error=nbError(unpackErr);return nil;}
  // QuartzCore's generic vertex functions take the actual texcoord counts from buffer 0.
  // Without both optional FCs, the AIR static initializer loses its generic texture/chroma
  // matrix predicates. Give the bridge defined operands without changing the runtime counts.
@@ -2622,34 +2645,66 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
 // offset into the bitcode section (header: function list at 24, bitcode section offset and size at 72 and 80; tags a fourcc, a u16
 // length and the bytes, up to ENDT).
 static NSData *functionBitcode(NBFunction *function) {
- NBLibrary *library=function.library;const uint8_t *file=library.bytes;const size_t length=library.length;
+ NBLibrary *library=function.library;
  const char *wanted=(function.sourceName?:function.name).UTF8String;
- if(!file || !wanted || length<88 || memcmp(file,"MTLB",4))return nil;
- uint64_t listAt,bitcodeAt,bitcodeSize;memcpy(&listAt,file+24,8);memcpy(&bitcodeAt,file+72,8);memcpy(&bitcodeSize,file+80,8);
- if(listAt>length-4 || bitcodeAt>length || bitcodeSize>length-bitcodeAt)return nil;
- uint32_t count;memcpy(&count,file+listAt,4);
- size_t at=listAt+4;
- for(uint32_t i=0;i<count;i++) {
-  uint32_t size;if(at>length-4)return nil;memcpy(&size,file+at,4);
-  if(size<8 || size>length-at)return nil;
-  const size_t end=at+size;
-  std::string name;uint64_t bytes=0,offset=0;bool sized=false,placed=false;
-  for(size_t t=at+4;t+4<=end && memcmp(file+t,"ENDT",4);) {
-   if(t+6>end)return nil;
-   uint16_t n;memcpy(&n,file+t+4,2);const uint8_t *v=file+t+6;
-   if(n>end-(t+6))return nil;
-   if(!memcmp(file+t,"NAME",4))name.assign((const char *)v,strnlen((const char *)v,n));
-   else if(!memcmp(file+t,"MDSZ",4) && n>=8){memcpy(&bytes,v,8);sized=true;}
-   else if(!memcmp(file+t,"OFFT",4) && n>=24){memcpy(&offset,v+16,8);placed=true;}
-   t+=6+n;
-  }
-  if(name==wanted) {
-   if(!sized || !placed || offset>bitcodeSize || bytes>bitcodeSize-offset)return nil;
-   return [NSData dataWithBytes:file+bitcodeAt+offset length:(NSUInteger)bytes];
-  }
-  at=end;
+ const uint8_t *bytes=nullptr;size_t size=0;
+ return nbExtractMetallibBitcode(library.bytes,library.length,wanted,&bytes,&size)?[NSData dataWithBytes:bytes length:size]:nil;
+}
+// Source function constant declarations cached on its library (for request 15 named lookup and required-constant validation).
+static NSDictionary<NSString *,MTLFunctionConstant *> *sourceFunctionConstants(NBFunction *function) {
+ if(!function.constantValues)return [function functionConstantsDictionary];
+ NBLibrary *library=function.library;
+ NSString *sourceName=function.sourceName?:function.name;
+ if(!library || !sourceName.length)return nil;
+ @synchronized(library) {if(NSDictionary *cached=library.functionConstants[sourceName])return cached;}
+ NBFunction *source=(NBFunction *)[library newFunctionWithName:sourceName];
+ return source?[source functionConstantsDictionary]:nil;
+}
+// Materialize specialized or renamed AIR via MTLCompilerService request 15 so request 14 receives resolved constants and export names.
+// Ordinary functions and Core Image handleless kernels bypass request 15 and pass their source bitcode unchanged.
+static NSData *stitchedFunctionBitcode(NBFunction *function,NSString **failureOut) {
+ auto fail=[&](NSString *msg) -> NSData * {if(failureOut)*failureOut=msg;return nil;};
+ NSData *sourceBitcode=functionBitcode(function);
+ if(!sourceBitcode)return fail([NSString stringWithFormat:@"stitched function %@ has no bitcode here",function.name?:@"?"]);
+ NSString *sourceName=function.sourceName?:function.name,*exportName=function.name?:sourceName;
+ const bool renamed=exportName.length && sourceName.length && ![exportName isEqualToString:sourceName];
+ MTLFunctionConstantValues *values=function.constantValues;
+ if(!values && !renamed)return sourceBitcode;
+
+ NSDictionary<NSString *,MTLFunctionConstant *> *decls=sourceFunctionConstants(function);
+ if(function.handle && !decls)return fail([NSString stringWithFormat:@"stitched function %@ could not reflect function constants",exportName]);
+ std::vector<NBFunctionConstantDecl> declList;
+ for(NSString *cname in decls) {
+  MTLFunctionConstant *fc=decls[cname];
+  declList.push_back({cname.UTF8String?:"",fc.index,fc.required!=NO});
  }
- return nil;
+ std::vector<NBFunctionConstantInput> inputs;
+ if(values) {
+  NSString *unpackErr=nil;
+  if(!unpackConstantValues(values,nullptr,nullptr,[&](bool isNamed,NSUInteger idx,NSString *cname,NSUInteger dt,const void *data,uint64_t bytes) {
+   NBFunctionConstantInput in={isNamed,idx,isNamed && cname.UTF8String?cname.UTF8String:"",dt,bytes,{}};
+   if(bytes<=kNBMaxFunctionConstantBytes)memcpy(in.bytes,data,(size_t)bytes);
+   inputs.push_back(std::move(in));
+  },&unpackErr))return fail(unpackErr);
+ }
+ std::vector<NBCompilerFunctionConstant> entries;
+ std::string resolveErr;
+ if(!nbResolveStitchedConstants(declList,values!=nil,inputs,&entries,&resolveErr))
+  return fail([NSString stringWithFormat:@"stitched function %@ %s",exportName,resolveErr.c_str()]);
+
+ std::vector<uint8_t> constantData,specRequest;
+ if(!nbSerializeFunctionConstants(entries.data(),entries.size(),&constantData))
+  return fail(@"failed to serialize function constants for stitching");
+ if(!nbBuildSpecializedFunctionRequest(sourceName.UTF8String,(const uint8_t *)sourceBitcode.bytes,sourceBitcode.length,
+                                       constantData.data(),constantData.size(),renamed?exportName.UTF8String:nullptr,&specRequest))
+  return fail(@"failed to build specialized function request");
+ NSString *warnings=nil,*failure=nil;
+ NSData *specializedLib=codeGenRequest(15,specRequest,&warnings,&failure);
+ if(!specializedLib)return fail(failure?:@"specialized function compilation failed");
+ const uint8_t *outBytes=nullptr;size_t outLength=0;
+ if(!nbExtractMetallibBitcode((const uint8_t *)specializedLib.bytes,specializedLib.length,exportName.UTF8String,&outBytes,&outLength))
+  return fail([NSString stringWithFormat:@"specialized function %@ missing from compiler archive",exportName]);
+ return [NSData dataWithBytes:outBytes length:outLength];
 }
 // Each entry of a metallib's function list, in file order, as its name and TYPE (-1: none); false for a list that is not well formed.
 static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(const std::string &,int)> &visit) {
@@ -2869,9 +2924,11 @@ NB_RESOURCE_SPI
 // address plus the offset, any other object's gpuResourceID), written through the argument buffer's mapping at once, as Metal's encoder
 // writes them. Nothing is made resident by it: the command encoders' useResource:usage: does that. WebKit's WebGPU builds every bind
 // group with one; without them each of its BindGroupLayouts was invalid ("GPUDevice.createBindGroup: invalid BindGroupLayout").
+static id iabBufferLayoutAt(id s,SEL,NSUInteger i);
 @interface NBArgumentEncoder : NBObject
 @property(nonatomic) NmbArgumentEncoder *handle;
 @property(nonatomic,strong) id<MTLBuffer> argumentBuffer;   // the buffer the encoder writes, kept while it is set
+@property(nonatomic,strong) id layout;                      // layout that created this encoder, if any
 @end
 @implementation NBArgumentEncoder
 - (void)dealloc {nmb_argument_encoder_release(_handle);}
@@ -2942,6 +2999,7 @@ NB_RESOURCE_SPI
  NmbArgumentEncoder *nested=nmb_argument_encoder_nested(_handle,(uint32_t)i);
  if(!nested){[self refused:"newArgumentEncoderForBufferAtIndex"];return nil;}
  NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=nested;
+ if(_layout)encoder.layout=iabBufferLayoutAt(_layout,nullptr,i);
  return (id<MTLArgumentEncoder>)encoder;
 }
 @end
@@ -2953,6 +3011,123 @@ static id<MTLArgumentEncoder> argumentEncoder(NmbArgumentEncoder *handle,const c
  }
  NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=handle;
  return (id<MTLArgumentEncoder>)encoder;
+}
+
+// Indirect argument buffer layout (_MTLIndirectArgumentBufferLayout SPI): backed directly by metal2vulkan's
+// ArgumentBufferLayout via NmbArgumentLayout. Method encodings are copied from _MTLIndirectArgumentBufferLayout.
+@interface NBIndirectArgumentLayoutHolder : NSObject
+@property(nonatomic) NmbArgumentLayout *handle;
+@property(nonatomic,weak) id device;
+@property(nonatomic,strong) MTLStructType *structType;
+@end
+@implementation NBIndirectArgumentLayoutHolder
+- (void)dealloc {nmb_argument_layout_release(_handle);}
+@end
+static char kIabLayoutHolderKey;
+static NBIndirectArgumentLayoutHolder *iabHolderOf(id o) {return o?(NBIndirectArgumentLayoutHolder *)objc_getAssociatedObject(o,&kIabLayoutHolderKey):nil;}
+static bool collectIndirectStructMembers(MTLStructType *st,uint64_t depth,uint64_t maxDepth,std::deque<std::vector<NmbStructMember>> &arena,
+                                         const NmbStructMember **outPtr,size_t *outCount) {
+ if(!st || depth>=maxDepth)return false;
+ arena.emplace_back();std::vector<NmbStructMember> &vec=arena.back();vec.reserve(st.members.count);
+ for(MTLStructMember *m in st.members) {
+  if(m.argumentIndex>UINT32_MAX || m.dataType>UINT32_MAX)return false;
+  NmbStructMember row{};row.offset=m.offset;row.data_type=(uint32_t)m.dataType;row.argument_index=(uint32_t)m.argumentIndex;
+  auto attachPointer=[&](MTLPointerType *ptr)->bool {
+   if(!ptr)return true;
+   row.pointer_alignment=ptr.alignment;
+   if(ptr.elementIsArgumentBuffer) {
+    row.flags|=NMB_STRUCT_MEMBER_IS_ARG_BUFFER;
+    if(ptr.elementStructType){row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;return collectIndirectStructMembers(ptr.elementStructType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count);}
+   }
+   return true;
+  };
+  if(m.dataType==MTLDataTypeStruct) {
+   row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;
+   if(!collectIndirectStructMembers(m.structType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count))return false;
+  } else if(m.dataType==MTLDataTypeArray) {
+   MTLArrayType *arr=m.arrayType;if(!arr||arr.elementType>UINT32_MAX||arr.arrayLength>UINT32_MAX||arr.argumentIndexStride>UINT32_MAX)return false;
+   row.element_type=(uint32_t)arr.elementType;row.array_length=(uint32_t)arr.arrayLength;row.stride=arr.stride;row.argument_index_stride=(uint32_t)arr.argumentIndexStride;
+   if(arr.elementArrayType)row.flags|=NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS;
+   else if(arr.elementType==MTLDataTypeStruct){row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;if(!collectIndirectStructMembers(arr.elementStructType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count))return false;}
+   else if(arr.elementType==MTLDataTypePointer && !attachPointer(arr.elementPointerType))return false;
+  } else if(m.dataType==MTLDataTypePointer && !attachPointer(m.pointerType))return false;
+  vec.push_back(row);
+ }
+ *outPtr=vec.empty()?nullptr:vec.data();*outCount=vec.size();return true;
+}
+static MTLStructType *findNestedPointerStruct(MTLStructType *st,uint32_t index,uint64_t depth,uint64_t maxDepth) {
+ if(!st || depth>=maxDepth)return nil;
+ NSArray<MTLStructMember *> *ms=st.members;
+ for(NSInteger k=(NSInteger)ms.count-1;k>=0;k--) {
+  MTLStructMember *m=ms[k];if(m.argumentIndex>index)continue;
+  const uint32_t rel=index-(uint32_t)m.argumentIndex;
+  if(m.dataType==MTLDataTypePointer && rel==0 && m.pointerType.elementIsArgumentBuffer)return m.pointerType.elementStructType;
+  if(m.dataType==MTLDataTypeStruct){if(MTLStructType *found=findNestedPointerStruct(m.structType,rel,depth+1,maxDepth))return found;}
+  else if(m.dataType==MTLDataTypeArray && m.arrayType) {
+   MTLArrayType *arr=m.arrayType;const uint32_t step=(uint32_t)(arr.argumentIndexStride?:1);
+   if(arr.elementType==MTLDataTypePointer && arr.elementPointerType.elementIsArgumentBuffer && rel/step<arr.arrayLength)return arr.elementPointerType.elementStructType;
+   if(arr.elementType==MTLDataTypeStruct && arr.argumentIndexStride && rel/step<arr.arrayLength)
+    if(MTLStructType *found=findNestedPointerStruct(arr.elementStructType,rel%step,depth+1,maxDepth))return found;
+  }
+ }
+ return nil;
+}
+static id makeIndirectArgumentBufferLayout(id device,NmbArgumentLayout *handle,MTLStructType *structType);
+static id iabDevice(id s,SEL) {auto h=iabHolderOf(s);return h?h.device:nil;}
+static BOOL iabMatchesFrontEnd(id,SEL) {return YES;}
+static NSUInteger iabEncodedLength(id s,SEL) {auto h=iabHolderOf(s);return h&&h.handle?(NSUInteger)nmb_argument_layout_encoded_length(h.handle):0;}
+static NSUInteger iabAlignment(id s,SEL) {auto h=iabHolderOf(s);return h&&h.handle?(NSUInteger)nmb_argument_layout_alignment(h.handle):1;}
+static NSUInteger iabConstantOffset(id s,SEL,NSUInteger i) {auto h=iabHolderOf(s);return (h&&h.handle&&i<=UINT32_MAX)?(NSUInteger)nmb_argument_layout_constant_offset(h.handle,(uint32_t)i):NSUIntegerMax;}
+static id iabBufferLayoutAt(id s,SEL,NSUInteger i) {
+ auto h=iabHolderOf(s);if(!h||!h.handle||i>UINT32_MAX)return nil;
+ NmbArgumentLayout *nested=nmb_argument_layout_nested(h.handle,(uint32_t)i);
+ return nested?makeIndirectArgumentBufferLayout(h.device,nested,findNestedPointerStruct(h.structType,(uint32_t)i,0,nmb_argument_layout_max_nesting())):nil;
+}
+static uint64_t iabRead(id s,NSUInteger i,uint32_t dt,id<MTLBuffer> b,NSUInteger o) {
+ auto h=iabHolderOf(s);
+ return (h&&h.handle&&i<=UINT32_MAX&&b&&[(id)b isKindOfClass:[NBBuffer class]])?nmb_argument_layout_read_word(h.handle,(uint32_t)i,dt,[(NBBuffer *)b handle],o):0;
+}
+static void *iabVirtualAddress(id s,SEL,NSUInteger i,id<MTLBuffer> b,NSUInteger o) {return (void *)(uintptr_t)iabRead(s,i,(uint32_t)MTLDataTypePointer,b,o);}
+template<uint32_t DT> static uint64_t iabHandleId(id s,SEL,NSUInteger i,id<MTLBuffer> b,NSUInteger o) {return iabRead(s,i,DT,b,o);}
+static constexpr uint32_t kMTLDataTypeDepthStencilState=139; // MTLDataType.h:229 (macOS 26.0; avoids @available / compiler-rt)
+static Class indirectArgumentBufferLayoutClass() {
+ static Class cls=Nil;static dispatch_once_t once;
+ dispatch_once(&once,^{
+  Class base=objc_getClass("_MTLIndirectArgumentBufferLayout");if(!base)return;
+  cls=objc_allocateClassPair(base,"NBIndirectArgumentBufferLayout",0);if(!cls)return;
+  #define IAB_UID(N, T, R) {"uniqueIdentifierFor" N "AtIndex:inIndirectArgumentBuffer:atOffset:",(IMP)iabHandleId<T>,R}
+  const struct {const char *sel;IMP imp;bool req;} methods[]={
+   {"device",(IMP)iabDevice,true},{"bufferLayoutMatchesFrontEndLayout",(IMP)iabMatchesFrontEnd,true},
+   {"encodedLength",(IMP)iabEncodedLength,true},{"alignment",(IMP)iabAlignment,true},
+   {"constantOffsetAtIndex:",(IMP)iabConstantOffset,true},{"bufferLayoutForResourceAtIndex:",(IMP)iabBufferLayoutAt,true},
+   {"virtualAddressForBufferAtIndex:inIndirectArgumentBuffer:atOffset:",(IMP)iabVirtualAddress,true},
+   IAB_UID("Texture",MTLDataTypeTexture,true), IAB_UID("Sampler",MTLDataTypeSampler,true),
+   IAB_UID("RenderPipeline",MTLDataTypeRenderPipeline,true), IAB_UID("ComputePipeline",MTLDataTypeComputePipeline,true),
+   IAB_UID("IndirectCommandBuffer",MTLDataTypeIndirectCommandBuffer,true), IAB_UID("DepthStencilState",kMTLDataTypeDepthStencilState,false),
+   IAB_UID("VisibleFunctionTable",MTLDataTypeVisibleFunctionTable,false), IAB_UID("IntersectionFunctionTable",MTLDataTypeIntersectionFunctionTable,false),
+   IAB_UID("PrimitiveAccelerationStructure",MTLDataTypePrimitiveAccelerationStructure,false), IAB_UID("InstanceAccelerationStructure",MTLDataTypeInstanceAccelerationStructure,false),
+  };
+  #undef IAB_UID
+  for(const auto &m:methods) {
+   SEL s=sel_registerName(m.sel);Method bm=class_getInstanceMethod(base,s);
+   if(bm && class_addMethod(cls,s,m.imp,method_getTypeEncoding(bm)))continue;
+   if(m.req){NBLOG(@"native-metal: NBIndirectArgumentBufferLayout missing required selector %s",m.sel);objc_disposeClassPair(cls);cls=Nil;return;}
+  }
+  objc_registerClassPair(cls);
+ });
+ return cls;
+}
+static id makeIndirectArgumentBufferLayout(id device,NmbArgumentLayout *handle,MTLStructType *structType) {
+ Class cls=indirectArgumentBufferLayoutClass();if(!cls||!handle){nmb_argument_layout_release(handle);return nil;}
+ id inst=[cls new];if(!inst){nmb_argument_layout_release(handle);return nil;}
+ NBIndirectArgumentLayoutHolder *holder=[NBIndirectArgumentLayoutHolder new];
+ holder.handle=handle;holder.device=device;holder.structType=structType;
+ objc_setAssociatedObject(inst,&kIabLayoutHolderKey,holder,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ // _MTLIndirectArgumentBufferLayout -setStructType:withDevice: reads MTLStructTypeInternal ivars; skip custom NBStructType subclasses.
+ Class internalCls=objc_getClass("MTLStructTypeInternal");const SEL setSel=sel_registerName("setStructType:withDevice:");
+ if(structType && internalCls && [structType isKindOfClass:internalCls] && [inst respondsToSelector:setSel])
+  ((void (*)(id,SEL,id,id))objc_msgSend)(inst,setSel,structType,device);
+ return inst;
 }
 
 // ---- events and fences ----
@@ -6505,6 +6680,19 @@ static void fillBaseLimits(id device);
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
  return (id<MTLBuffer>)buffer;
 }
+- (BOOL)supportsBufferWithIOSurface {return YES;}
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {
+ void *base=nullptr;size_t allocation=0,bytes=0;
+ if(!validateIOSurfaceBacking(surface,&base,&allocation,&bytes)) {
+  if(surface)NBLOG(@"native-metal: surface buffer refused: invalid IOSurface base=%p alloc=%zu",IOSurfaceGetBaseAddress(surface),IOSurfaceGetAllocSize(surface));
+  return nil;
+ }
+ NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface buffer refused: %@",lastError());return nil;}
+ gSurfaceImportsMade++;
+ NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;buffer.surfaceLength=allocation;
+ return (id<MTLBuffer>)buffer;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
@@ -6534,14 +6722,13 @@ static void fillBaseLimits(id device);
  if(id<MTLTexture> converted=inPlace?nil:convertedYCbCrTexture(self,d,surface,plane))return converted;
  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
  if(planes)gSurfacePlanar++;
- void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
- if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)){refuseSurface(2,surface,d,plane,(uintptr_t)base,0);return nil;}
+ void *base=nullptr;size_t allocation=0,bytes=0;
+ if(!validateIOSurfaceBacking(surface,&base,&allocation,&bytes)){refuseSurface(2,surface,d,plane,(uintptr_t)IOSurfaceGetBaseAddress(surface),0);return nil;}
  uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):(uintptr_t)base;
  size_t row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
  if(!row && plane<2 && b3a8Planes(surface,allocation,computed)){start=(uintptr_t)base+computed[plane*2];row=computed[plane*2+1];}
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
- const size_t bytes=(allocation+page-1)&~(page-1);
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  NBTexture *texture=planes?textureOnSurface(buffer,d,surface,planes,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
@@ -6648,8 +6835,9 @@ static void reportUnreadableLibrary(NSString *path) {
  NBDynamicLibrary *library=[NBDynamicLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLDynamicLibrary>)library;
 }
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
- if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
- return [(id<MTLDevice>)self newLibraryWithFile:url.path error:error];
+ // Espresso passes scheme-less path URLs ([NSURL URLWithString:@"/System/.../default.metallib"]) where isFileURL is NO.
+ if(!url || (!url.isFileURL && (url.scheme.length || url.host.length)) || !url.path.length){if(error)*error=nbError(@"a file URL is required");return nil;}
+ return [self newLibraryWithFile:url.path error:error];
 }
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
  NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
@@ -6690,23 +6878,31 @@ static void reportUnreadableLibrary(NSString *path) {
   if(handler)handler(library,error);
  });
 }
-// Function stitching (Core Image makes its kernels so: a DAG of ci_stdlib_stitchable's functions with builtin and buffer nodes) is the
-// front end's request 14, as Metal's own MTLLibraryBuilder writes it: u32 fourcc tags, 'dag ' and the graphs' DAG text NUL-terminated,
-// 'numf' and the u32 count of functions, then for each function 'bitc', the u32 size and its wrapped bitcode. The reply is a metallib
-// with the stitched functions. Metal's own path wants its own function objects (their library data) and refuses these.
-- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
- NSArray<MTLFunctionStitchingGraph *> *graphs=d.functionGraphs;NSArray<id<MTLFunction>> *functions=d.functions;
- if(!graphs.count || !functions.count){if(error)*error=nbError(@"a stitched library needs graphs and functions");return nil;}
- NSString *dag=[(id<NBOriginalStitching>)self newDagStringWithGraphs:graphs];
- if(!dag.length){if(error)*error=nbError(@"the stitching graphs have no DAG text");return nil;}
+// Function stitching (Core Image via newLibraryWithStitchedDescriptor:, MPSGraph directly via _MTLDevice's
+// newLibraryWithDAG:functions:error:) is the front end's request 14, as Metal's own MTLLibraryBuilder writes it: u32 fourcc tags,
+// 'dag ' and the DAG text NUL-terminated, 'numf' and the u32 count of functions, then for each function 'bitc', the u32 size and its
+// wrapped bitcode (materialized through request 15 first when the function has constant values or a specialized export name). The reply
+// is a metallib with the stitched functions. Metal's own path wants its own function objects (their libraryData C++ pointer) and crashes
+// on NBFunction.
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error {
+ if(!dag.length || !functions.count){if(error)*error=nbError(@"a stitched library needs a DAG and functions");return nil;}
+ const char *text=dag.UTF8String;
+ if(!text || functions.count>UINT32_MAX){if(error)*error=nbError(@"invalid stitching DAG request");return nil;}
  std::vector<uint8_t> request;
  auto word=[&](uint32_t v){const uint8_t *b=(const uint8_t *)&v;request.insert(request.end(),b,b+4);};
- const char *text=dag.UTF8String;
  word(0x64616720 /* 'dag ' */);request.insert(request.end(),text,text+strlen(text)+1);
  word(0x6e756d66 /* 'numf' */);word((uint32_t)functions.count);
  for(id function in functions) {
-  NSData *bitcode=[function isKindOfClass:[NBFunction class]]?functionBitcode((NBFunction *)function):nil;
-  if(!bitcode){if(error)*error=nbError([NSString stringWithFormat:@"stitched function %@ has no bitcode here",[function name]]);return nil;}
+  NSString *why=nil;
+  NSData *bitcode=[function isKindOfClass:[NBFunction class]]?stitchedFunctionBitcode((NBFunction *)function,&why):nil;
+  if(!bitcode.length || bitcode.length>UINT32_MAX) {
+   gStitchFailed++;
+   NSString *message=why?:[NSString stringWithFormat:@"stitched function %@ has no bitcode here",[function name]];
+   NBLOG(@"native-metal: stitched library: %@",[message substringToIndex:MIN(message.length,(NSUInteger)300)]);
+   noteProblem([@"stitched library: " stringByAppendingString:[message substringToIndex:MIN(message.length,(NSUInteger)120)]]);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:message}];
+   return nil;
+  }
   word(0x62697463 /* 'bitc' */);word((uint32_t)bitcode.length);
   const uint8_t *b=(const uint8_t *)bitcode.bytes;request.insert(request.end(),b,b+bitcode.length);
  }
@@ -6726,6 +6922,13 @@ static void reportUnreadableLibrary(NSString *path) {
  gStitchMade++;
  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
  return [(id<MTLDevice>)self newLibraryWithData:data error:error];
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
+ NSArray<MTLFunctionStitchingGraph *> *graphs=d.functionGraphs;NSArray<id<MTLFunction>> *functions=d.functions;
+ if(!graphs.count || !functions.count){if(error)*error=nbError(@"a stitched library needs graphs and functions");return nil;}
+ NSString *dag=[(id<NBOriginalStitching>)self newDagStringWithGraphs:graphs];
+ if(!dag.length){if(error)*error=nbError(@"the stitching graphs have no DAG text");return nil;}
+ return [self newLibraryWithDAG:dag functions:functions error:error];
 }
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d destinationBinaryArchive:(id<MTLBinaryArchive>)archive error:(NSError **)error {
  (void)archive;return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:error];
@@ -7023,6 +7226,25 @@ static uint64_t icbFlag(id d,const char *name,bool fallback) {
  }
  return argumentEncoder(nmb_buffer_binding_argument_encoder(gDevice,[(NBBufferArgument *)binding binding]),"newArgumentEncoderWithBufferBinding");
 }
+- (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)structType {
+ std::deque<std::vector<NmbStructMember>> arena;const NmbStructMember *members=nullptr;size_t count=0;
+ if(!collectIndirectStructMembers(structType,0,nmb_argument_layout_max_nesting(),arena,&members,&count)) {
+  if(structType)NBLOG(@"native-metal: newIndirectArgumentBufferLayoutWithStructType: refused: invalid or over-nested struct");
+  return nil;
+ }
+ NmbArgumentLayout *handle=nmb_argument_layout_new(members,count);
+ if(!handle){NBLOG(@"native-metal: newIndirectArgumentBufferLayoutWithStructType: refused: %@",lastError());return nil;}
+ return makeIndirectArgumentBufferLayout(self,handle,structType);
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
+ NBIndirectArgumentLayoutHolder *holder=iabHolderOf(layout);
+ if(!holder || !holder.handle){NBLOG(@"native-metal: newArgumentEncoderWithLayout: a foreign layout");return nil;}
+ id<MTLArgumentEncoder> enc=argumentEncoder(nmb_layout_argument_encoder(gDevice,holder.handle),"newArgumentEncoderWithLayout");
+ if(enc)[(NBArgumentEncoder *)enc setLayout:layout];
+ return enc;
+}
+- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout {return [self newArgumentEncoderWithLayout:layout];}
+- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {return [self newArgumentEncoderWithArguments:arguments];}
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
  NmbSamplerDescriptor s={(uint64_t)d.minFilter,(uint64_t)d.magFilter,(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
      (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,d.maxAnisotropy,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};
@@ -7261,7 +7483,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  if(gDeviceObject)return gDeviceObject;
  gMissing=missing;gInFlight=[NSMutableSet set];
  nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
- if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
+ configureShaderDiskCache(cache ? cache : "");
+ if(cache && *cache)gCacheRoot=cache;
  const bool renderStderr=diagOn() && nativeIsRenderServer();
  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
   const std::string path=gCacheRoot+"/runtime-stderr.log";

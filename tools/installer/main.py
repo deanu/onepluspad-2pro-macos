@@ -61,7 +61,7 @@ STAGE0_SDAM_BYTES = 8
 # 26,879 Data seed pages): WindowServer exec at 41 s, loginwindow at 51-53 s, full desktop at 96-99 s
 # (resumed boots reach desktop in 31-39 s). 180 s leaves ~80 s idle desktop headroom after boot-healthy.
 TRIAL_RESET_SECONDS = 180
-TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
+TRIAL_BOOT_ARGS = f'erhai-reset-after={TRIAL_RESET_SECONDS}'
 # Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
 # (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120

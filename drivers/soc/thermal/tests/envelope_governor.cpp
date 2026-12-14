@@ -597,6 +597,7 @@ int main()
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
+    registered_callbacks::testInputBoost();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     return 0;

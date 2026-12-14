@@ -12,7 +12,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace pianowifi;
+using namespace sm8750wifi;
 
 namespace {
 
@@ -323,7 +323,7 @@ void testStaHeJoinSequence()
   Sta sta;
   const uint8_t ssid[7] = {'t', 'e', 's', 't', '-', 'h', 'e'};
   staBegin(sta, opt, env, 100);
-  assert(staSetProfile(sta, ssid, 7, PianoWifiSecOpen, nullptr));
+  assert(staSetProfile(sta, ssid, 7, Sm8750WifiSecOpen, nullptr));
 
   std::vector<uint32_t> cmds;
   uint32_t txCookie = 0;

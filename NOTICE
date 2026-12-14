@@ -47,11 +47,17 @@ Each entry names the upstream, the pinned revision, its licence, the files
 taken and what was changed here. Entries are added in the same commit that
 imports the code.
 
-The Piano* driver names, piano-* boot arguments and kern.piano_* sysctls are
-kept from UniXNU-xiaomipad8pro, where piano is the Xiaomi Pad 8 Pro codename
-(the same SM8750 SoC). They are built from pinned upstream sources with this
-project's patches and keep upstream names to stay mergeable; drivers written
-here use the Erhai prefix.
+SoC-common drivers, boot arguments and sysctls use the Sm8750* / sm8750-*
+prefix, and OnePlus Pad 2 Pro board-specific drivers and userland helpers use
+the Erhai* / erhai-* prefix. Historical upstream provenance entries below
+retain the original upstream filenames for attribution.
+
+Kernel collection linker (tools/build-support/kc/):
+  fileset_kc.py, ptrauth_disc.py, kc_reloc.py, kc_native.py, kc-build.py,
+  kc-vtable.py, gen-iomfb-abi.py, kc27-layout.py and kc-build273.py are
+  maintained in-tree (originally adapted from Droid-VM/macOS-DroidVM and
+  lenzhang/UniXNU-xiaomipad8pro, with best-fit native placement, read-only
+  constant packing, 27.3 mac17j layout support and prelink hooks integrated).
 
 GunyahVM (yzddMr6), revision 5ba760ec, GPL-2.0-only
   tools/apple_aea.py from src/gunyahvm/macos_aea.py, unchanged in substance.
@@ -133,6 +139,8 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
   The orderly reboot restart-reason policy adapts patches/k27/0080 from
   the same revision.
+  The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
+  reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
@@ -196,8 +204,8 @@ Native build inputs
 
   The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
   7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
-  46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71, the revisions pinned in the
-  builder's configs/env.lock.json. The translator's patch series,
+  46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 (pinned in
+  pins/metal2vulkan.lock.toml). The translator's patch series,
   userland/metal/patches (MIT), begins with AdrenoMetal's translator from
   that NativeMetal revision (bridge/patches/0063; NativeMetal contributors)
   and the eight metal2vulkan patches of Droid-VM/macOS-DroidVM

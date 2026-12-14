@@ -35,7 +35,7 @@
 #include <kern/debug.h>
 #include <stdarg.h>
 #include <LogLine.h>
-#include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
+#include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
 #include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
@@ -49,8 +49,8 @@
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
-int piano_cpuidle_latency_hold (uint32_t max_exit_us);
-void piano_cpuidle_latency_release (int handle);
+int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
+void sm8750_cpuidle_latency_release (int handle);
 void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
 void dcache_incoherent_io_store64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
 }
@@ -485,8 +485,8 @@ struct XnuCpuQosPort {
     clock_interval_to_absolutetime_interval (us, kMicrosecondScale, &abs);
     return abs;
   }
-  int hold (uint32_t limitUs) { return piano_cpuidle_latency_hold (limitUs); }
-  void release (int handle) { piano_cpuidle_latency_release (handle); }
+  int hold (uint32_t limitUs) { return sm8750_cpuidle_latency_hold (limitUs); }
+  void release (int handle) { sm8750_cpuidle_latency_release (handle); }
   bool wanted () { return hostInterruptMode (); }
   void arm (uint64_t delayTicks) {
     if (gCpuQosCall) thread_call_enter_delayed (gCpuQosCall, mach_absolute_time () + delayTicks);
@@ -1554,8 +1554,8 @@ static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
 // native-ufs-suspend-cancel=1 (default 0): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
-// enter Hibern8) asks the kernel to cancel the whole sleep (pianopower::cancelSystemSleep; honoured by k27 0064 with
-// piano-sleep-cancel=1, else refused and the sleep goes on with UFS up, as before).
+// enter Hibern8) asks the kernel to cancel the whole sleep (sm8750power::cancelSystemSleep; honoured by k27 0064 with
+// sm8750-sleep-cancel=1, else refused and the sleep goes on with UFS up, as before).
 static uint32_t gCancelArg = 0;
 static uint32_t gCancels = 0, gCancelRefusals = 0;
 // native-ufs-suspend-abort-test=N (a test's switch, default 0): suspend N is aborted as "I/O in flight" before anything is held or
@@ -1635,7 +1635,7 @@ void NativeUfs::joinPower (void)
   gPowerGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
   if (gGdscSleepArg == 1) gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
-  const IOReturn r = pianopower::join (this);
+  const IOReturn r = sm8750power::join (this);
   if (r != kIOReturnSuccess) {
     IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);
     PMstop ();
@@ -1654,7 +1654,7 @@ void NativeUfs::joinPower (void)
 IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
 {
   if (!fPowerJoined) return kIOPMAckImplied;
-  if (state != pianopower::kOff) {
+  if (state != sm8750power::kOff) {
     fPowerSeenOn = true;   // IOKit's initial change is to on (the root domain supplies it): nothing to undo then
     hostResume ();
   } else if (!fPowerSeenOn) {
@@ -1685,14 +1685,14 @@ void NativeUfs::cancelSleep (void)
   } else {
     char why[96];
     snprintf (why, sizeof (why), "%s (%s: %s)", ufsAbortName (gPower.abortKind), gPower.lastStep, gPower.lastWhy);
-    const IOReturn r = pianopower::cancelSystemSleep ("NativeUfs", why);
+    const IOReturn r = sm8750power::cancelSystemSleep ("NativeUfs", why);
     if (r == kIOReturnSuccess) ++gCancels;
     else ++gCancelRefusals;
     erhai_log::logf ("NativeUfs: ",
                      "power: suspend %u aborted (%s): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): %s "
                      "(%u cancelled, %u refused)", gPower.suspends, why,
                      r == kIOReturnSuccess ? "cancelled, nothing is suspended" : r == kIOReturnUnsupported ?
-                     "refused (piano-sleep-cancel=0, no piano-sleep, or a kernel before k27 0064): the sleep goes on with UFS up" :
+                     "refused (sm8750-sleep-cancel=0, no sm8750-sleep, or a kernel before k27 0064): the sleep goes on with UFS up" :
                      r == kIOReturnNotReady ? "no system sleep in progress" : "too late", gCancels, gCancelRefusals);
   }
 }

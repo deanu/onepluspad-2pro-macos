@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "AudioRecovery.h"
-#include "PianoGpr.h"
+#include "Sm8750Gpr.h"
 
 #define CHECK(x) do { if(!(x)) { std::fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x); std::exit(1); } } while(0)
 

@@ -63,7 +63,7 @@ struct Clocks {
   bool seOn = false;   // all five branches running: SE6's and the wrapper's registers may be loaded
 };
 // A branch runs when its CLK_OFF bit is clear; with `hwcg`, an AHB branch under hardware gating (HW_CTL) whose vote bit is set
-// counts as running too (PianoWifi's piano-wifi-hwcg rule: off by default).
+// counts as running too (Sm8750Wifi's sm8750-wifi-hwcg rule: off by default).
 inline bool branchRuns(const Branch &b, uint32_t cbcr, uint32_t vote, bool hwcg)
 {
   if (!(cbcr & kCbcrClkOff)) return true;
@@ -234,7 +234,7 @@ inline uint32_t seBaud(const Se &s, uint32_t sourceHz)
 }
 
 // The apps SMMU's entries for one stream (ARM SMMUv2: SMR valid bit 31, mask 30:16, id 14:0; S2CR type 17:16 (0 translate through
-// context bank 7:0, 1 bypass, 2 fault)), and the bank's SCTLR when it translates. Read only; re-expressed from PianoWifi's
+// context bank 7:0, 1 bypass, 2 fault)), and the bank's SCTLR when it translates. Read only; re-expressed from Sm8750Wifi's
 // surveySmmu (same repository).
 struct SmmuMatch {
   unsigned group = 0;

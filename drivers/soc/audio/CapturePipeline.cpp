@@ -3,8 +3,8 @@
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
 #include "CapturePipeline.h"
-#include "PianoGpr.h"
-#include "PianoPowerContract.h"
+#include "Sm8750Gpr.h"
+#include "Sm8750PowerContract.h"
 #include "Hardware.h"
 #include "AudioRecovery.h"
 #include "../audio-input/CaptureHardware.h"
@@ -20,7 +20,7 @@ constexpr unsigned answerMs=5000;
 enum Phase { Idle, Cleanup, ClockUp, HardwareOn, Graph, HardwareOff, ClockDown };
 IOService *service;
 IOLock *lock;
-PianoAdspChannel *channel;
+Sm8750AdspChannel *channel;
 bool hardwareAvailable;
 Phase phase=Idle;
 ArMicPlan plan;
@@ -48,7 +48,7 @@ void sendStep(ArSeq &s,uint64_t now,bool allow) {
     unsigned size=ar_seq_next(&s,message,sizeof(message));
     if(size) {
         deadline=now+answerMs;
-        if(piano_adsp_send(channel,message,size)) ar_seq_timeout(&s);
+        if(sm8750_adsp_send(channel,message,size)) ar_seq_timeout(&s);
     }
 }
 void publishFailure(const ArSeq &s) {
@@ -71,7 +71,7 @@ void closeClocks() {
         state(ClockDown,"releasing capture PRM votes");
         return;
     }
-    if(!pianopower::llccIslandReady()) {
+    if(!sm8750power::llccIslandReady()) {
         service->setProperty("CapturePRMHeldForIsland",kOSBooleanTrue);
         idle();
         return;
@@ -186,7 +186,7 @@ void runGraph(uint64_t now,bool allowCommand) {
             // CPU never writes this half after preparing the mapping. Hand clean lines back to the DSP.
             dmaInvalidate(pcmAt(pcmDirectionBytes+unsigned(slot)*periodBytes),periodBytes);
             unsigned n=ar_pump_write(&pump,message,sizeof(message),uint32_t(now));
-            if(!n || piano_adsp_send(channel,message,n)) {
+            if(!n || sm8750_adsp_send(channel,message,n)) {
                 ar_seq_abort(&graph,ArSeqErrAnswer,0); streaming=false; break;
             }
         }
@@ -203,7 +203,7 @@ void runGraph(uint64_t now,bool allowCommand) {
     }
 }
 }
-bool initialize(IOService *owner,IOLock *sharedLock,PianoAdspChannel *ch,void (*notify)()) {
+bool initialize(IOService *owner,IOLock *sharedLock,Sm8750AdspChannel *ch,void (*notify)()) {
     service=owner; lock=sharedLock; channel=ch;
     hardwareAvailable=initializeHardwareJobs(lock,notify);
     if(!hardwareAvailable) service->setProperty("CaptureStartupPhase","hardware work allocation failed");

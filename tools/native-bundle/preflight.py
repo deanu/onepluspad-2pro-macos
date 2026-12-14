@@ -60,7 +60,7 @@ def main():
                 src / "tools/build-bundle"]
     if any(not f.is_file() for f in required) or any(not f.stat().st_mode & 0o111 for f in required[2:]):
         raise ValueError("missing reference or executable")
-    board = ROOT / "drivers/soc/gpu/PianoA830/board/PianoA830.cpp"
+    board = ROOT / "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp"
     if board.read_text().count("backendProperty(") < 4:
         raise ValueError("backend switch missing")
     if "arm64e-apple-macos27.0" not in Path(__file__).with_name("README.md").read_text():

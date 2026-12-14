@@ -57,7 +57,7 @@ Linux 主机
 
 ### 去补丁栈化规则
 
-`drivers/` 下的补丁文件（如 `drivers/**/patches/` 及各子系统的 `.patch`）冻结为对接钉住上游源码的薄胶水层（直至对应驱动迁入仓内直管源码目录），不再向上堆叠大段业务逻辑补丁。从上游整树导入的驱动，上游文件按原路径（去掉开头的 `package/`）放在模块目录，树根 `ORIGIN.toml` 写明来源提交；导入提交之后的历史就是本项目的全部改动，直接改源码，用 `tools/upstream-diff` 查看和三方合并上游的新提交。`userland/metal/` 的 Metal 前端与插件入口也是这样导入的树；它们所用的 metal2vulkan 是大型第三方项目，不收进仓内，本项目对它的改动是 `userland/metal/patches/` 里的一个补丁序列，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（如 `drivers/common/crypto/`、`image/apfs-tools/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/` 与 `userland/turnip/patches/` 下的补丁序列维护，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
 
 ## 启动方式
 
@@ -107,35 +107,35 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
-| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；PianoThermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；Sm8750Thermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
-| 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip），原生 DPU 零拷贝翻转与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
+| 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip，含持久化 `ir3` 磁盘着色器缓存与预编译内置着色器包），原生四路混合 DPU 零拷贝翻转、`DMA4+DMA5` 硬件光标平面与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36536` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `erhai-osk` 自动屏幕键盘 | `drivers/board/erhai/touch/`、`userland/osk/` |
 | 主动笔 | macOS: `IOHIDDevice`；Linux: `nt36536` | HID 笔输入、压感、倾斜与扫描开关 | `drivers/board/erhai/touch/`、`userland/stylus/` |
 | 键盘盖 | macOS: `IOHIDDevice`；Linux: `oneplus-pogo-keyboard`、`hid-magicmouse` | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 | `drivers/board/erhai/keyboard/` |
-| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | PianoWifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
+| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | macOS: CoreAudio；Linux: `qdsp6`、`aw88261`、`wcd939x` | 系统原生音频输出、六路 AW88261 功放；ADSP 固件从原厂 `modem_a` 分区只读加载；WCD9390 双麦 48 kHz 双声道录音 | `drivers/soc/adsp/`、`drivers/soc/audio/`、`drivers/soc/audio-output/`、`drivers/soc/audio-input/` |
 | 电池与充电 | macOS: `IOPMPowerSource`；Linux: `qcom_battmgr`、`sc8547a` | 系统电量、电源接入与净充放电状态；按来源选择充电通路：原装 SUPERVOOC 与 PPS 经两颗 SC8547A 电荷泵直充，标准 PD 与 QC 固定 9 V，失败时回到 5 V 并退避重试；电芯监督：判满与再充、按温度调整充电电压与电流、过压停充；充电期间保持唤醒 | `drivers/soc/power/`、`drivers/soc/adsp/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8868 双背光同步与显示熄屏/唤醒 | `drivers/board/erhai/backlight/` |
 | 传感器（自动亮度与自动旋屏） | macOS: `IOHIDEventService` | 环境光传感器作为原生 HID 事件服务交给 CoreBrightness 自动调节亮度；加速度计驱动四方向自动旋转与触控坐标同步映射 | `drivers/soc/sensors/`、`drivers/soc/adsp/` |
-| 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统睡眠，支持电源键、霍尔盖与定时器唤醒，唤醒后 Wi‑Fi 自动重连 | `kernel/`、`drivers/board/erhai/input/`、`drivers/soc/power/` |
+| 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/erhai/input/`、`drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`；Linux: `ucsi_glink`、`dwc3` | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换；默认含 CDC-NCM 网络与内核日志，USB 调试 shell、输入注入与 `erhai-bt-probe` 仅 `--development` 启用，见[安全说明](../SECURITY.md) | `drivers/soc/usb/`、`drivers/soc/power/`、`userland/usb-shell/` |
-| 视频解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，H.264、HEVC、VP9 与 AV1 按硬件上限解码；Chrome 158 及更早版本由软件解码；`sm8750-video-vt=0` 改回全部软件解码 | `drivers/soc/video/` |
+| 视频编解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，支持 H.264、HEVC（8/10 位）、VP9、AV1 硬件解码与 H.264、HEVC（8/10 位）硬件编码；Chrome 158 及更早版本由软件解码；`sm8750-video-vt=0` 改回全部软件解码 | `drivers/soc/video/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
 | 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
-| 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认按额定的 1000 mA 打开（两组 LED 各 500 mA），开灯时按模块温度降额；`erhai-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
+| 手电筒 | Linux: `leds-qcom-flash` | 后置闪光灯第一组 LED 以额定的 500 mA 常亮（本机第二组 LED 硬件开路），开灯时按模块温度降额；`erhai-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
 
 ## 名字的来历
 
-一加平板 2 Pro 的代号是 `erhai`，本项目自己写的驱动、板级模块、固件加载器与用户态工具统一用 `Erhai` / `erhai-` 前缀；SM8750 / Adreno 830 芯片级直管驱动统一用 `Sm8750` / `sm8750-`（或 `Adreno830`）前缀。
+一加平板 2 Pro 的代号是 `erhai`，SM8750 / Adreno 830 芯片通用驱动统一用 `Sm8750` / `sm8750-`（或 `Adreno830`）前缀；本机专属板级模块、固件加载器与用户态工具统一用 `Erhai` / `erhai-`（或 `Ufs*`）前缀。
 
-从上游整树导入的驱动（目录里带 `ORIGIN.toml`），以及少数尚未转正、仍以 `.patch` 栈挂载钉住上游仓库的驱动与内核补丁，保留上游 `Piano` / `piano-` 前缀（例如 `PianoA830`、`PianoDpu`、`kern.piano_bootargs`）。它们来自 Leo Zhang 的 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)，piano 是小米平板 8 Pro 的代号，两者同为 SM8750，保留前缀只为无缝继续吸收上游补丁。随着各模块转正为仓内直管源码（如 `Sm8750Video`、`Sm8750Bluetooth`、`Sm8750Thermal`、`Sm8750Camera`、`Sm8750Dp`、`Sm8750Torch`、`ErhaiBacklight`），均同步去除内部 `Piano` 命名。来源和许可见 [NOTICE](../NOTICE)。
+早期版本中部分驱动借鉴了同为 SM8750 平台的小米平板 8 Pro 移植 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)（代号 `piano`）。随着全部驱动转为仓内直管源码，全仓内核扩展、启动参数、sysctl、USB 调试标识与 Metal 缓存路径已统一收敛为 `Sm8750*`/`Erhai*`，历史 `Piano*` 代码前缀已清理；外部来源与许可统一记录在 [NOTICE](../NOTICE)。
 
 ### 分层命名规范
 
-- **未转正补丁冻结层**：仅从上游整树导入的驱动、尚未转正的 `.patch` 外部驱动栈与 `kernel/patches/` 保留上游 `Piano*` / `piano-*` 命名，待转正进仓内直管源码时同步去除。
-- **SoC 通用代码**：所有仓内直管及新增的 SM8750 / Adreno 830 芯片级目录、类、Bundle 与头文件统一采用 `Sm8750*` / `Adreno830*`（或 `sm8750_*` / `adreno830_*`、`sm8750-*`）命名。
-- **板级与用户态**：所有仓内直管及新增的板级驱动、固件加载器与命令行/图形工具统一采用 `Erhai*` / `erhai-*` / `Ufs*` 命名。
-- **禁止残留旧前缀**：`drivers/`、`userland/` 与 `firmware/` 下禁止新增 `Piano*` / `piano-*` 文件或目录，也不得在已转正的直管模块引入 `Piano*` 类、命名空间或驱动描述。
+- **SoC 通用代码**：所有 SM8750 / Adreno 830 芯片级目录、类、Bundle、sysctl 与启动参数统一采用 `Sm8750*` / `Adreno830*`（或 `sm8750_*` / `adreno830_*`、`sm8750-*`）命名。
+- **板级与用户态**：所有一加平板 2 Pro 专属板级驱动、固件加载器与命令行/图形工具统一采用 `Erhai*` / `erhai-*` / `Ufs*` 命名。
+- **macOS 原生接口**：原版 macOS 组件按名称匹配的 IOKit personality、服务属性或系统类名（如 `AppleSmartBattery`）按系统契约保持不变。
+- **禁止残留旧前缀**：全仓源码、内核补丁、启动参数与构建脚本中禁止引入或残留 `Piano*` / `piano-*` 代码标识。

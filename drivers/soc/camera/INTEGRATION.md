@@ -21,9 +21,9 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 该命令只生成主机上的镜像与安装文件。相机相关流程如下，`output` 指 `--output` 指定的仓库外目录：
 
-1. `tools/build:extra_drivers()` 按 `pins/camera.lock.toml` 的固定提交取得公共头、SPMI/CmdDb 头与 `NativeKextGlue.cpp`，展开至 `output/camera/`。
+1. `tools/build:extra_drivers()` 直接使用仓内公共头、SPMI/CmdDb 头与 `drivers/common/kext/NativeKextGlue.cpp`。
 2. `tools/build-support/drivers.py:extra_driver('camera')` 从板级 TOML 生成 `ErhaiCameraBoard.h`，调用 `build-kext.py`，输出至 `output/native-kexts/Sm8750Camera/` 并发布描述文件。
-3. `tools/build-support/collection.py` 已将 `Sm8750Camera` 纳入 `MODULES`；bundle 为 `org.erhai.driver.Sm8750Camera`，依赖 `ARMPlatformStandIn` 和 `PianoA830`，沿用集合读回的依赖校验。
+3. `tools/build-support/collection.py` 已将 `Sm8750Camera` 纳入 `MODULES`；bundle 为 `org.erhai.driver.Sm8750Camera`，依赖 `ARMPlatformStandIn` 和 `Sm8750Gpu`，沿用集合读回的依赖校验。
 4. `tools/build-support/utilities.py` 调用 `userland/camera/build.py`，编译、签名 App 和 CLI，生成 `output/utilities/install/` 与 `output/utilities/install.tar`。
 5. `tools/build-support/desktop.py` 自动将安装清单纳入 Data 卷，并通过 `utilities.py:trust()` 把最终签名程序的 CDHash 合入桌面 TrustCache。
 
@@ -51,4 +51,4 @@ CLI 的 `--probe` 会依次启动双摄取帧，不是 L1 survey。窗口关闭�
 
 当前路径提供前后摄固定焦点抓帧与用户态 ISP。自动对焦、录像编码以及 AVFoundation/CoreMediaIO 摄像头插件尚未实现；专用 App/CLI 的抓帧结果不代表第三方视频通话应用兼容性已验证。
 
-来源与许可已记录在仓库顶层 [NOTICE](../../../NOTICE)、[pins/camera.lock.toml](../../../pins/camera.lock.toml) 和各源文件中；组件来源细节见本目录的 `NOTICE.md`。
+来源与许可已记录在仓库顶层 [NOTICE](../../../NOTICE) 和各源文件中；组件来源细节见本目录的 `NOTICE.md`。

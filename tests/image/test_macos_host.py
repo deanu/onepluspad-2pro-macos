@@ -294,7 +294,7 @@ class BuildBoundariesTest(unittest.TestCase):
                 if fail_gate:
                     os.utime(root, ns=(root.stat().st_atime_ns, inv['root_stat'][3] + 1000000000))
 
-            with mock.patch.dict(pack.__globals__, ensure_native_checkout=mock.Mock(),
+            with mock.patch.dict(pack.__globals__,
                                  linux_release=lambda *_: {'dtb': b'dtb'}, build_jobs=lambda: '1',
                                  wifi_country=lambda *_: '00', run=finish_container), \
                  mock.patch.dict(os.environ, PROJECT_REVISION='test'), mock.patch.object(sys, 'platform', 'darwin'):

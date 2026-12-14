@@ -37,7 +37,7 @@ So this repository distributes only source code and model-wide stock firmware; e
 
 ## Can I use the App Store and iCloud
 
-The App Store yes, iCloud not yet. Since 0.8.0 you can sign in with an Apple Account and to the App Store; iCloud is not yet available and is being fixed. FileVault is not yet supported.
+Yes. Apple Account sign-in, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive, etc.) work (push notifications and iCloud sign-in were fixed in 0.9.1 via 802.11 link-quality reporting). Because the tablet has no Apple security chip, iCloud Advanced Data Protection and FileVault disk encryption are not supported.
 
 Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
 
@@ -65,7 +65,7 @@ If you cannot solve it, keep the whole `--work` directory and open an issue with
 
 Not available:
 
-- iCloud (see [above](#can-i-use-the-app-store-and-icloud));
+- iCloud Advanced Data Protection requiring Apple's security chip (core iCloud services work; see [above](#can-i-use-the-app-store-and-icloud));
 - online system updates;
 - FileVault disk encryption;
 - x86 apps.
@@ -76,7 +76,7 @@ Known limitations:
 - Plugging in some USB-C docks or wired keyboards and mice can trigger a hardware reset (#13).
 - 8 GB RAM models are not supported yet (12 GB and 16 GB RAM with either 256 GB or 512 GB UFS are supported via `--disk-gib`, `--android-gib`, and `--linux-gib`).
 
-Planned, roughly in this order, with no promised version: iCloud; scheduled wake; external displays and charging the pen.
+Planned, roughly in this order, with no promised version: scheduled wake; external displays and charging the pen.
 
 ## Which settings differ from native macOS
 
@@ -89,7 +89,7 @@ Only what had to change:
 | Automatic login as `erhai`, administrator | On | Same as above |
 | SecureToken for the account | Not enabled | The tablet has no Apple security chip; with it enabled the password cannot be changed |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
-| Background services watchdogd, PerfPowerServices, AppSSODaemon, cryptexd, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
+| Background services watchdogd, PerfPowerServices, AppSSODaemon, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 

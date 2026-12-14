@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Adapted from UniXNU-xiaomipad8pro PianoBattery.cpp, commit 3365412e.
+// Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
 // Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
 #include "PowerSource.h"
 #include "PowerSourceMap.h"
@@ -124,7 +124,7 @@ public:
         property("PowerTelemetryData", telemetry);
         telemetry->release();
     }
-    bool apply(const PbmState &b, const PianoChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
+    bool apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
         bool newPack = false;
         const int32_t *v = b.value;
         auto p = erhaipower::mapPower(b, c, view, now);
@@ -144,7 +144,7 @@ public:
         setExternalConnected(r.external);
         setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
-            || charging || (piano_contract_status_fresh(&c, now) && c.connected && c.sink)));
+            || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
         setIsCharging(charging);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
@@ -235,7 +235,7 @@ static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }
 
-bool publish(IOService *owner, const PbmState &b, const PianoChargeContract &c, const ChargeView &view, uint64_t now) {
+bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,
                           PbmChargeCounter, PbmDesign, PbmFull, PbmUsbOnline};
     for (int field : fields) if (!pagani_bm_has(&b, field)) return false;

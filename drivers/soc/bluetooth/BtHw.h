@@ -72,12 +72,12 @@ constexpr RcgEntry kS6Table[] = {
 static_assert(sizeof kS6Table / sizeof kS6Table[0] == kS6RateCount, "one table entry per rate");
 constexpr uint32_t kRcgCmdUpdate = 1u << 0, kRcgCmdRootOff = 1u << 31, kRcgUpdatePolls = 500;
 constexpr uint32_t kRcgCfgMask = 0x1fu | 7u << 8 | 3u << 12 | 1u << 20;   // half divider, source, M/N mode, hardware control
-// The GCC window levels 2 and up map: the vote word, the five CBCRs and the RCG (0x100000 + 0x60000, PianoTouch's window).
+// The GCC window levels 2 and up map: the vote word, the five CBCRs and the RCG (0x100000 + 0x60000, ErhaiTouch's window).
 constexpr uint64_t kGccBytes = 0x60000;
 
 // ---- TLMM (pinctrl@f100000): the UART's pins and the PMU's two TLMM lines ----
 // Pin n: configuration at n * 0x1000 (pull 1:0 (0 none, 1 down, 2 keeper, 3 up), function 5:2, drive 8:6 ((v + 1) * 2 mA),
-// output enable 9), input (bit 0) and output (bit 1) at +4. Same layout as PianoWifi/PianoPower/PianoDwc3.
+// output enable 9), input (bit 0) and output (bit 1) at +4. Same layout as Sm8750Wifi/Sm8750Power/Sm8750Dwc3.
 constexpr uint64_t kTlmm = 0x0f100000;
 constexpr uint32_t kTlmmStride = 0x1000;
 struct Pin {
@@ -123,11 +123,11 @@ constexpr uint8_t kPgModeOutput = 1, kPgVin1 = 1;
 // The SPMI arbiter v7's owner channels (DT spmi@c400000 chnls 0xc500000): 0x1000 per APID, command +0x00 (opcode 0 = extended
 // write, register << 4, bytes - 1), status +0x08 (bit 0 done, bits 1..3 failure, denied, dropped), write data +0x10. The arbiter
 // takes a write only from the APID's owner EE (the cnfg table, SpmiObserver.h), so level 2 maps the channel only for an APID that
-// level 1 found owned by EE 0; PianoTorch's TorchCore.h and PianoDwc3's restart-reason write are the same channel.
+// level 1 found owned by EE 0; Sm8750Torch's TorchCore.h and Sm8750Dwc3's restart-reason write are the same channel.
 constexpr uint64_t kSpmiChnls = 0x0c500000;
 constexpr uint32_t kChnlStride = 0x1000, kChnlCmd = 0x00, kChnlStatus = 0x08, kChnlWdata0 = 0x10, kChnlBytes = 0x20;
 constexpr uint32_t kOpExtWrite = 0;
-// BT_EN low before it rises when it was found high (an earlier start stopped first; PianoWifi holds WLAN_EN low 150 ms for the same).
+// BT_EN low before it rises when it was found high (an earlier start stopped first; Sm8750Wifi holds WLAN_EN low 150 ms for the same).
 constexpr unsigned kBtEnLowMs = 100;
 
 // ---- apps SMMU (iommu@15000000, ARM SMMUv2 / MMU-500): read only here ----
@@ -161,7 +161,7 @@ constexpr uint32_t kFirmwareMaxBytes = 512 * 1024, kNvmMaxBytes = 16 * 1024;
 constexpr const char *kAddressNode = "/arm-io/sm8750-bt";
 constexpr const char *kAddressProperty = "bt-address";
 
-// ---- RPMh for the rails (PianoWcnRails.h): the AOP command database and apps DRV-2, as PianoWifi's WifiHw.h has them ----
+// ---- RPMh for the rails (Sm8750WcnRails.h): the AOP command database and apps DRV-2, as Sm8750Wifi's WifiHw.h has them ----
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
 constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
 constexpr uint32_t kRscTcsBlock = 0xd00;

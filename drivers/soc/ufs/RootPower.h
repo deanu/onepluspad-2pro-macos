@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/RootPower.h
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
-// The UFS side of the power contract (PianoPowerContract.h). Included after RootQueue.h and RootCommands.h.
+// The UFS side of the power contract (Sm8750PowerContract.h). Included after RootQueue.h and RootCommands.h.
 //
 //   native-ufs-suspend=1  a system sleep (setPowerState off): hold the queue, drain it, SYNCHRONIZE CACHE when a window takes
 //                         writes, auto-hibernate off, the link into Hibern8; a wake (on): Hibern8 exit, a NOP OUT, auto-hibernate
@@ -24,7 +24,7 @@
 
 enum class UfsPower : uint32_t { On = 0, Suspended = 1, Failed = 2 };
 // Why the last suspend was aborted: native-ufs-suspend-cancel=1 asks the kernel (k27 0064,
-// piano-sleep-cancel=1) to cancel the whole system sleep for the kinds a sleep must not happen in: a power child's veto (the Data
+// sm8750-sleep-cancel=1) to cancel the whole system sleep for the kinds a sleep must not happen in: a power child's veto (the Data
 // store not synced: data not yet safe), I/O still in flight, the cache not synced, a link that could not go into Hibern8 (or whose
 // state could not be read). A precondition (the transport not up or down for good) is no reason: the disk is no worse asleep.
 enum class UfsAbort : uint8_t { None = 0, Precondition, Veto, InFlight, Sync, Link };

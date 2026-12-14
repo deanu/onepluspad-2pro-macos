@@ -4,10 +4,10 @@
 
 namespace gopfence {
 
-// PianoA830's blocking fence wait, woken by the GPU's fence interrupt: callPlatformFunction(kWaitFunction, false, fence,
+// Sm8750Gpu's blocking fence wait, woken by the GPU's fence interrupt: callPlatformFunction(kWaitFunction, false, fence,
 // deadline (mach absolute time, 0 none), IOReturn *status). The status: Success (retired), NotResponding (the GPU is lost),
 // Timeout (the deadline passed), NotReady (no GPU). The GPU's own hang detection, not the display, decides when a fence fails.
-constexpr const char *kWaitFunction = "piano-gpu-fence-wait";
+constexpr const char *kWaitFunction = "sm8750-gpu-fence-wait";
 constexpr int32_t kSuccess = 0, kTimeout = int32_t(0xe00002d6), kNotReady = int32_t(0xe00002d8),
                   kNotResponding = int32_t(0xe00002ed);   // IOKit/IOReturn.h
 
