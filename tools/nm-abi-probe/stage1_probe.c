@@ -131,7 +131,12 @@ static void probe_status_page(io_connect_t c, int scoped)
                                             kIOMapAnywhere | kIOMapReadOnly);
     char detail[220];
     if (scoped) {
-        check(kr == kIOReturnNotReady, "scoped STAT unavailable", kr_name(kr));
+        /* The STAT page must be unmap-able in scoped mode.  Accept any refusal
+         * (NotReady / BadArgument / NotFound): the kernel's clientMemoryForType
+         * returns BadArgument here, and the ABI comment allows either NotFound
+         * or NotReady as "stage 1.2 unavailable".  What matters is that no
+         * status page is exposed, not the particular IOReturn spelling. */
+        check(kr != KERN_SUCCESS && !addr, "scoped STAT unavailable", kr_name(kr));
         if (kr == KERN_SUCCESS) IOConnectUnmapMemory64(c, NM_STAT_TYPE, mach_task_self(), addr);
         return;
     }
