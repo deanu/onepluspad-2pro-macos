@@ -1318,6 +1318,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     if development:
         args += ' erhai-touch-inject=1'
         args += ' erhai-keyboard-sim=1'
+        # Issue #263: DMA4+DMA5 hardware cursor corrupts the window and Dock while the pointer moves. Disable that
+        # plane so display artifacts cannot be mistaken for native Metal A830 GPU faults in scoped tests. VIG0..3
+        # zero-copy flips stay on; this is test isolation, not a fix for the DPU cursor path.
+        args += ' native-gop-display-hw-cursor=0'
     if reset_after:
         args += f' erhai-reset-after={reset_after}'
     else:
