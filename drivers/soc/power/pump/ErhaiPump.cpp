@@ -13,9 +13,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
-#include <IOKit/IOMessage.h>
-#include <IOKit/pwr_mgt/IOPM.h>
-#include <IOKit/pwr_mgt/RootDomain.h>
+#include <Sm8750PowerContract.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -300,21 +298,20 @@ class ErhaiPump : public IOService {
     bool dpReqDp = false, dpReqUsb = false;
     uint8_t dpReqOrientation = 0;
     int dpReqResult = 0;
-    void *sleepRef = nullptr;      // a sleep notification waiting for the thread's answer
-    uint32_t sleepMessage = 0;
-    bool resumed = false;          // the system did not sleep after all, or woke
-    IONotifier *sleepNotifier = nullptr;
+    bool powerJoined = false;
+    bool powerSeenOn = false;      // first setPowerState(kOn) arrived (pre-kOn kOff is not a sleep)
+    bool sleepPending = false;     // setPowerState(kOff) waiting for acknowledgeSetPowerState()
+    bool resumed = false;          // setPowerState(kOn) woke the driver from s2idle
 
     static void entry(void *self, wait_result_t) { static_cast<ErhaiPump *>(self)->run(); }
     static void wakeEntry(void *self);
-    static IOReturn sleepEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
     void kick() { sm8750irq::kick(__atomic_load_n(&word, __ATOMIC_ACQUIRE)); }
     void run();
     void setUp();
     void tearDown();
     void probeBus(Bus &b, const unsigned pins[2], const I2cTiming &t, Props &p);
     bool frame(uint64_t wokeAt);
-    void sleepRequest(uint64_t now, uint64_t &retryAt);
+    void sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed);
     void telemetry(uint64_t now);
     void publishTelemetry(const Telemetry &t);
     void sleepUntil(uint32_t seen, uint64_t deadline);
@@ -335,6 +332,7 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 OSDefineMetaClassAndStructors(ErhaiPump, IOService)
 
@@ -649,66 +647,69 @@ bool ErhaiPump::frame(uint64_t wokeAt)
     return stepNow;
 }
 
-// A sleep notification with the session's answer: an open session is suspended (sc8547a_suspend) before the system
-// may sleep; without one the pumps are off already. A suspend that cannot stop the pumps yet vetoes a sleep that can
-// be vetoed; one that cannot is answered after one more try once the pumps' watchdog stopped them. Until the system
-// wakes or stays awake nothing runs.
-void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt)
+// Power-tree sleep (setPowerState(kOff), only on real s2idle — never on Full->DarkWake where
+// ErhaiPower holds kPMCPUAssertion so charging keeps running with the display off): suspend any open
+// pump session, publish the stopped status back to ErhaiPower so the PMIC buck is never left suspended,
+// park the worker, and acknowledge.
+void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
 {
     IOLockLock(lock);
-    void *ref = sleepRef;
-    const uint32_t message = sleepMessage;
+    const bool pending = sleepPending;
     IOLockUnlock(lock);
-    if (!ref) {
+    if (!pending) {
         retryAt = 0;
         return;
     }
     if (retryAt && now < retryAt) return;
-    const int ret = usable && status.end == PumpStatus::Running ? session->suspend() : 0;
-    if (ret && message == kIOMessageSystemWillSleep && !retryAt) {
+    const bool wasRunning = usable && status.end == PumpStatus::Running;
+    const int ret = wasRunning ? session->suspend() : 0;
+    if (ret && !retryAt) {
         retryAt = now + kSleepRetryMs;
         return;
     }
-    IOLockLock(lock);
-    if (sleepRef == ref) sleepRef = nullptr;
-    IOLockUnlock(lock);
     retryAt = 0;
-    if (ret && message == kIOMessageCanSystemSleep) {
-        vetoSleepWakeNotification(ref);
-        return;
+    if (wasRunning && session) {
+        status = session->currentStatus();
+        if (ret) {
+            status.delivering = false;
+            status.needsBuckOff = false;
+            if (status.end == PumpStatus::Running) status.end = PumpStatus::Failed;
+        }
+        lastFrameMs = 0;
+        erhai_power_pump_sync(&status, true, &feed);
+        const PumpPower none = {0, 0, 0};
+        erhai_power_pump_power(&none);
     }
     failPendingDp(usbss::kErrBusy, true);
     cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
-    acknowledgeSleepWakeNotification(ref);
+    IOLockLock(lock);
+    const bool ack = sleepPending;
+    sleepPending = false;
+    IOLockUnlock(lock);
+    if (ack) acknowledgeSetPowerState();
 }
 
-IOReturn ErhaiPump::sleepEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t)
+IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
 {
-    auto *self = static_cast<ErhaiPump *>(target);
-    auto *note = static_cast<IOPowerStateChangeNotification *>(argument);
-    switch (type) {
-    case kIOMessageCanSystemSleep:
-    case kIOMessageSystemWillSleep:
-        IOLockLock(self->lock);
-        self->sleepRef = note->powerRef;
-        self->sleepMessage = type;
-        IOLockUnlock(self->lock);
-        note->returnValue = kSleepAckUs;
-        self->kick();
-        break;
-    case kIOMessageSystemWillNotSleep:
-    case kIOMessageSystemWillPowerOn:
-    case kIOMessageSystemHasPoweredOn:
-        IOLockLock(self->lock);
-        self->resumed = true;
-        IOLockUnlock(self->lock);
-        self->kick();
-        break;
-    default:
-        break;
+    if (!lock) return sm8750power::kAckNow;
+    if (state != sm8750power::kOff) {
+        IOLockLock(lock);
+        powerSeenOn = true;
+        resumed = true;
+        IOLockUnlock(lock);
+        kick();
+        return sm8750power::kAckNow;
     }
-    return kIOReturnSuccess;
+    IOLockLock(lock);
+    if (!powerSeenOn || quit || finished) {
+        IOLockUnlock(lock);
+        return sm8750power::kAckNow;
+    }
+    sleepPending = true;
+    IOLockUnlock(lock);
+    kick();
+    return kSleepAckUs;
 }
 
 // ErhaiPower's worker, when the model's want changed.
@@ -855,7 +856,6 @@ void ErhaiPump::run()
     setUp();
     if (switchPresent) __atomic_store_n(&gUsbssOwner, this, __ATOMIC_RELEASE);
     erhai_power_pump_attach(wakeEntry, this);
-    sleepNotifier = registerSleepWakeInterest(sleepEntry, this);
     PumpFeed feed = {};
     bool stepDue = true;
     uint64_t nextAt = 0;         // absolute time of the next step(), 0 none
@@ -882,7 +882,7 @@ void ErhaiPump::run()
             irqPin.arm();
             if (frame(wokeAt)) stepDue = true;
         }
-        sleepRequest(uptimeMs(), sleepRetryAt);
+        sleepRequest(uptimeMs(), sleepRetryAt, feed);
         if (!held) handleDpRequest();
         erhai_power_pump_sync(&status, false, &feed);
         if (usable && !held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
@@ -919,10 +919,6 @@ void ErhaiPump::run()
         if (publishPending) sooner(publishedAt + kTelemetryMs);
         if (sleepRetryAt) sooner(sleepRetryAt);
         sleepUntil(seen, deadline);
-    }
-    if (sleepNotifier) {
-        sleepNotifier->remove();
-        sleepNotifier = nullptr;
     }
     __atomic_store_n(&gUsbssOwner, nullptr, __ATOMIC_RELEASE);
     failPendingDp(usbss::kErrNoDev);
@@ -994,6 +990,11 @@ bool ErhaiPump::start(IOService *provider)
     p.num("ExtendedResult", uint32_t(a));
     p.num("PrecedenceResult", uint32_t(b));
     p.publish(this, "PumpThread");
+    // Join the power tree rather than registerSleepWakeInterest (gIOGeneralInterest / LegacyApp):
+    // LegacyApp receives kIOMessageSystemWillSleep on Full->DarkWake transitions (Capabilities 15->9),
+    // which would suspend fast-charge pumps while ErhaiPower holds kPMCPUAssertion to keep charging.
+    powerJoined = sm8750power::join(this) == kIOReturnSuccess;
+    if (!powerJoined) PMstop();
     registerService();
     return true;
 }
@@ -1007,11 +1008,15 @@ void ErhaiPump::stop(IOService *provider)
         kick();
         IOLockLock(lock);
         while (!finished) IOLockSleep(lock, &finished, THREAD_UNINT);
-        void *ref = sleepRef;
-        sleepRef = nullptr;
+        const bool ack = sleepPending;
+        sleepPending = false;
         IOLockUnlock(lock);
-        if (ref) acknowledgeSleepWakeNotification(ref);
+        if (ack) acknowledgeSetPowerState();
         threadStarted = false;
+    }
+    if (powerJoined) {
+        PMstop();
+        powerJoined = false;
     }
     cpuHold.release(cpuPort);
     IOService::stop(provider);

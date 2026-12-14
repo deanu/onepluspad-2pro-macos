@@ -814,6 +814,11 @@ paths = ["tests/image/test_persist_name.py", "image/erhai-persist.sh"]
 run = "python3 tests/image/test_persist_name.py"
 
 [[test]]
+name = "image-state-reporter"
+paths = ["tests/image/test_state_reporter.py", "image/bringup/erhai-state.sh"]
+run = "python3 tests/image/test_state_reporter.py"
+
+[[test]]
 name = "installer"
 paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/erhai/board.toml"]
 run = "python3 tests/installer/test_install.py"
@@ -1960,4 +1965,34 @@ paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal
 needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_coreml_mps_spi.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-simdgroup-matrix-shuffle-xor"
+paths = [
+  "userland/metal/patches/simdgroup-matrix-shuffle-xor.patch",
+  "userland/metal/patches/series",
+  "tests/metal/simdgroup_matrix_expressions.py",
+  "tests/metal/test_simdgroup_matrix_shuffle_xor.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/simdgroup_matrix_expressions.py userland/metal/patches/simdgroup-matrix-shuffle-xor.patch > "$OUT/expressions.rs"
+MATRIX_EXPRESSIONS="$OUT/expressions.rs" rustc --edition 2021 -D warnings --test tests/metal/test_simdgroup_matrix_shuffle_xor.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-host-in-place-tile-store-bounds"
+paths = [
+  "userland/metal/patches/host-in-place-tile-store-bounds.patch",
+  "userland/metal/patches/series",
+  "tests/metal/host_tile_store_bounds.py",
+  "tests/metal/test_host_tile_store_bounds.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/host_tile_store_bounds.py \
+  userland/metal/patches/host-in-place-tile-store-bounds.patch > "$OUT/host_tile_store_bounds.rs"
+HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --test \
+  tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
+"$OUT/t"
 '''

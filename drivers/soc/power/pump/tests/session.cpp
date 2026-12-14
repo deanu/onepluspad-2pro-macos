@@ -1181,6 +1181,30 @@ void declinedAsk() {
         assert(sim.now - curveAt >= 4000 && sim.now - curveAt <= 4000 + 260);
     }
 }
+// 30. Suspend stops an active PPS session and reports non-running, buck-released status immediately
+// via currentStatus() so ErhaiPower cannot stay stuck with ICL = 0; a subsequent step reopens cleanly.
+void suspendStatus() {
+    Bench b;
+    b.open(5000);
+    assert(b.runSuspended(20000));
+    assert(b.sim.out.status.end == PumpStatus::Running && b.sim.out.status.delivering && b.sim.out.status.needsBuckOff);
+    const uint32_t seq = b.sim.out.status.seen;
+    assert(b.sim.s.suspend() == 0);
+    const PumpStatus after = b.sim.s.currentStatus();
+    assert(after.end != PumpStatus::Running && !after.delivering && !after.needsBuckOff && !after.buckReady);
+    assert(after.seen == seq && !b.sim.pump[0].on() && !b.sim.pump[1].on());
+    // After wake, once the connector monitor re-admits the port, a fresh session opens cleanly.
+    b.sim.in.want.session = false;
+    b.sim.in.want.sequence++;
+    b.run(100);
+    assert(!b.sim.out.status.blocked);
+    b.sim.in.want.session = true;
+    b.sim.in.want.sequence++;
+    b.run(100);
+    assert(b.sim.out.status.end == PumpStatus::Running && b.sim.out.status.needsBuckOff);
+    printf("  suspend status: PPS stopped cleanly (end=%u, needsBuckOff=%u, seen=%u) and reopens on wake\n",
+           unsigned(after.end), unsigned(after.needsBuckOff), after.seen);
+}
 }  // namespace
 
 int main() {
@@ -1213,5 +1237,6 @@ int main() {
     ppsFull();
     irqDefers();
     declinedAsk();
-    puts("pump session: 29 scenarios ok");
+    suspendStatus();
+    puts("pump session: 30 scenarios ok");
 }

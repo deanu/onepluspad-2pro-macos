@@ -37,7 +37,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 能用 App Store 和 iCloud 吗
 
-可以。Apple 账户、App Store 与基础 iCloud 服务（系统推送、日历、查找、iCloud 云盘等）均可用（自 0.9.1 起修复了 802.11 链路质量上报后系统推送与 iCloud 登录已打通）。由于平板没有 Apple 安全芯片，依赖安全芯片的 iCloud 高级数据保护与 FileVault 磁盘加密暂不支持。
+可以。Apple 账户、App Store 与基础 iCloud 服务（系统推送、日历、查找、iCloud 云盘等）自 0.9.1 起均已可用。由于平板没有 Apple 安全芯片，依赖安全芯片的 iCloud 高级数据保护与 FileVault 磁盘加密暂不支持。
 
 系统在线更新也用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，需要重新安装才能换版本；[升级](INSTALL.md#升级)只更新本项目自己的组件。
 

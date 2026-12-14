@@ -240,6 +240,13 @@ public:
         return primary ? primary : secondary;
     }
 
+    // Current session status with the last observed want sequence, for publishing after suspend().
+    PumpStatus currentStatus() const {
+        PumpStatus s = status();
+        s.seen = seen_;
+        return s;
+    }
+
     // Set around a blocking gauge read of the caller while a session runs: frames then keep the pumps fed.
     void gaugeBusy(bool busy) { gaugeReading_ = busy; }
 

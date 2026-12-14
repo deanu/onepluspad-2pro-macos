@@ -221,13 +221,16 @@ class ErhaiTouchHID : public IOService {
     ErhaiStylusHID *pen=nullptr;
     erhaitouch::stylus::NtPen penCodec{};
     uint32_t penWanted=0;
-    bool penApplied=false,penKnown=false;
+    uint8_t penApplied=0;
+    bool penKnown=false;
     uint8_t penReport[10]={1};
     uint32_t penAngle=0;
     IOBufferMemoryDescriptor *screenReportBuf = nullptr, *penReportBuf = nullptr;
     uint64_t halfCycleTicks = 2;
     uint64_t spiReadCount = 0, spiReadTotalUs = 0;
     uint32_t spiReadMaxUs = 0;
+    uint64_t penFrames = 0;
+    uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
 
     // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
     // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
@@ -251,22 +254,29 @@ class ErhaiTouchHID : public IOService {
     uint32_t injectPlayed = 0, injectRefused = 0;
     char injectStatus[160] = "none";
 
-    bool applyPenScan(){
-        bool wanted=__atomic_load_n(&penWanted,__ATOMIC_ACQUIRE);
-        bool ok=erhaitouch::stylus::scanCommand(wanted,
+    bool applyPenScan(){return applyPenScan(uint8_t(__atomic_load_n(&penWanted,__ATOMIC_ACQUIRE)));}
+    bool applyPenScan(uint8_t wanted){
+        if(!penKnown)__atomic_store_n(&penApplied,erhaitouch::stylus::kPenTypeOff,__ATOMIC_RELAXED);
+        const uint8_t current=__atomic_load_n(&penApplied,__ATOMIC_RELAXED);
+        if(current && current!=wanted)releasePen();
+        // Stock nvt_enable_pen_mode sends the target 0x7f sub-command directly in one transaction.
+        const bool ok=erhaitouch::stylus::scanModeCommand(wanted,
             [&](uint16_t command){word(0x130950,command,2);},
             [&](){uint8_t value;read(0x130950,&value,1);return value;},
             [](unsigned ms){IOSleep(ms);});
-        penKnown=true;if(ok)penApplied=wanted;
-        setProperty("ErhaiPenScan",penApplied);
+        penKnown=true;
+        const uint8_t applied=ok?wanted:current;
+        if(ok)__atomic_store_n(&penApplied,applied,__ATOMIC_RELAXED);
+        setProperty("ErhaiPenType",uint64_t(applied),32);
         setProperty("ErhaiPenScanError",!ok);
-        if(!penApplied)releasePen();
+        if(!applied)releasePen();
         return ok;
     }
-    void releasePen(){
-        if(!penReport[1] && !penReport[6] && !penReport[7] && !penReport[8] && !penReport[9])return;
+    bool releasePen(){
+        if(!penReport[1] && !penReport[6] && !penReport[7] && !penReport[8] && !penReport[9])return false;
         penReport[1]=0;penReport[6]=penReport[7]=penReport[8]=penReport[9]=0;
         sendPen();
+        return true;
     }
     void sendPen(){
         if(!pen)return;
@@ -395,7 +405,7 @@ bool gRegisteredNative = false, gRegisteredInject = false;
 int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     ErhaiTouchHID *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
     if (!t) return ENOENT;
-    char line[640];
+    char line[768];
     t->nativeStatus(line, sizeof(line));
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -599,7 +609,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "uuid=%s uuidservice=%d deferred=%u reports=%u sent=%u errors=%u dropped=%u "
              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
-             "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u",
+             "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
+             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u",
              published ? 1u : 0u, nativeDriver, nativeDispInt, nativeBuiltIn, nativeCollection,
              nativePage, nativeUsage, uuid[0] ? uuid : "none", nativeUuidOnService,
              nativeDeferredStartMs ? 1u : 0u, nativeRouter.reports,
@@ -612,7 +623,12 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              (irqPin.ok && irqPin.latched()) ? 1u : 0u,
              interrupt.regs ? (interrupt.regs[1] & 1u) : 0u,
              interrupt.regs ? interrupt.regs[2] : 0u,
-             (unsigned long long)edges, badChecksums);
+             (unsigned long long)edges, badChecksums,
+             unsigned(__atomic_load_n(&penApplied, __ATOMIC_RELAXED)),
+             (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
+             __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
+             __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
+             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED));
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -771,11 +787,13 @@ IOReturn ErhaiTouchHID::requestRotation(uint64_t degrees) {
 
 IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
     auto *dict = OSDynamicCast(OSDictionary, properties);
-    if(dict && dict->getObject("ErhaiPenScan")){
-        auto *enabled=OSDynamicCast(OSBoolean,dict->getObject("ErhaiPenScan"));
-        if(!enabled || dict->getCount()!=1)return kIOReturnBadArgument;
+    if(dict && dict->getObject("ErhaiPenType")){
+        auto *type=OSDynamicCast(OSNumber,dict->getObject("ErhaiPenType"));
+        if(!type || dict->getCount()!=1)return kIOReturnBadArgument;
+        const uint64_t v=type->unsigned64BitValue();
+        if(v>erhaitouch::stylus::kPenTypeMax)return kIOReturnBadArgument;
         if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
-        __atomic_store_n(&penWanted,enabled->isTrue()?1u:0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&penWanted,uint32_t(v),__ATOMIC_RELEASE);
         kickWorker();
         return kIOReturnSuccess;
     }
@@ -859,7 +877,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
 bool ErhaiTouchHID::report() {
     uint8_t frame[120];
     // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
-    const unsigned frameBytes = penApplied ? sizeof(frame) : 65u;
+    const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
+    const unsigned frameBytes = penActive ? sizeof(frame) : 65u;
     const uint64_t t0 = mach_absolute_time();
     read(0x130900, frame, frameBytes);
     uint64_t ns = 0;
@@ -879,21 +898,31 @@ bool ErhaiTouchHID::report() {
         cancelAllTouches();
         return false;
     }
-    if(penApplied){
-        erhaitouch::stylus::PenSample sample;
-        if(penCodec.decode(frame,sizeof(frame),sample)){
-            if(!penReport[1])penAngle=__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED);
-            if(sample.axes.flags & erhaitouch::stylus::kInRange){
-                sample=erhaitouch::stylus::mapSensorPen(sample,penAngle);
-                erhaitouch::stylus::packPenReport(sample,0,penReport,sizeof(penReport));sendPen();
-            } else releasePen();
-        } else releasePen();
-    }
+    // Validate the 65-byte touch half before parsing fingers or pen (yzddmr6/linux-sm8750@e87020348141
+    // drivers/input/touchscreen/nt36536/nt36536.c:892-898, 1006).
     uint8_t sum=0;
     for (unsigned i=0; i<65; ++i) sum+=frame[i];
     if (sum) {
         ++badChecksums;
         return true;
+    }
+    if(penActive){
+        const uint8_t penId = frame[65];
+        erhaitouch::stylus::PenSample sample;
+        const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
+        if (kind == erhaitouch::stylus::PenDecode::Sample) {
+            if(!penReport[1]) penAngle=__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED);
+            __atomic_add_fetch(&penFrames, 1u, __ATOMIC_RELAXED);
+            sample = erhaitouch::stylus::mapSensorPen(sample, penAngle);
+            erhaitouch::stylus::packPenReport(sample, 0, penReport, sizeof(penReport));
+            sendPen();
+        } else if (kind == erhaitouch::stylus::PenDecode::Release) {
+            if (releasePen()) __atomic_add_fetch(&penReleases, 1u, __ATOMIC_RELAXED);
+        } else if (penId == 0xf0) {
+            __atomic_add_fetch(&penIdFrames, 1u, __ATOMIC_RELAXED);
+        } else if (penId == 0x01) {
+            __atomic_add_fetch(&penBadChecksums, 1u, __ATOMIC_RELAXED);
+        }
     }
     InjectPoint pts[10];
     unsigned count = 0, mask = 0;
@@ -990,10 +1019,14 @@ uint32_t ErhaiTouchHID::serviceStep() {
         }
         void syncPenAndUuid() {
             if (self->nativeDeferredStartMs) self->nativeDeferred(nowMs());
-            const bool want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE) != 0;
-            if (!self->penKnown || want != self->penApplied) {
-                if (!self->applyPenScan())
-                    __atomic_store_n(&self->penWanted, self->penApplied ? 1u : 0u, __ATOMIC_RELEASE);
+            uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
+            const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
+            if (!self->penKnown || want != applied) {
+                if (!self->applyPenScan(uint8_t(want))) {
+                    const uint32_t current = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
+                    __atomic_compare_exchange_n(&self->penWanted, &want, current, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                }
             }
         }
         bool checkFirmwareAlive() { return self->checkFirmwareAlive(); }

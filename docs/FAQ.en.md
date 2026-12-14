@@ -37,7 +37,7 @@ So this repository distributes only source code and model-wide stock firmware; e
 
 ## Can I use the App Store and iCloud
 
-Yes. Apple Account sign-in, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive, etc.) work (push notifications and iCloud sign-in were fixed in 0.9.1 via 802.11 link-quality reporting). Because the tablet has no Apple security chip, iCloud Advanced Data Protection and FileVault disk encryption are not supported.
+Yes. Apple Account sign-in, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive, etc.) have been working since 0.9.1. Because the tablet has no Apple security chip, iCloud Advanced Data Protection and FileVault disk encryption are not supported.
 
 Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
 
