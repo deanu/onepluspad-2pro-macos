@@ -2964,6 +2964,8 @@ void linkTeardown()
 // that moves with every change of it. Only the radio's thread writes it; Sm8750Wifi80211 reads it (sm8750_wifi_country).
 volatile uint32_t gCountryNow;
 uint32_t gRegPublished;   // the accepted regulatory events (Link::regAccepted) the published domain covers
+IOLock *gProfileLock;
+struct sm8750_wifi_reg_channels gRegChannels;   // guarded by gProfileLock; updated before gCountryNow
 // A change of the front end's (SET 51): its serial (31:16) and country (15:0), posted by sm8750_wifi_set_country; the answer: the
 // serial (31:16) and the result (15:0, 0 or an errno). The radio's thread takes a request (gCountryTaken) and runs it on the
 // link (gCountryServing, 0 when none).
@@ -2993,6 +2995,16 @@ void publishRegDomain(IOService *owner, unsigned level)
          (reg.rule[i].flags & kRegRuleFlagDisabled) ? " disabled" : "", (reg.rule[i].flags & kRegRuleFlagNoIr) ? " passive" : "",
          (reg.rule[i].flags & kRegRuleFlagRadar) ? " radar" : "");
   owner->setProperty("sm8750-wifi-regulatory-country", reg.alpha2);
+  // Publish regulatory channels under gProfileLock before updating gCountryNow so readers observing the new country
+  // generation already see the matching channel table.
+  struct sm8750_wifi_reg_channels snapshot = {};
+  regBuildChannels(reg, snapshot);
+  if (gProfileLock) {
+    IOLockLock(gProfileLock);
+    snapshot.generation = gRegChannels.generation + 1;
+    gRegChannels = snapshot;
+    IOLockUnlock(gProfileLock);
+  }
   const uint32_t chars = uint32_t(uint8_t(reg.alpha2[0])) << 8 | uint8_t(reg.alpha2[1]);
   const uint32_t was = __atomic_load_n(&gCountryNow, __ATOMIC_ACQUIRE);
   if ((was & 0xffffu) != chars) __atomic_store_n(&gCountryNow, ((((was >> 16) + 1) & 0xffffu) << 16) | chars, __ATOMIC_RELEASE);
@@ -3355,7 +3367,6 @@ void parkRadio()
 // machdep.sm8750_wifi_join: written once by root (the LaunchDaemon com.unixnu.sm8750-wifi-join, from the root-only file
 // /private/var/db/sm8750-wifi/profile) with a struct sm8750_wifi_profile; read by anyone as a status line of lengths only. No byte
 // of the name, the addresses or the passphrase is ever logged or returned; the profile is wiped when the radio stops.
-IOLock *gProfileLock;
 sm8750_wifi_profile gProfile;
 uint32_t gProfileGeneration;   // under gProfileLock
 bool gProfileSet;
@@ -4405,6 +4416,20 @@ extern "C" int sm8750_wifi_country(char *alpha2, uint32_t *generation)
   return 0;
 }
 
+extern "C" int sm8750_wifi_reg_channels(struct sm8750_wifi_reg_channels *out)
+{
+  if (!out) return EINVAL;
+  bzero(out, sizeof *out);
+  out->version = SM8750_WIFI_REG_CHANNELS_VERSION;
+  if (!gProfileLock) return ENOENT;
+  IOLockLock(gProfileLock);
+  const struct sm8750_wifi_reg_channels copy = gRegChannels;
+  IOLockUnlock(gProfileLock);
+  if (!copy.count) return ENOENT;
+  *out = copy;
+  return 0;
+}
+
 // A SET 51 of the front end's, in its own thread. The radio's thread asks the firmware for the country and answers once
 // its regulatory event confirmed the domain and that domain's channel list went out (0), or the firmware refused (EINVAL), or
 // did not answer in time (ETIMEDOUT); ENXIO when the radio is not up, EBUSY while another change runs. A request the radio's
@@ -5006,8 +5031,10 @@ void level8Status(uint64_t now, const char *why)
        "exceptions %u (push %u, error %u); refill tail %u",
        why, st.rxRecycled, st.rxRecycleFull, st.relEntries, st.relDelivered, st.relRecycled, st.relOther, st.excEntries,
        st.lastPushReason, st.lastErrorCode, gHtt.refillTaken);
-  note("level 8 %s: Sm8750WifiRxRecycleV1 exceptions %u: link descriptors %u (foreign %u), buffers posted again %u, not ours %u",
-       why, st.excEntries, st.excLinks, st.excLinkForeign, st.excBufRecycled, st.excBufOther);
+  note("level 8 %s: Sm8750WifiRxRecycleV1 exceptions %u: link descriptors %u (returned %u, full %u, foreign %u), "
+       "buffers posted again %u, not ours %u",
+       why, st.excEntries, st.excLinks, st.excLinksReturned, st.excLinkReturnFull, st.excLinkForeign, st.excBufRecycled,
+       st.excBufOther);
   note("level 8 %s: sent %u frames (%u bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
        "other %u, bad cookie %u)",
        why, st.txFrames, st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxReason, st.txFwReleased,

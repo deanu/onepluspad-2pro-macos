@@ -63,6 +63,31 @@ int sm8750_wifi_user_control(uint32_t operation);
 int sm8750_wifi_country(char *alpha2, uint32_t *generation);
 int sm8750_wifi_set_country(const char *alpha2);
 
+#define SM8750_WIFI_REG_CHANNELS_VERSION 1u
+#define SM8750_WIFI_REG_CHANNELS_MAX 48u
+enum {
+  SM8750_WIFI_REG_CHAN_INDOOR = 1u << 0,
+  SM8750_WIFI_REG_CHAN_RADAR = 1u << 1,
+  SM8750_WIFI_REG_CHAN_PASSIVE = 1u << 2,
+};
+
+struct sm8750_wifi_reg_channel {
+  uint16_t frequency;
+  uint8_t flags;       // SM8750_WIFI_REG_CHAN_*
+  uint8_t max_bw_mhz;  // 20, 40, or 80
+};
+
+struct sm8750_wifi_reg_channels {
+  uint32_t version;
+  uint32_t generation;
+  uint32_t count;
+  struct sm8750_wifi_reg_channel channels[SM8750_WIFI_REG_CHANNELS_MAX];
+};
+
+// Regulatory channel list derived from the firmware's latest regulatory domain
+// event; returns ENOENT before the first regulatory event has been published.
+int sm8750_wifi_reg_channels(struct sm8750_wifi_reg_channels *out);
+
 // A live scan (SCAN_REQ or SCAN_REQ_MULTIPLE not asking for the held results): `count` names the scan list does not name (0 to
 // 9; each lengths[k] bytes, 1 to 32, of names[k]) for its probes to carry. Asked of the radio's thread, which runs a scan of
 // every channel, or one whose probes carry the names; returns 0 and the ask's serial (one more than the last ask's) at once,

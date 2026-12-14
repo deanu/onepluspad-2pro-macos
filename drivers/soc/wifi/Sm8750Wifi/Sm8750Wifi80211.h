@@ -666,6 +666,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   const int32_t type = rq.type, value = rq.value;
   const uint32_t length = rq.length;
   if (type == kCountryCode) refreshRegulatoryCountry();
+  struct sm8750_wifi_reg_channels regChannels = {};
+  const bool wantRegChannels =
+      !set && (type == kChannelsInfo || type == kSupportedChannels || type == kHwSupportedChannels);
+  const bool haveRegChannels = wantRegChannels && sm8750_wifi_reg_channels(&regChannels) == 0 && regChannels.count > 0;
   const UserIo plain = {nullptr, &Sm8750Wifi80211::userIn, &Sm8750Wifi80211::userOut};
   const UserIo &io = ioOverride ? *ioOverride : plain;
   // F6 (review 2026-11-14): the request carries the interface's name; one naming another interface is refused, even though the
@@ -691,7 +695,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
-  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
+  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
                          (generation != fPolledGeneration || result != fPolledResult);
@@ -1373,12 +1377,13 @@ void Sm8750Wifi80211::countryChanged(bool force)
   uint32_t generation = 0;
   if (sm8750_wifi_country(text, &generation)) return;
   IOLockLock(fLock);
+  const bool changed = !fCountryPostedValid || generation != fCountryPosted;
   const bool post = (force || fCountryPostedValid) && generation != fCountryPosted;
   fCountryPosted = generation;
   fCountryPostedValid = true;
   IOLockUnlock(fLock);
+  if (changed) refreshRegulatoryCountry();
   if (!post) return;
-  refreshRegulatoryCountry();
   postEvent(sm8750wifi::a80211::kEvCountryCodeChanged);
   note80211("%s: Sm8750WifiCountryV1 the regulatory domain is %s's now: COUNTRY_CODE_CHANGED posted", fIfName, text);
 }
