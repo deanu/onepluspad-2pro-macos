@@ -1,0 +1,179 @@
+[NM-V2 pid=8639] base limits: filled 46 fields in 264 bytes
+[NM-V2 pid=8639] submit #1 rc=0 fence=1 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: host device, shared buffer and empty command buffer
+PASS: _MTLDevice base limits table matches device getters
+PASS: framebuffer read / programmable blending advertised
+PASS: dynamic attribute stride advertised
+PASS: bytesNoCopy accepts unaligned pointers and non-page-multiple lengths
+[NM-V2 pid=8639] submit #2 rc=0 fence=2 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: sub-rect copyFromTexture between UBWC textures
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromTexture source or destination region out of bounds
+PASS: failed command buffer still signals its events
+PASS: fragment-less pipeline with colour attachment created, colour writes off
+[NM-V2 pid=8639] submit #3 rc=0 fence=3 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #4 rc=0 fence=4 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #5 rc=0 fence=5 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #6 rc=0 fence=6 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #7 rc=0 fence=7 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: all 5 client-storage / tight-last-row linear texture geometries green
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2Buffer remoteStorageBuffer] (ref=IOGPUMetalBuffer enc=@16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2Texture remoteStorageTexture] (ref=IOGPUMetalTexture enc=@16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2CommandBuffer accelerationStructureCommandEncoderWithDescriptor:] (ref=IOGPUMetalCommandBuffer enc=@24@0:8@16)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2CommandBuffer resourceStateCommandEncoderWithDescriptor:] (ref=IOGPUMetalCommandBuffer enc=@24@0:8@16)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2CommandBuffer accelerationStructureCommandEncoder] (ref=IOGPUMetalCommandBuffer enc=@16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder barrierAfterQueueStages:beforeStages:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setTileVisibleFunctionTables:withBufferRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setVertexIntersectionFunctionTables:withBufferRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setFragmentIntersectionFunctionTables:withBufferRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16@24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setTileAccelerationStructure:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:] (ref=IOGPUMetalRenderCommandEncoder enc=v36@0:8@16Q24B32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setFragmentIntersectionFunctionTable:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setVertexAccelerationStructure:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setTileIntersectionFunctionTables:withBufferRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setTileVisibleFunctionTable:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setTileIntersectionFunctionTable:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder executeCommandsInBuffer:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setFragmentAccelerationStructure:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setVertexIntersectionFunctionTable:atBufferIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshSamplerStates:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectBuffer:offset:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16Q24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:] (ref=IOGPUMetalRenderCommandEncoder enc=v88@0:8{?=QQQ}16{?=QQQ}40{?=QQQ}64)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:] (ref=IOGPUMetalRenderCommandEncoder enc=v80@0:8@16Q24{?=QQQ}32{?=QQQ}56)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:] (ref=IOGPUMetalRenderCommandEncoder enc=v88@0:8{?=QQQ}16{?=QQQ}40{?=QQQ}64)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setColorAttachmentMap:] (ref=IOGPUMetalRenderCommandEncoder enc=v24@0:8@16)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshBuffer:offset:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16Q24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshBufferOffset:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshBuffers:offsets:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v48@0:8r^@16r^Q24{_NSRange=QQ}32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshBytes:length:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^v16Q24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshSamplerState:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16f24f28Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v56@0:8r^@16r^f24r^f32{_NSRange=QQ}40)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshTexture:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setMeshTextures:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectBufferOffset:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectBuffers:offsets:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v48@0:8r^@16r^Q24{_NSRange=QQ}32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectBytes:length:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^v16Q24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectSamplerState:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8@16f24f28Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v56@0:8r^@16r^f24r^f32{_NSRange=QQ}40)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectSamplerStates:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectTexture:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectTextures:withRange:] (ref=IOGPUMetalRenderCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderCommandEncoder setObjectThreadgroupMemoryLength:atIndex:] (ref=IOGPUMetalRenderCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder barrierAfterQueueStages:beforeStages:] (ref=IOGPUMetalComputeCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:] (ref=IOGPUMetalComputeCommandEncoder enc=v40@0:8@16@24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setAccelerationStructure:atBufferIndex:] (ref=IOGPUMetalComputeCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:] (ref=IOGPUMetalComputeCommandEncoder enc=v36@0:8@16Q24B32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setIntersectionFunctionTables:withBufferRange:] (ref=IOGPUMetalComputeCommandEncoder enc=v40@0:8r^@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder executeCommandsInBuffer:withRange:] (ref=IOGPUMetalComputeCommandEncoder enc=v40@0:8@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setIntersectionFunctionTable:atBufferIndex:] (ref=IOGPUMetalComputeCommandEncoder enc=v32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setBuffer:offset:attributeStride:atIndex:] (ref=IOGPUMetalComputeCommandEncoder enc=v48@0:8@16Q24Q32Q40)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setBufferOffset:attributeStride:atIndex:] (ref=IOGPUMetalComputeCommandEncoder enc=v40@0:8Q16Q24Q32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setBuffers:offsets:attributeStrides:withRange:] (ref=IOGPUMetalComputeCommandEncoder enc=v56@0:8r^@16r^Q24r^Q32{_NSRange=QQ}40)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputeCommandEncoder setBytes:length:attributeStride:atIndex:] (ref=IOGPUMetalComputeCommandEncoder enc=v48@0:8r^v16Q24Q32Q40)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder barrierAfterQueueStages:beforeStages:] (ref=IOGPUMetalBlitCommandEncoder enc=v32@0:8Q16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder resetCommandsInBuffer:withRange:] (ref=IOGPUMetalBlitCommandEncoder enc=v40@0:8@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder resolveCounters:inRange:destinationBuffer:destinationOffset:] (ref=IOGPUMetalBlitCommandEncoder enc=v56@0:8@16{_NSRange=QQ}24@40Q48)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder optimizeIndirectCommandBuffer:withRange:] (ref=IOGPUMetalBlitCommandEncoder enc=v40@0:8@16{_NSRange=QQ}24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:] (ref=IOGPUMetalBlitCommandEncoder enc=v36@0:8@16Q24B32)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:] (ref=IOGPUMetalBlitCommandEncoder enc=v56@0:8@16{_NSRange=QQ}24@40Q48)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BlitCommandEncoder copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:] (ref=IOGPUMetalBlitCommandEncoder enc=v64@0:8@16@24@32@40@48@56)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState maxTotalThreadgroupsPerMeshGrid] (ref=_MTLRenderPipelineState enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState maxTotalThreadsPerMeshThreadgroup] (ref=_MTLRenderPipelineState enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState functionHandleWithName:stage:] (ref=_MTLRenderPipelineState enc=@32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState objectThreadExecutionWidth] (ref=_MTLRenderPipelineState enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState functionHandleWithBinaryFunction:stage:] (ref=_MTLRenderPipelineState enc=@32@0:8@16Q24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState maxTotalThreadsPerObjectThreadgroup] (ref=_MTLRenderPipelineState enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2RenderPipelineState meshThreadExecutionWidth] (ref=_MTLRenderPipelineState enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2ComputePipelineState imageblockMemoryLengthForDimensions:] (ref=_MTLComputePipelineState enc=Q40@0:8{?=QQQ}16)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BinaryArchive addLibraryWithDescriptor:error:] (ref=_MTLBinaryArchive enc=B32@0:8@16^@24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BinaryArchive addMeshRenderPipelineFunctionsWithDescriptor:error:] (ref=_MTLBinaryArchive enc=B32@0:8@16^@24)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2BinaryArchive addTileRenderPipelineFunctionsWithDescriptor:error:] (ref=_MTLBinaryArchive enc=B32@0:8@16^@24)
+PASS: MTLDevice (all) + MTLDeviceSPI (required) + 26 NMV2* class/protocol pairs answer every selector
+PASS: device capability getters report Qualcomm Adreno 840 behaviour
+[NM-V2 pid=8639] submit #8 rc=0 fence=8 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: MTLResidencySet add/commit/remove (single and 8 threads)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2TestProtocolFallbackObject syntheticScalarBoolFlag] (ref=protocol enc=B16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2TestProtocolFallbackObject syntheticScalarUintMetric] (ref=protocol enc=Q16@0:8)
+[NativeAdrenoMetalV2] SPI fallback stub installed: -[NMV2TestProtocolFallbackObject syntheticVoidSetter:] (ref=protocol enc=v24@0:8Q16)
+[NativeAdrenoMetalV2] protocol resolver declined object/pointer -[NMV2TestProtocolFallbackObject copySyntheticForbiddenObject] (enc=@16@0:8)
+[NativeAdrenoMetalV2] SPI resolver declined non-scalar -[NMV2TestProtocolFallbackObject syntheticForbiddenStructReturn] (ref=protocol enc={?=QQQ}16@0:8)
+PASS: protocol-encoding fallback resolves scalar/void selectors only
+PASS: driver errors and unsupported entry points logged once to org.unixnu.nativemetal
+PASS: MTLLinkedFunctions.groups deterministic collection and deduplication green
+PASS: preloaded and compile-option libraries are linked like MTLLinkedFunctions
+PASS: library specialization cache hands out independent, complete clones
+PASS: shared texture create / handle / import through Metal's MTLSharedTextureHandle
+[NM-V2 pid=8639] submit #9 rc=0 fence=9 draws=1 dispatches=0 segs=0 rp=64x64(mrt=1,lay=1)
+[NM-V2 pid=8639] submit #10 rc=0 fence=10 draws=1 dispatches=0 segs=0 rp=64x64(mrt=1,lay=1)
+[NM-V2 pid=8639] submit #11 rc=0 fence=11 draws=3 dispatches=0 segs=0 rp=64x64(mrt=1,lay=1)
+PASS: bindless slices cover reflected slots, full table without reflection
+PASS: pipeline and function reflection report AIR argument bindings (miss, cache hit, async)
+PASS: image-filter compute pipeline links through the driver's image-filter library
+[NM-V2 pid=8639] newLibraryWithCIFilters called count=2
+[NM-V2 pid=8639] newLibraryWithCIFilters called count=2
+[NM-V2 pid=8639] newLibraryWithCIFilters called count=2
+PASS: image-filter linking of functions without AIR bitcode fails with an NSError
+PASS: CPU access with 256 unrelated live bytesNoCopy buffers
+[NM-V2 pid=8639] submit #12 rc=0 fence=12 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+while a 400 ms compile holds the compiler: submit + wait 0.189 ms, pipeline cache hit 0.106 ms
+PASS: submits and pipeline-cache hits do not wait for a shader compile
+PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED
+[NM-V2 pid=8639] base limits: filled 46 fields in 264 bytes
+[NM-V2 pid=8639] submit #1 rc=0 fence=1 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #2 rc=0 fence=2 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #3 rc=0 fence=3 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #4 rc=0 fence=4 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #5 rc=0 fence=5 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #6 rc=0 fence=6 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #7 rc=0 fence=7 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #8 rc=0 fence=8 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #9 rc=0 fence=9 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #10 rc=0 fence=10 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #11 rc=0 fence=11 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #12 rc=0 fence=12 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #13 rc=0 fence=13 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #14 rc=0 fence=14 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #15 rc=0 fence=15 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #16 rc=0 fence=16 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: real-time executors keep submit, handler and completion ordering and waits
+PASS: buffer tracking root token resolves shared root for bytesNoCopy views and 256B small-slab buffers
+[NM-V2 pid=8639] submit #13 rc=0 fence=13 draws=0 dispatches=1 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #14 rc=0 fence=14 draws=0 dispatches=1 segs=0 rp=0x0(mrt=0,lay=0)
+PASS: non-uniform dispatchThreads PM4 SP_CS_NDRANGE_1/3/5/7 and barrier-aware maxTotalThreadsPerThreadgroup
+[NM-V2 pid=8639] newTextureViewWithPixelFormat:123 -> nil (bpp_mismatch view=123 parent=152)
+[NM-V2 pid=8639] submit #15 rc=0 fence=15 draws=0 dispatches=0 segs=0 rp=0x0(mrt=0,lay=0)
+[NM-V2 pid=8639] submit #16 rc=0 fence=16 draws=0 dispatches=0 segs=3 rp=0x0(mrt=0,lay=0)
+PASS: BC1-BC7 textures, 4080x240 BC7 atlas uploads, views, mips and block blits
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromTexture source or destination region out of bounds
+PASS: CPU-side command-buffer error preserves shared descriptor arena
+PASS: test_r4_purgeable_memory_chrome_and_gl_apis
+PASS: test_r5_unload_shader_caches_and_iosurface_lru
+PASS: test_r7_single_sample_and_staging_pool
+PASS: test_gbo_memory_pressure_trims_idle_bo_pools (built-in: events 2, bytes 327680)
+  linear Private RT: 0 of 263168 bytes still 0xA5
+  TILE6_3 Private depth RT: 0 of 397312 bytes still 0xA5
+  UBWC Private RT: 0 of 249856 bytes still 0xA5
+PASS: test_prst_pool_reinit_zeroes_recycled_textures (built-in: reinit 3, ubwc 1, bytes 910336, stale 0)
+PASS: test_nmx_rb_drain_counts_render_barriers (a840, built-in: barriers 3, rt 2)
+PASS: test_nmx_seal_writes_before_render_pass (built-in: seals 1, ubo waits 0, sets at commit 1)
+PASS: test_a7w_mid_cb_signal_fifo (built-in: routed 0, direct 0, handlers after signal 16/16)
+PASS: test_sched_scheduled_present_defaults (A840 mock: A740 0 A750 1 A840 1 A830 0 unknown 0)
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromBuffer:toTexture: unsupported MTLBlitOption for depth texture
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromBuffer:toTexture: unsupported MTLBlitOption for depth texture
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromBuffer:toTexture: unsupported MTLBlitOption for stencil texture
+[NM-V2 pid=8639] CB complete error wrc=-5 fence=0 draws=0 dispatches=0 err=copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil
+PASS: depth/stencil buffer-texture copies green
+PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green
+PASS: test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp
+PASS: test_r13_compute_bindless_skip_and_async_gl_commit
+PASS: test_r14_batched_indexed_draws_did_modify_and_async_gl_flush
+PASS: test_r15_64b_bindless_local_arena_and_compute_bundle
+[NM-V2 pid=8639] render encoder err=-1 msg=setVisibilityResultMode: requires visibilityResultBuffer on render pass
+[NM-V2 pid=8639] render encoder err=-1 msg=setVisibilityResultMode: offset must be 8-byte aligned and within visibilityResultBuffer
+[NM-V2 pid=8639] render encoder err=-1 msg=setVisibilityResultMode: offset must be 8-byte aligned and within visibilityResultBuffer
+PASS: test_occlusion_query_validation_dedup_batching_and_lazy_scratch
+PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once
+ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED
+PASS lines: 47, exit 0
