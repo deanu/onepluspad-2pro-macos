@@ -1,0 +1,22 @@
+{
+ "clients": [
+  {
+   "name": "nmm5",
+   "built": true,
+   "install": "bin/nmm5",
+   "sha256": "3dfbf55ca9e11722692ee9f4a268a200de542253f0fd2723ade2ff11e0315705",
+   "cdhash": "7dc255b4583c1bdfda1f9e34940943480c33bc71",
+   "identifier": "org.iceland.nmm5",
+   "source": "userland/nm-m5/nmm5.m (this repository, MIT)"
+  },
+  {
+   "name": "nmgb",
+   "built": true,
+   "install": "bin/nmgb",
+   "sha256": "9fd7e1d94417a6432ce12dcac48d6cd51035640f5610984fbb1cbfbd9e132130",
+   "cdhash": "6a606d68364a76c32140bfffb3d625950875a8f1",
+   "identifier": "org.unixnu.nmgpubench",
+   "source": "UniXNU/NativeMetal e6fc48081f8ccf01c17d11fe4aabb98128549158 tools/nm-gpubench/nm_gpubench.mm (MIT)"
+  }
+ ]
+}

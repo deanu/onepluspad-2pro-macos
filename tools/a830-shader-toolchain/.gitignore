@@ -1,0 +1,6 @@
+build/
+*.o
+*.err
+*.bin
+*.spv
+*.ir3

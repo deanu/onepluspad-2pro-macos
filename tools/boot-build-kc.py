@@ -58,6 +58,8 @@ USERLAND_BOOT_PREFIXES = (
     "bt_pcie_srs",
     "bt-transport-override",
     "sm8750-usb-shell",
+    "native-gpu-backend",
+    "agx-nmv2",
 )
 
 
