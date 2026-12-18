@@ -68,10 +68,10 @@ def main():
     if "native-gpu-backend=native" not in build or "native-gpu-backend=turnip" in build:
         print("FAIL  tools/build does not pin native-gpu-backend=native")
         return 1
-    if "exec-env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1" not in build:
-        print("FAIL  tools/build does not set WindowServer sysmem")
+    if "exec-env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1" in build:
+        print("FAIL  tools/build still forces WindowServer sysmem")
         return 1
-    print("PASS  tools/build pins the native default")
+    print("PASS  tools/build pins the native default without sysmem override")
 
     # Both tokens must survive the head/tail split so the legacy
     # kern.bootargs fallback can read them.

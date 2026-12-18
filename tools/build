@@ -1274,7 +1274,6 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                 'rootauth=0 sm8750-gpu=2 sm8750-gpu-user-vm=1 '
                 # Native is the default; selecting the turnip backend rolls back.
                 'native-gpu-backend=native '
-                'exec-env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
