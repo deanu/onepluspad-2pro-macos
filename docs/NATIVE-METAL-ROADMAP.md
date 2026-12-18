@@ -101,9 +101,9 @@ sealed system 同路径 → 设备 `/System/Library/Extensions/NativeAdrenoMetal
 |---|---|---|---|
 | 0.1 | 自建分支 `nm-native-a830` | ✅ `76f367f` 之前建立 | `git branch` 显示 |
 | 0.2 | 加启动参数 `native-gpu-backend=turnip\|native`（默认 `turnip`） | ✅ `76f367f` | `tools/tests/gpu_backend_switch_test.py`：10 用例 + 3 构建检查全 PASS |
-| 0.3 | 把 `NativeMetal-a8xx` 作为受控依赖纳入本分支 | ✅ `db12b82` | `third_party/nativemetal/`：227 文件、`SHA256SUMS` 全 OK、`PROVENANCE.md` |
+| 0.3 | 把 `NativeMetal-a8xx` 作为受控依赖纳入本分支 | ✅ `db12b82` | `userland/nativemetal/`：227 文件、`SHA256SUMS` 全 OK、`PROVENANCE.md` |
 | 0.4 | native bundle 构建脚本（参考 `nm.yml`） | ✅ `1c365db` | `preflight.py` 全 PASS；`bash -n` 通过；完整构建待 macOS runner |
-| 0.5 | 参考材料入库 | ✅ `499bca5` | `references/iceland-route3/` |
+| 0.5 | 参考材料入库 | ✅ `499bca5` | 已从仓库移除；工作区本地副本见记忆索引 |
 
 **实现要点（与最初设想的差异）**：
 
@@ -168,7 +168,7 @@ SetPriority（两个 u32）。现在 `externalMethod` 的 17 号条目改成可�
 | 2.1 | `chip.rs:228` `pm4_backend_ready: true`；同步修 `lib.rs` 断言 | ✅ `3a575da`（源树）/ 快照 `3a575da`；cargo 待有 Rust ≥1.85 的环境 |
 | 2.2 | 复用 `nm_pm4_cs` / `nm_pm4_triangle` 作闭环判据 | native 路径下 `faults=0`、`out[0]=cafebabe` |
 | 2.3 | 接 `air-to-nir`，验证 shader `.base0` / BINDLESS bit8=1 | 自动断言（见 §5.2） |
-| 2.4 | 对照 `a8xx-host-tests.txt` 的 A830 golden 值校验 emitter | words 数 / wait 计数一致 |
+| 2.4 | 对照 `a8xx-host-tests.txt` 的 A830 golden 值校验 emitter（参考材料已移出仓库） | words 数 / wait 计数一致 |
 
 **2.1 的完成边界**：只翻了一个 profile 位并同步了三条断言（含设备实际报告的
 `0x44050001` KGSL 拼写），emitter 本身没动，所以之前真机 smoke 的结果仍然适用。
@@ -186,7 +186,7 @@ manifest，可以先点亮 emitter；但 2.2 的设备 smoke 仍要先做 §3.1 
 | # | 任务 | 验收 |
 |---|---|---|
 | 3.1 | 从源码构建 `NMAdrenoMetal.bundle`，独立目录安装（不覆盖原装） | bundle id 正确、codesign 通过 |
-| 3.2 | 从 `references/iceland-route3/clients/nmm5.m` 构建 nmm5（MIT） | ad-hoc 签名、4 KiB pages |
+| 3.2 | 从本地参考副本 `clients/nmm5.m` 构建 nmm5（MIT） | ad-hoc 签名、4 KiB pages |
 | 3.3 | 用 `agx-nmv2=nmm5` 让内核只对 nmm5 回答 native 插件 | device step PASS，名字为 A830 |
 | 3.4 | 跑 nmm5 全项 | device / buffer / blit / compute / queue / px 全 PASS |
 | 3.5 | 接 WindowServer 合成（单独进程白名单） | 桌面出图、`gpu_fault_reset=0`、无 CB 错误 |
@@ -282,7 +282,7 @@ eventMessage CONTAINS[c] "adreno"'` 查 fault/recovery/CB 记录。
 | 验证 | 命令 / 动作 | 通过判据 |
 |---|---|---|
 | Cargo 静态 | `cargo test --workspace`（在 `NativeMetal-a8xx` 源树） | 全绿；`pm4_backend_ready=true` 后 FFI 不再拒绝 A830 |
-| host golden | `a8xx-host-tests.txt` 对应的 host 测试 | A830 256×256 / 3392×2400 words 数、wait 计数与 golden 一致 |
+| host golden | `a8xx-host-tests.txt` 对应的 host 测试（参考材料已移出仓库） | A830 256×256 / 3392×2400 words 数、wait 计数与 golden 一致 |
 | shader 断言 | 对生成的每条 `stib`/`ldib` 解码二进制 bit 8（见 §5.2） | BINDLESS=1 且 ir3 反汇编带 `.base0` |
 | 设备 smoke 1 | `nm_pm4_cs`（唯一远端文件名 `nm_cs_$(date +%s)`） | `TEST COMPUTE_CS_A830: PASS`、`out[0]=cafebabe`、`faults=0` |
 | 设备 smoke 2 | `nm_pm4_triangle` | `TEST TRIANGLE_A830_NATIVE: PASS`、`exact_green=1682`、`faults=0` |
@@ -297,7 +297,7 @@ eventMessage CONTAINS[c] "adreno"'` 查 fault/recovery/CB 记录。
 |---|---|---|
 | bundle 构建门禁 | `tools/native-bundle/preflight.py` + `codesign --verify --strict` | forbidden libs/syms 为 0；PAC `0 x30 left`；签名通过；bundle id 是 native 的，不是 `org.droidvm` |
 | 安装隔离 | scp 到设备 `/Library/GPUBundles/` | 现装 `/System/Library/Extensions/NativeAdrenoMetal.bundle` 的 SHA-256 不变 |
-| nmm5 编译 | 从 `references/iceland-route3/clients/nmm5.m` 构建 | ad-hoc 签名、4 KiB pages |
+| nmm5 编译 | 从本地参考副本 `clients/nmm5.m` 构建 | ad-hoc 签名、4 KiB pages |
 | 插件路由 | `native-gpu-backend=native agx-nmv2=nmm5` 启动，跑 nmm5 device step | 返回 `NativeBridgeMetalDevice` 且名字 `Adreno (TM) 830`；另一个未列入白名单的进程仍拿到现装插件 |
 | nmm5 全项 | device / buffer / blit / compute / queue / px | 6 类全 PASS，与 Turnip 基线的 12/12 对照 |
 | 桌面 | 把 WindowServer 加入白名单后重启 GUI | 出图、`gpu_fault_reset=0`、无 CB 错误、30 分钟无明显掉帧 |
@@ -384,7 +384,7 @@ shim 刚改过，旧缓存可能产出 BINDLESS=0 的 shader。
 
 ## 7. 参考
 
-- `references/iceland-route3/` — 本仓库内的 pinned 参考材料（MIT）
+- iceland-route3 参考材料已从仓库移除；本地副本与用途见工作区记忆索引（MIT）
 - `UniXNU/Adreno740` — 内核 ABI 17–20 + STAT + scoped + Preempt 的 MIT 公开实现
 - `mzakamin-hub/iceland-gpu-userland@nm-a840-up12` — 67 个 NativeMetal patch + 103 个 Mesa patch、CI 门禁、shader-check
 - `issues/162`（upstream）— 路线对比与 owner 决策背景

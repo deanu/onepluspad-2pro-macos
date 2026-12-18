@@ -4823,4 +4823,3 @@ mod tests {
         assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
     }
 }
-

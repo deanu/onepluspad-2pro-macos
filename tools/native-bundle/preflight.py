@@ -54,12 +54,10 @@ def main():
     cli.add_argument("--build", action="store_true")
     args = cli.parse_args()
     src = resolve(args.source, args.dev)
-    refs = ROOT / "references/iceland-route3"
-    required = [refs / "a8xx-host-tests.txt", refs / "clients/nmm5.m",
-                ROOT / "tools/native-bundle/build-native-bundle.sh",
+    required = [ROOT / "tools/native-bundle/build-native-bundle.sh",
                 src / "tools/build-bundle"]
-    if any(not f.is_file() for f in required) or any(not f.stat().st_mode & 0o111 for f in required[2:]):
-        raise ValueError("missing reference or executable")
+    if any(not f.is_file() for f in required) or any(not f.stat().st_mode & 0o111 for f in required):
+        raise ValueError("missing executable")
     board = ROOT / "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp"
     if board.read_text().count("backendProperty(") < 4:
         raise ValueError("backend switch missing")

@@ -1487,4 +1487,3 @@ static const uint32_t g_ib_triangle[] = {
     0x70268000u,
 };
 #define g_ib_triangle_COUNT 371u
-

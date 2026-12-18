@@ -3310,7 +3310,7 @@ by a particular renderpass/blit.
 	<reg32 offset="0x9b15" name="PC_RESTART_INDEX" low="0" high="31" type="uint" variants="A8XX-" usage="draw"/>
 
 	<reg32 offset="0x9804" name="PC_MODE_CNTL" low="0" high="7" variants="A6XX-A7XX" usage="draw">
-		<!-- 
+		<!--
 			The higher this is set, the faster primitive processing performance
 			ends up being. It is likely the amount of entries to process/fetch.
 		-->

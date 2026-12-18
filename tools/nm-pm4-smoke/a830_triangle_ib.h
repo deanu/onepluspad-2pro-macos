@@ -453,4 +453,3 @@ static const uint32_t g_ib_triangle_native[] = {
     0x70268000u,
 };
 #define g_ib_triangle_native_COUNT 387u
-

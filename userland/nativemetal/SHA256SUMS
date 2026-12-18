@@ -69,7 +69,7 @@ ac682801b7309f9ef0c7ab8a1a52719f236e171a5a85716c2f4552a326148779  ./cpp/pm4-a740
 08d56c3ee45ebaa151a8adc7adf7c372ecf89ca72fabc09da1d64645c31f06d4  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_enums.xml
 f13f07aa3c975c1d671c1a7f5ba62ddaaf525aedb7a0e481186cbfffe461f88b  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_gmu.xml
 e9030cfe9aeff35ddddd05e4f58c487394d0decc30198750a77a75dc346b54ff  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_perfcntrs.xml
-0ad93f753b1c2d2d01c07687b8f4a4233f34c013598d12b97b513761c2bdb4f5  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+27c7b92551f98235c16532962c37c672f05cc5c954e4cfd7e3509bd1d413e1f9  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
 8649a48eb99b71d3d882ed32021c0afb3400eb6623dc0a10afc2389bef40c497  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a7xx_enums.xml
 c86cce2b27de6df79d4f68c18c145d42fbf449f4e48dff838bb8ad685af83ce2  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a7xx_perfcntrs.xml
 9cd1aef6e79b34e70ab302357b1bf38cebe37fb375aad15b8a06520399eabf51  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a8xx_descriptors.xml
@@ -78,12 +78,12 @@ a0e5e561185977d8d0ce95309a5a836345cdbf003e9a31400212d2bb192e04f0  ./cpp/pm4-a740
 f898e4eee3de5f92d25597f003e5550a24fe50552d25555d6916dcd1b922d6f6  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_common.xml
 3a823344c642464525d01e37afaa7b1ccd405b20365a59bb012724a562ef62e9  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_control_regs.xml
 fe117be7f9751eb45accea14753c4340a12d0ba1b122f1c46585a04d997e6628  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pipe_regs.xml
-ff1e308f0900f93e2601393bfd5bd7a7a2ec1c606644952f826ff91e530c8b77  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
+4bb07153799ed80074875b627f6877d9a153d274a1190fe39907892f7adbf101  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
 b1a0c79e15e3bdfa78ee1f1e5856dfa2eed16cd153dcc1bb6016b56ba2de8bed  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno/ocmem.xml
 f3fb2639b2b1c58216eb5f7cc5bf1a891daf296812110534a0bb60ecc0c44d58  ./cpp/pm4-a740/third_party/mesa-registers/xml/adreno.xml
-16e6fda4963d01a6d2fa6c938a26082d6f0afd0988db7f953c9e4dea38739f2f  ./cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml
+46100878bd2b3b3f47df3866bd4e1daaae441fec316dd553e73f60e0b156ed11  ./cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml
 c408fefdac46af2cef0e8e7ac4900338b950eef4100527dec4321de7f26955ed  ./cpp/pm4-a740/third_party/mesa-registers/xml/gen_header.py
-7489aba32d88e2de4bf0b9979b773c961b84e5058fa21ae2294bb0aa45628968  ./cpp/pm4-a740/third_party/mesa-registers/xml/rules-fd.xsd
+8dbdadd2784c1d18e0706a889838a9704f62ea2a225da6d51aa53ac744f1707b  ./cpp/pm4-a740/third_party/mesa-registers/xml/rules-fd.xsd
 7fbca4fe40bbdf0ae64f30d2e9cc7f279378fd0c239083d6ae23b4bf2a1026d4  ./cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
 a7659554745c4093ae19654f8e1e8fd987c73333681d10057f7e1b5b7abe774d  ./cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
 100eba57257c70e1087a417e8ee4be7cef56fea5da933ca17ba1b25d6f5966ee  ./cpp/pm4-a830/include/pm4_a830/pm4_a830.hpp
@@ -155,7 +155,7 @@ ca5d82a09a62c6b9d3cecfe915e566a3fb27c7cea341b6d2c2c66b31f9df4eff  ./rust/backend
 8b99273e358e930393490e34dd0e694fa2320f3e809b56aae80528d7e9f945fe  ./rust/backend-xnu-adreno/Cargo.toml
 980732e206c076d8e4a39e097e1bac7a04c74aeaf62bf0e15b83d6a593a6d3bb  ./rust/backend-xnu-adreno/src/abi.rs
 a4046d790beaddd1db31d04436150a4da301922e5b0cfa7f1866bd0809f8c177  ./rust/backend-xnu-adreno/src/chip.rs
-75bc86b64b0f7b6bd2531bbd296f2abb4e042d7fbf73d16be9ef135691c311f2  ./rust/backend-xnu-adreno/src/lib.rs
+b1fb535c8510dbedf00d7c655d8ab15983c03965c63077f09ed66532f2b8dddf  ./rust/backend-xnu-adreno/src/lib.rs
 ecbf46bf0b1712d87e40cd2d588dbf57732a788c39bd6f5c249f1fdfd339a22b  ./rust/backend-xnu-adreno/src/transport.rs
 fefb265b9f99aba8a47a08869aa86a79edcb3c2bf121422d21166780fb895007  ./rust/harness-host/assets/frame2_v6/f2_cs_long_instrlen_gt127.ir3.bin
 031dc097dc4dd67c5b8f38b76471c0d10d599b92a9ca9acf1f4e32c8d5272278  ./rust/harness-host/assets/frame2_v6/f2_fs_full16_thread64.ir3.bin

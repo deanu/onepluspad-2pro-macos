@@ -10,14 +10,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VENDOR = ROOT / "third_party/nativemetal"
+VENDOR = ROOT / "userland/nativemetal"
 PROVENANCE = VENDOR / "PROVENANCE.md"
 SUMS = VENDOR / "SHA256SUMS"
 
 
 def main():
     if not VENDOR.is_dir() or not SUMS.is_file() or not PROVENANCE.is_file():
-        print("FAIL  vendored snapshot missing (third_party/nativemetal)")
+        print("FAIL  vendored snapshot missing (userland/nativemetal)")
         return 1
 
     expected = {}

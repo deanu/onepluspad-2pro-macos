@@ -22,5 +22,5 @@ To try a clean local development commit explicitly append `--dev --source ../Nat
 The latter is experimental and prints the selected hashes. Never use it for a
 release. To advance the pin, test the candidate, push it, update commit and tree
 from `git rev-parse HEAD HEAD^{tree}`, then rerun the pinned checks without overrides.
-Keep the legacy third_party/nativemetal snapshot for comparison until the first
+Keep the legacy userland/nativemetal snapshot for comparison until the first
 Mac build is validated. It is never selected by the bundle build.

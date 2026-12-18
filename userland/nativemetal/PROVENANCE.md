@@ -69,7 +69,7 @@ The components needed to build a native A830 Metal stack:
 ## Verifying
 
 ```sh
-cd third_party/nativemetal
+cd userland/nativemetal
 sha256sum -c SHA256SUMS
 ```
 

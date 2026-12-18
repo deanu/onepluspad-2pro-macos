@@ -38,10 +38,10 @@
 	<element name="license"        type="rng:docType" />
 
 	<!-- Documentation elements -->
-	
+
 	<!-- FIXME: allowed only one  per parent element -->
 	<element name="brief" type="rng:briefType" />
-	
+
 	<element name="doc"  type="rng:docType" />
 	<element name="b"    type="rng:textformatType" />
 	<element name="i"    type="rng:textformatType" />
@@ -260,7 +260,7 @@
 			<extension base="string" />
 		</simpleContent>
 	</complexType>
-	
+
 	<complexType name="docType" mixed="true">
 		<annotation>
 			<documentation>
@@ -273,7 +273,7 @@
 			<element ref="rng:code" />
 		</choice>
 	</complexType>
-	
+
 	<complexType name="textformatType" mixed="true">
 		<annotation>
 			<documentation>
@@ -284,7 +284,7 @@
 			<group ref="rng:textformatGroup" />
 		</choice>
 	</complexType>
-	
+
 	<complexType name="textcodeType">
 		<simpleContent>
 			<extension base="string">
@@ -292,7 +292,7 @@
 			</extension>
 		</simpleContent>
 	</complexType>
-	
+
 	<complexType name="listType">
 		<annotation>
 			<documentation>
@@ -303,7 +303,7 @@
 			<element ref="rng:li" />
 		</choice>
 	</complexType>
-	
+
 	<complexType name="listitemType" mixed="true">
 		<annotation>
 			<documentation>
@@ -369,7 +369,7 @@
 			<element ref="rng:import" />
 		</choice>
 	</group>
-	
+
 	<group name="regarrayGroup">
 		<choice>
 			<element ref="rng:reg64" />
@@ -378,14 +378,14 @@
 			<element ref="rng:stripe" />
 		</choice>
 	</group>
-	
+
 	<group name="docGroup">
 		<choice>
 			<element ref="rng:brief" />
 			<element ref="rng:doc" />
 		</choice>
 	</group>
-	
+
 	<group name="textformatGroup">
 		<choice>
 			<element ref="rng:b" />
@@ -393,7 +393,7 @@
 			<element ref="rng:u" />
 		</choice>
 	</group>
-	
+
 	<group name="listGroup">
 		<choice>
 			<element ref="rng:ul" />
