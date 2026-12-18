@@ -1272,8 +1272,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                 'vm_compressor=4 '
                 'sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 sm8750-gpu=2 sm8750-gpu-user-vm=1 '
-                # Use hybrid with agx-nmv2=<names> for scoped tests. Native alone selects all.
-                'native-gpu-backend=turnip '
+                # Native is the default; selecting the turnip backend rolls back.
+                'native-gpu-backend=native '
+                'exec-env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run

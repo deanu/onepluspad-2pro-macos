@@ -65,10 +65,13 @@ def main():
             print("FAIL selector case", rc, CASES[rc-1] if 0 < rc <= len(CASES) else "")
             return 1
     build = (ROOT / "tools/build").read_text()
-    if "native-gpu-backend=turnip" not in build:
-        print("FAIL  tools/build does not pin native-gpu-backend=turnip")
+    if "native-gpu-backend=native" not in build or "native-gpu-backend=turnip" in build:
+        print("FAIL  tools/build does not pin native-gpu-backend=native")
         return 1
-    print("PASS  tools/build pins the turnip default")
+    if "exec-env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1" not in build:
+        print("FAIL  tools/build does not set WindowServer sysmem")
+        return 1
+    print("PASS  tools/build pins the native default")
 
     # Both tokens must survive the head/tail split so the legacy
     # kern.bootargs fallback can read them.
@@ -76,14 +79,14 @@ def main():
         "boot_build_kc", ROOT / "tools/boot-build-kc.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    line = ("-v sheng-smp=1 native-gpu-backend=turnip agx-nmv2=nmm5 sm8750-gpu=2 "
+    line = ("-v sheng-smp=1 native-gpu-backend=native agx-nmv2=nmm5 sm8750-gpu=2 "
             "rootauth=0 sm8750-usb=2 sm8750-wifi=8 sm8750-rotate=3 sm8750-bt=1 "
             "offline-apfs-load=1 native-ufs-root=1 union-hide-lower=1 "
             "sm8750-usb-shell=1 data-persist=2 " + "sm8750-gpu-trace=1 k27-deny-exec=/a,/b,/c " * 30)
     head, tail = mod.split_boot_args(line)
     head = head.decode() if isinstance(head, bytes) else (head or "")
     tail = tail.decode() if isinstance(tail, bytes) else (tail or "")
-    for token in ("native-gpu-backend=turnip", "agx-nmv2=nmm5"):
+    for token in ("native-gpu-backend=native", "agx-nmv2=nmm5"):
         if token not in head:
             print(f"FAIL  {token} did not stay in the CommandLine head")
             return 1
