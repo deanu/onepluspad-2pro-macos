@@ -2815,7 +2815,7 @@ bool gFastNext;               // the next pass is a fast one (restartWait decide
 ScanEntry gLastNet;           // the network of the last open port (a copy of the join's choice; its name is never logged)
 bool gLastNetValid;
 Ce gCe;
-HttRx gHtt;                         // the receive rings and their buffers (P23), out of the same window
+HttRx *gHtt;                        // the receive rings and their buffers (P23), out of the same window
 bool gHttPlanned;
 Dp gDp;                             // level 8: the data path's rings (WifiDp.h), out of the same window
 bool gDpPlanned;
@@ -2931,7 +2931,7 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
 void level8Program(const char *where)
 {
   const uint32_t before = gArena.used;
-  gDpPlanned = dpPlan(gDp, gArena, &gHtt);
+  gDpPlanned = dpPlan(gDp, gArena, gHtt);
   gSyncNotes = 1;
   note("level 8: the data path's rings %s %s (%u bytes of the window; %u of %u used); programming blocks 0-%u, each line "
        "printed at once and %u ms before the block's first access",
@@ -3051,13 +3051,13 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   }
   gHttPlanned = false;
   if (wantRx) {
-    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
-    if (gHttPlanned) httFill(gHtt);
+    gHttPlanned = httPlan(*gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
+    if (gHttPlanned) httFill(*gHtt);
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
          gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
          kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios,
-         kRxMonStatusEntries - 1, gHtt.rbm == kRxBufRbmSw1 ? "software ring 1" : "the firmware's own manager");
+         kRxMonStatusEntries - 1, gHtt->rbm == kRxBufRbmSw1 ? "software ring 1" : "the firmware's own manager");
   }
   // Level 8: the data path's rings (WifiDp.h). By default they are planned and programmed at level 7's start (level8Begin),
   // once level 6 has run exactly as on boot 10b; sm8750-wifi-l8 bit 5 programs them here, before the copy engine, which is
@@ -3078,7 +3078,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.regWaitMs = gArgs.l6regwait;
   options.paceMs = gArgs.l6pace;
   options.holdMs = gArgs.l6hold;
-  options.htt = gHttPlanned ? &gHtt : nullptr;
+  options.htt = gHttPlanned ? gHtt : nullptr;
   // Level 7 joins on this level's virtual device: the ladder keeps it after the last scan and hands its transport over. A
   // join profile already set that names the station's address gives the device that address (en1 takes the same).
   options.handOff = gArgs.level >= 7 && !(gArgs.l6pre & kPreNoScan);
@@ -3225,10 +3225,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
          "rings announced %u of %u; refill: %u buffer(s) given, the firmware's tail at %u; status buffers given back %u; error "
          "entries %u; radio buffer rings filled to %u and %u",
          gLink.httRefused ? "refused" : gLink.httEndpoint > 0 ? "connected" : "not connected",
-         gHtt.versionSeen ? "" : "not answered, ", gHtt.versionMajor, gHtt.versionMinor, gLink.httMessages, gHtt.t2hMessages,
-         gHtt.t2hTypes[0], gHtt.t2hTypes[1], gHtt.t2hTypes[2], gHtt.t2hTypes[3], gHtt.peerMaps, gHtt.announced, kHttRings,
-         gHtt.refillPosted, gHtt.refillTaken, gHtt.statusRecycled, gHtt.errorsSeen, gHtt.macBufFilled[0],
-         gHtt.macBufFilled[1]);
+         gHtt->versionSeen ? "" : "not answered, ", gHtt->versionMajor, gHtt->versionMinor, gLink.httMessages, gHtt->t2hMessages,
+         gHtt->t2hTypes[0], gHtt->t2hTypes[1], gHtt->t2hTypes[2], gHtt->t2hTypes[3], gHtt->peerMaps, gHtt->announced, kHttRings,
+         gHtt->refillPosted, gHtt->refillTaken, gHtt->statusRecycled, gHtt->errorsSeen, gHtt->macBufFilled[0],
+         gHtt->macBufFilled[1]);
   for (uint32_t r = 0; r < 2; ++r) {
     const ScanRound &round = gLink.rounds[r];
     if (!round.ran) continue;
@@ -5215,7 +5215,7 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
            s.tx_data_tqm_ok, s.tx_data_tqm_err, gAwdlBridge->txDataRetries, s.tx_data_fw_rel, s.last_tx_data_reason,
            s.teardowns, unsigned(gAwdlBridge->rxFilterMask),
            gDp.st.relBySource[kDpRelSrcRxdma], gDp.st.relBySource[kDpRelSrcReo],
-           gHttPlanned ? gHtt.errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
+           gHttPlanned ? gHtt->errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
            gDp.st.errDstBufRecycled, gDp.st.errDstCoalesced, gDp.st.errDstCoalesceDrop, gDp.st.lastErrDstPush,
            gDp.st.lastErrDstCode, gDp.st.lastErrDstDecap, gDp.st.lastErrDstLen, gDp.st.lastErrDstInfo13,
            gDp.st.lastErrDstFc, gDp.st.excLinksReturned, gDp.st.excLinkReturnFull);
@@ -5233,7 +5233,7 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
     note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
   }
   const AwdlBridgeIo io = awdlBridgeIo();
-  gAwdlBridge->step(io, now, nowUs(), gHttPlanned ? &gHtt : nullptr);
+  gAwdlBridge->step(io, now, nowUs(), gHttPlanned ? gHtt : nullptr);
   awdlPublishProperty(owner, now, false);
 }
 
@@ -5824,7 +5824,7 @@ void level8Status(uint64_t now, const char *why)
   note("level 8 %s: posted again %u (%u no room); released %u (%u delivered: no queue; %u posted again, %u not ours); "
        "exceptions %u (push %u, error %u); refill tail %u",
        why, st.rxRecycled, st.rxRecycleFull, st.relEntries, st.relDelivered, st.relRecycled, st.relOther, st.excEntries,
-       st.lastPushReason, st.lastErrorCode, gHtt.refillTaken);
+       st.lastPushReason, st.lastErrorCode, gHtt->refillTaken);
   note("level 8 %s: Sm8750WifiRxRecycleV1 exceptions %u: link descriptors %u (returned %u, full %u, foreign %u), "
        "buffers posted again %u, not ours %u",
        why, st.excEntries, st.excLinks, st.excLinksReturned, st.excLinkReturnFull, st.excLinkForeign, st.excBufRecycled,
@@ -5862,9 +5862,9 @@ void level8Pointers(uint64_t now, const char *why)
        why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), at(gDp.reo), gDp.reo.ours, at(gDp.reoExc),
        gDp.reoExc.ours, at(gDp.rel3), gDp.rel3.ours, at(gDp.txComp), gDp.txComp.ours, at(gDp.tcl), gDp.tcl.ours);
   note("level 8 rings %s: refill head %u tail %u; radio rings head %u, %u; errors head %u tail %u; status tails %u, %u",
-       why, hat(gHtt.ring[kHttRefill], true), hat(gHtt.ring[kHttRefill], false), hat(gHtt.ring[kHttMacBuf0], true),
-       hat(gHtt.ring[kHttMacBuf1], true), hat(gHtt.ring[kHttErrDst], true), hat(gHtt.ring[kHttErrDst], false),
-       hat(gHtt.ring[kHttStatus0], false), hat(gHtt.ring[kHttStatus1], false));
+       why, hat(gHtt->ring[kHttRefill], true), hat(gHtt->ring[kHttRefill], false), hat(gHtt->ring[kHttMacBuf0], true),
+       hat(gHtt->ring[kHttMacBuf1], true), hat(gHtt->ring[kHttErrDst], true), hat(gHtt->ring[kHttErrDst], false),
+       hat(gHtt->ring[kHttStatus0], false), hat(gHtt->ring[kHttStatus1], false));
 }
 
 // Before the join: the receive ring selection for both radio buffer rings (the TLVs where WifiHw.h has them, data frames to
@@ -6096,7 +6096,7 @@ void level8Follow(uint64_t now)
   }
   if (up && !gL8.txUp) {
     gL8.txUp = true;
-    const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
+    const HttPeerMap *peer = httPeerMapOf(*gHtt, gLink.options.vdevId, gSta.bssid);
     if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
     if (staEnterpriseActive(gSta) && !gSta.authorized) {
       if (gProfileLock) {
@@ -7166,7 +7166,7 @@ __attribute__((noinline)) void ladderReset()
   gQrtrUnrouted = 0;
   gWlfwInstance = kWlfwInstanceWord;
   renew(gCe);
-  renew(gHtt);
+  renew(*gHtt);
   gHttPlanned = false;
   renew(gDp);
   gDpPlanned = false;
@@ -7390,7 +7390,7 @@ int level7(IOService *owner)
   env.svc11ax = gLink.caps.he;
   env.fwVhtCaps = gLink.caps.heRadio.vht5 ? gLink.caps.heRadio.vht5 : gLink.caps.vhtCaps;
   env.chanList = &gLink.chanList;
-  env.htt = (gHttPlanned && gLink.httEndpoint > 0) ? &gHtt : nullptr;
+  env.htt = (gHttPlanned && gLink.httEndpoint > 0) ? gHtt : nullptr;
   for (unsigned i = 0; i < kAssocFrameBuffers; ++i) env.frame[i] = gStaFrames[i];
   env.reoq = gStaReoq;
   o.maxCandidates = gArgs.l7cands;
@@ -7788,8 +7788,8 @@ int level7(IOService *owner)
   if (gHttPlanned)
     note("level 7: the data interface: %u peer map(s), %u unmap(s), %u message(s) in; refill: the firmware's tail at %u; radio "
          "buffer rings filled to %u and %u; status buffers given back %u, error entries %u",
-         gHtt.peerMaps, gHtt.peerUnmaps, gHtt.t2hMessages, gHtt.refillTaken, gHtt.macBufFilled[0], gHtt.macBufFilled[1],
-         gHtt.statusRecycled, gHtt.errorsSeen);
+         gHtt->peerMaps, gHtt->peerUnmaps, gHtt->t2hMessages, gHtt->refillTaken, gHtt->macBufFilled[0], gHtt->macBufFilled[1],
+         gHtt->statusRecycled, gHtt->errorsSeen);
   if (gArgs.level >= 8) {
     const bool radioStopRequested =
         stoppedOnRequest || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0 || gUserControl.radioStop();
@@ -7952,8 +7952,18 @@ bool Sm8750Wifi::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   firmwareLock = IOLockAlloc();
   if (!firmwareLock) return false;
+  // The k27 collection places each native kext's __DATA in one contiguous gap, and the GPU kext already takes the
+  // largest one. Keep the receive state off the static image: allocate it once, zeroed, for the driver's lifetime.
+  gHtt = static_cast<HttRx *>(IOMallocZeroData(sizeof(HttRx)));
+  if (!gHtt) {
+    IOLockFree(firmwareLock);
+    firmwareLock = nullptr;
+    return false;
+  }
   if (!gParkLock) gParkLock = IOLockAlloc();
   if (!gParkLock) {
+    IOFreeData(gHtt, sizeof(HttRx));
+    gHtt = nullptr;
     IOLockFree(firmwareLock);
     firmwareLock = nullptr;
     return false;

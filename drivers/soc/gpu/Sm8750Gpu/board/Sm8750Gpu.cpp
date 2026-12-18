@@ -66,6 +66,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
 #include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.sm8750_gpu_pt
 #include "DisplayHold.h"
+#include "../native-metal/BackendSelector.h"
 #include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
@@ -118,6 +119,40 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return value;
 }
 
+namespace {
+bool gpuBackendWantsNative(const char *process)
+{
+  char mode[32] = {};
+  char names[256] = {};
+  const bool selected = PE_parse_boot_arg_str("native-gpu-backend", mode, sizeof mode);
+  const bool listed = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names);
+  return selected && sm8750SelectNative(mode, listed ? names : nullptr, process);
+}
+
+// Only MetalPluginName / MetalPluginClassName change; every other property is passed
+// through untouched so the plugin contract beyond the class name is unchanged.
+OSObject *backendProperty(const char *key, OSObject *value)
+{
+  if (!key || !value) return value;
+  const bool isPluginName = !strcmp(key, "MetalPluginName");
+  const bool isPluginClass = !strcmp(key, "MetalPluginClassName");
+  if (!isPluginName && !isPluginClass) return value;
+  const OSString *string = OSDynamicCast(OSString, value);
+  if (!string) return value;
+
+  char process[32] = {};
+  proc_selfname(process, sizeof process);
+  if (!gpuBackendWantsNative(process)) return value;
+
+  const char *replacement = isPluginName ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
+  if (!strcmp(string->getCStringNoCopy(), replacement)) return value;
+  OSString *plugin = OSString::withCString(replacement);
+  if (!plugin) return value;
+  value->release();  // The caller receives the retained replacement instead.
+  return plugin;
+}
+}  // namespace
+
 const char *stageName(unsigned stage)
 {
   static const char *const names[] = {"S0 inputs", "S1 power", "S2 secure CX", "S3 SMMU", "S4 firmware memory", "S5 GMU/HFI",
@@ -125,6 +160,13 @@ const char *stageName(unsigned stage)
   return stage < sizeof names / sizeof names[0] ? names[stage] : stage == A830SRunning ? "running" : "?";
 }
 }  // namespace
+
+// Match the plugin decision at open time. This is a wire-format choice only;
+// the caller's name never grants privileges.
+extern "C" bool sm8750_a830_native_client(const char *process)
+{
+  return gpuBackendWantsNative(process);
+}
 
 extern "C" void sm8750_a830_note(const char *format, ...)
 {
@@ -1263,6 +1305,14 @@ bool gpuMemPagedArg()
   if (!PE_parse_boot_argn("sm8750-gpu-mem", value, sizeof value - 1)) return false;
   return !strncmp(value, "paged", sizeof value);
 }
+// Route 3 (stage 1.4, adreno830/NativeAdrenoVm.h): sm8750-gpu-maint=scoped lets a submit that carries a COMPLETE method 19 manifest
+// maintain only the ranges it lists; anything else (the default) keeps the whole-list per-submission pass.
+bool gpuMaintScopedArg()
+{
+  char value[16] = {};
+  if (!PE_parse_boot_arg_str("sm8750-gpu-maint", value, sizeof value)) return false;
+  return !strncmp(value, "scoped", sizeof value);
+}
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -1899,6 +1949,7 @@ IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
                    capMib ? capMib : sm8750_a830_paged_cap_default(max_mem), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("sm8750-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("sm8750-gpu-pt-audit", 0), __ATOMIC_RELEASE);
+  __atomic_store_n(&native_adreno_vm_scoped, gpuMaintScopedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
     uint32_t workers = bootArg("sm8750-gpu-wire-workers", 0);
     if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;
@@ -2205,15 +2256,19 @@ static OSObject *notePropertyRead(const char *key, OSObject *value)
 
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const OSString *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
-  return notePropertyRead(key, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key, backendProperty(key, IORegistryEntry::copyProperty(key)));
 }
