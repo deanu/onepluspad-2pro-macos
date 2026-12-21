@@ -1190,6 +1190,9 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
                 'vm_compressor=4 '
                 'sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 sm8750-gpu=2 sm8750-gpu-user-vm=1 '
+                # NativeMetal is the default with scoped maintenance; --boot-arg native-gpu-backend=turnip
+                # (or runtime sysctl machdep.sm8750_gpu_backend=turnip) rolls back without code edits.
+                'native-gpu-backend=native sm8750-gpu-maint=scoped '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
         # its built-in software command dispatcher instead of waiting for AppleSEPManager, so LocalAuthentication can
@@ -1388,8 +1391,14 @@ def turnip_sources(output, inputs):
     abi = directory / 'abi'
     shutil.rmtree(abi, ignore_errors=True)
     abi.mkdir()
-    versioned = abi / 'NativeAdrenoABI.v2.h'
-    shutil.copyfile(REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h', versioned)
+    gpu = REPO / 'drivers/soc/gpu/Sm8750Gpu'
+    header = (gpu / 'adreno830/NativeAdrenoABI.h').read_text()
+    extension = '#include "../native-metal/NativeMetalABI.h"'
+    if header.count(extension) != 1:
+        raise ValueError('Unexpected NativeMetal ABI include')
+    # Turnip hashes only the headers directly inside abi/.
+    (abi / 'NativeAdrenoABI.v2.h').write_text(header.replace(extension, '#include "NativeMetalABI.h"'))
+    shutil.copyfile(gpu / 'native-metal/NativeMetalABI.h', abi / 'NativeMetalABI.h')
     (abi / 'NativeAdrenoABI.h').write_text('#include "NativeAdrenoABI.v2.h"\n')
     print(mesa)
 
@@ -1453,6 +1462,7 @@ def graphics_versions(builtin_pack=None, *, image=''):
     panel_active = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']['active']
     turnip = hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode())
     update(turnip, [REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',
+                    REPO / 'drivers/soc/gpu/Sm8750Gpu/native-metal/NativeMetalABI.h',
                     REPO / 'tools/build-support/turnip.py', REPO / 'tools/build-support/macho-weak-self-binds.py'])
     turnip.update((REPO / 'tools/build-support/Dockerfile').read_bytes())
     turnip.update(PIN['mesa']['commit'].encode() + b'\0' + image.encode())

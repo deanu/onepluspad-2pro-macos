@@ -66,6 +66,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
 #include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.sm8750_gpu_pt
 #include "DisplayHold.h"
+#include "../native-metal/BackendSelector.h"
 #include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
@@ -118,6 +119,122 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return value;
 }
 
+namespace {
+IOLock *gBackendLock = nullptr;
+bool gBackendInitialized = false;
+char gBackendMode[16] = "turnip";
+char gBackendNames[256] = {};
+bool gBackendHasNames = false;
+
+void initGpuBackendStateLocked()
+{
+  if (gBackendInitialized) return;
+  char mode[32] = {};
+  char names[256] = {};
+  const bool selected = PE_parse_boot_arg_str("native-gpu-backend", mode, sizeof mode);
+  const bool listed = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names);
+  if (selected && (!strcmp(mode, "native") || !strcmp(mode, "hybrid") || !strcmp(mode, "turnip"))) {
+    strlcpy(gBackendMode, mode, sizeof gBackendMode);
+  } else {
+    strlcpy(gBackendMode, "turnip", sizeof gBackendMode);
+  }
+  if (listed) {
+    strlcpy(gBackendNames, names, sizeof gBackendNames);
+    gBackendHasNames = true;
+  } else {
+    gBackendNames[0] = '\0';
+    gBackendHasNames = false;
+  }
+  gBackendInitialized = true;
+}
+
+void initGpuBackendState()
+{
+  if (!gBackendLock) gBackendLock = IOLockAlloc();
+  if (gBackendLock) IOLockLock(gBackendLock);
+  initGpuBackendStateLocked();
+  if (gBackendLock) IOLockUnlock(gBackendLock);
+}
+
+bool gpuBackendWantsNative(const char *process)
+{
+  if (!gBackendLock) {
+    char mode[32] = {};
+    char names[256] = {};
+    const bool selected = PE_parse_boot_arg_str("native-gpu-backend", mode, sizeof mode);
+    const bool listed = PE_parse_boot_arg_str("agx-nmv2", names, sizeof names);
+    return selected && sm8750SelectNative(mode, listed ? names : nullptr, process);
+  }
+  IOLockLock(gBackendLock);
+  initGpuBackendStateLocked();
+  const bool result = sm8750SelectNative(gBackendMode, gBackendHasNames ? gBackendNames : nullptr, process);
+  IOLockUnlock(gBackendLock);
+  return result;
+}
+
+int sysctlGpuBackend(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char current[280] = {};
+  if (gBackendLock) IOLockLock(gBackendLock);
+  initGpuBackendStateLocked();
+  sm8750FormatBackendSpec(gBackendMode, gBackendNames, gBackendHasNames, current, sizeof current);
+  if (gBackendLock) IOLockUnlock(gBackendLock);
+
+  char buf[280] = {};
+  strlcpy(buf, current, sizeof buf);
+  const int err = sysctl_handle_string(nullptr, buf, sizeof buf, req);
+  if (err || !req->newptr) return err;
+
+  char newMode[16] = {};
+  char newNames[256] = {};
+  bool newHasNames = false;
+  if (!sm8750ParseBackendSpec(buf, newMode, sizeof newMode, newNames, sizeof newNames, &newHasNames)) {
+    return EINVAL;
+  }
+  if (gBackendLock) IOLockLock(gBackendLock);
+  strlcpy(gBackendMode, newMode, sizeof gBackendMode);
+  strlcpy(gBackendNames, newNames, sizeof gBackendNames);
+  gBackendHasNames = newHasNames;
+  gBackendInitialized = true;
+  if (gBackendLock) IOLockUnlock(gBackendLock);
+  IOLog("Sm8750Gpu: runtime Metal backend switched to '%s' (applies to newly launched clients)\n", buf);
+  return 0;
+}
+
+void registerGpuBackendSysctl()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "sm8750_gpu_backend"; oid.oid_handler = sysctlGpuBackend; oid.oid_fmt = "A";
+  oid.oid_descr = "Active Metal plugin backend for new clients: native | turnip | hybrid:<proc1,proc2>";
+  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
+}
+
+// Only MetalPluginName / MetalPluginClassName change; every other property is passed
+// through untouched so the plugin contract beyond the class name is unchanged.
+OSObject *backendProperty(const char *key, OSObject *value)
+{
+  if (!key || !value) return value;
+  const bool isPluginName = !strcmp(key, "MetalPluginName");
+  const bool isPluginClass = !strcmp(key, "MetalPluginClassName");
+  if (!isPluginName && !isPluginClass) return value;
+  const OSString *string = OSDynamicCast(OSString, value);
+  if (!string) return value;
+
+  char process[32] = {};
+  proc_selfname(process, sizeof process);
+  if (!gpuBackendWantsNative(process)) return value;
+
+  const char *replacement = isPluginName ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
+  if (!strcmp(string->getCStringNoCopy(), replacement)) return value;
+  OSString *plugin = OSString::withCString(replacement);
+  if (!plugin) return value;
+  value->release();  // The caller receives the retained replacement instead.
+  return plugin;
+}
+}  // namespace
+
 const char *stageName(unsigned stage)
 {
   static const char *const names[] = {"S0 inputs", "S1 power", "S2 secure CX", "S3 SMMU", "S4 firmware memory", "S5 GMU/HFI",
@@ -125,6 +242,13 @@ const char *stageName(unsigned stage)
   return stage < sizeof names / sizeof names[0] ? names[stage] : stage == A830SRunning ? "running" : "?";
 }
 }  // namespace
+
+// Match the plugin decision at open time. This is a wire-format choice only;
+// the caller's name never grants privileges.
+extern "C" bool sm8750_a830_native_client(const char *process)
+{
+  return gpuBackendWantsNative(process);
+}
 
 extern "C" void sm8750_a830_note(const char *format, ...)
 {
@@ -1263,6 +1387,14 @@ bool gpuMemPagedArg()
   if (!PE_parse_boot_argn("sm8750-gpu-mem", value, sizeof value - 1)) return false;
   return !strncmp(value, "paged", sizeof value);
 }
+// Route 3 (stage 1.4, adreno830/NativeAdrenoVm.h): sm8750-gpu-maint=scoped lets a submit that carries a COMPLETE method 19 manifest
+// maintain only the ranges it lists; anything else (the default) keeps the whole-list per-submission pass.
+bool gpuMaintScopedArg()
+{
+  char value[16] = {};
+  if (!PE_parse_boot_arg_str("sm8750-gpu-maint", value, sizeof value)) return false;
+  return !strncmp(value, "scoped", sizeof value);
+}
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -1891,6 +2023,7 @@ OSDefineMetaClassAndStructors(Sm8750Gpu, IOService)
 IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
 {
   gLevel = bootArg("sm8750-gpu", 0);
+  initGpuBackendState();
   NativeAdrenoMemory::setUnmappedUser(bootArg("sm8750-gpu-user-vm", 0) == 1);
   // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
   __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1899,6 +2032,7 @@ IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
                    capMib ? capMib : sm8750_a830_paged_cap_default(max_mem), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("sm8750-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("sm8750-gpu-pt-audit", 0), __ATOMIC_RELEASE);
+  __atomic_store_n(&native_adreno_vm_scoped, gpuMaintScopedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
     uint32_t workers = bootArg("sm8750-gpu-wire-workers", 0);
     if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;
@@ -1992,6 +2126,7 @@ bool Sm8750Gpu::start(IOService *provider)
   gCeilingLock = IOLockAlloc();
   registerGpuControls();
   registerGpuDeadlineBoost();
+  registerGpuBackendSysctl();
   setProperty("sm8750-gpu-ceiling-clients", sm8750gpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
   suspendConfigure(gLevel);
   if (gSuspendConfig.enabled) {
@@ -2205,15 +2340,19 @@ static OSObject *notePropertyRead(const char *key, OSObject *value)
 
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const OSString *key) const
 {
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr,
+                          backendProperty(key ? key->getCStringNoCopy() : nullptr,
+                                          IORegistryEntry::copyProperty(key)));
 }
 
 OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
-  return notePropertyRead(key, IORegistryEntry::copyProperty(key));
+  return notePropertyRead(key, backendProperty(key, IORegistryEntry::copyProperty(key)));
 }
