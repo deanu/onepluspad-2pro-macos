@@ -3,6 +3,7 @@
 import base64
 import binascii
 from collections import deque
+import errno
 import glob
 import grp
 import gzip
@@ -141,8 +142,14 @@ class Serial:
             if time.monotonic() >= deadline:
                 raise TimeoutError('Installer USB serial did not appear')
             time.sleep(1)
+        self.path = paths[0]
+        self.serial_id = serial
+        self.sequence = 0
+        self._open()
+
+    def _open(self):
         try:
-            self.fd = os.open(paths[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            self.fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         except PermissionError:
             raise PermissionError(ACCESS_HELP) from None
         tty.setraw(self.fd)
@@ -151,10 +158,41 @@ class Serial:
         termios.tcsetattr(self.fd, termios.TCSANOW, settings)
         self.partial = b''
         self.lines = deque()
-        self.sequence = 0
+
+    def reconnect(self):
+        """The ACM link can drop with EIO (USB re-enumeration). The tablet's PID 1 restarts installer-server
+        on a fresh ttyGS0 session; reopen the port and wait for the server before the caller retries. The ttyACM
+        number can change on re-enumeration, so discover by the tablet's USB serial rather than the old path."""
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.fd = None
+        deadline = time.monotonic() + 60
+        while True:
+            paths = [p for p in installer_ports(self.serial_id) if Path(p).exists()]
+            if not paths and self.path and Path(self.path).exists():
+                paths = [self.path]
+            if len(paths) > 1:
+                paths = [p for p in paths if p == self.path] or paths[:1]
+            if paths:
+                self.path = paths[0]
+                try:
+                    self._open()
+                    # Wait for installer-server to come back on the fresh ttyGS0 session.
+                    return
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise ConnectionError('Installer USB serial did not reconnect')
+            time.sleep(1)
 
     def close(self):
-        os.close(self.fd)
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            finally:
+                self.fd = None
 
     def write(self, data, deadline):
         view = memoryview(data)
@@ -167,8 +205,16 @@ class Serial:
         while not self.lines:
             if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
                 raise TimeoutError('Serial response timed out')
-            chunk = os.read(self.fd, 1 << 20)
+            try:
+                chunk = os.read(self.fd, 1 << 20)
+            except BlockingIOError:
+                continue
             if not chunk:
+                # A nonblocking ACM read can occasionally return empty even though select said readable.
+                # Only treat a persistent empty read as a disconnect.
+                if time.monotonic() + 5 < deadline:
+                    time.sleep(0.05)
+                    continue
                 raise ConnectionError('Installer serial disconnected')
             *complete, self.partial = (self.partial + chunk).split(b'\n')
             self.lines.extend(complete)
@@ -182,27 +228,41 @@ class Serial:
         token = f'I{self.sequence}'
         if not quiet:
             print('SERIAL ' + (label or command), flush=True)
-        deadline = time.monotonic() + timeout
-        self.write((token + ' ' + command + '\n').encode(), deadline)
-        output = bytearray()
-        started = False
-        while True:
-            line = self.line(deadline)
-            if line == f'BEGIN {token}'.encode():
-                started = True
-                continue
-            if not started:
-                continue
-            if data is not None and line == b'READY':
-                self.write(data, deadline)
-                data = None
-                continue
-            if line.startswith(f'END {token} '.encode()):
-                if int(line.split()[-1]):
-                    raise RuntimeError(output.decode(errors='replace'))
-                # Replies are text, but some carry logs, such as the last boot's console, with stray bytes.
-                return output.decode(errors='replace').strip()
-            output += line + b'\n'
+        # The ACM link can drop mid-command (EIO on write, or an empty read when the tablet's PID 1 restarts
+        # installer-server on ttyGS0). Reopen and replay the whole exchange; the server's command language is
+        # idempotent for our uses (inspect, download, upload, mount, copy). Keeping the token means a late reply
+        # from the dead session cannot be mistaken for this one's; a reconnect always starts a fresh server.
+        for attempt in range(4):
+            deadline = time.monotonic() + timeout
+            payload = (token + ' ' + command + '\n').encode()
+            pending = data
+            try:
+                self.write(payload, deadline)
+                output = bytearray()
+                started = False
+                while True:
+                    line = self.line(deadline)
+                    if line == f'BEGIN {token}'.encode():
+                        started = True
+                        continue
+                    if not started:
+                        continue
+                    if pending is not None and line == b'READY':
+                        self.write(pending, deadline)
+                        pending = None
+                        continue
+                    if line.startswith(f'END {token} '.encode()):
+                        if int(line.split()[-1]):
+                            raise RuntimeError(output.decode(errors='replace'))
+                        # Replies are text, but some carry logs, such as the last boot's console, with stray bytes.
+                        return output.decode(errors='replace').strip()
+                    output += line + b'\n'
+            except (ConnectionError, OSError) as error:
+                dropped = isinstance(error, ConnectionError) or getattr(error, 'errno', None) == errno.EIO
+                if not dropped or attempt == 3:
+                    raise
+                print(f'SERIAL connection dropped, reconnecting ({attempt + 1}/3): {error}', flush=True)
+                self.reconnect()
 
     def download(self, remote, local):
         """Copy a tablet file or partition to the host, compressed on the tablet: partitions are mostly
