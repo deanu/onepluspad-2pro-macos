@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+url = "https://github.com/deanu/NativeMetal-A830.git"
+commit = "79a78a9dbb47d3addc20ba3a8b2ee73a45694ce2"
+tree = "f7692d1e62fc968bdbeb3318c55fcb8411de0beb"
+abi = 2
