@@ -379,8 +379,8 @@ IOReturn kMetalPrepare(Adreno830MetalReport *report)
     if(!accelerator)return kIOReturnNoMemory;
     if(!accelerator->init()) {accelerator->release();return kIOReturnError;}
     /* The two keys the original _MTLRegisterDevices reads. No Apple device identity is claimed. */
-    accelerator->setProperty("MetalPluginName","NativeAdrenoMetal");
-    accelerator->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice");
+    accelerator->setProperty("MetalPluginName","NMAdrenoMetal");
+    accelerator->setProperty("MetalPluginClassName","NMAdrenoMetalDevice");
     metalAccelerator=accelerator;
     report->step=4;
     return kIOReturnSuccess;
