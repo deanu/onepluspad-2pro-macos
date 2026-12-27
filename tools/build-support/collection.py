@@ -435,12 +435,23 @@ def main():
         identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
         descriptors = [json.loads(path.read_text()) for path in specs]
         identifiers = {spec['bundle'] for spec in descriptors}
+        nm_plugin = os.environ.get('ERHAI_METAL_PLUGIN_NAME', '').strip()
+        if not nm_plugin and os.environ.get('ERHAI_NATIVE_METAL_BUNDLE', '').strip():
+            nm_plugin = Path(os.environ['ERHAI_NATIVE_METAL_BUNDLE'].strip()).stem
+        nm_class = os.environ.get('ERHAI_METAL_PLUGIN_CLASS', '').strip() or (
+            f'{nm_plugin}Device' if nm_plugin else ''
+        )
         for index, spec in enumerate(descriptors):
             spec['copyright'] = copyrights[spec['bundle']]['copyright']
             spec['version'] = identity['version']()
             for dependency in spec.get('libraries', {}):
                 if dependency in identifiers:
                     spec['libraries'][dependency] = identity['version']()
+            if spec.get('name') == 'Sm8750Gpu' and nm_plugin:
+                agx = spec.get('personalities', {}).get('AGXAccelerator')
+                if agx is not None:
+                    agx['MetalPluginName'] = nm_plugin
+                    agx['MetalPluginClassName'] = nm_class
             if 'objects' in spec:
                 listing = staging / (spec['name'] + '.objects.json')
                 listing.write_text(json.dumps([str(local(path)) for path in json.loads(local(spec['objects']).read_text())]))

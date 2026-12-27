@@ -515,6 +515,12 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
         'desktop_collection': PIN['desktop_collection'],
         'mac17j_segments': PIN['mac17j_segments'],
     }
+    nm_plugin = os.environ.get('ERHAI_METAL_PLUGIN_NAME', '').strip()
+    if not nm_plugin and os.environ.get('ERHAI_NATIVE_METAL_BUNDLE', '').strip():
+        nm_plugin = Path(os.environ['ERHAI_NATIVE_METAL_BUNDLE'].strip()).stem
+    if nm_plugin:
+        nm_class = os.environ.get('ERHAI_METAL_PLUGIN_CLASS', '').strip() or f'{nm_plugin}Device'
+        meta['metal_plugin'] = [nm_plugin, nm_class]
     return product_key(
         meta, REPO / 'tools/build-support/collection.py', REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
         REPO / 'tools/build-support/compact-kc-linkedit.py', *sources(REPO / 'tools/build-support/kc', '*.py'),
@@ -1525,7 +1531,11 @@ def main():
                         help='bundle: compile every component locally from source (default when --prebuilt is omitted)')
     parser.add_argument('--dist', type=Path, help='prebuilt: output directory for prebuilt release archives and manifest')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
+    parser.add_argument('--native-metal-bundle', type=Path,
+                        help='desktop/boot/collection: stage external NativeMetal .bundle alongside TurnipMetal and select it')
     args = parser.parse_args()
+    if args.native_metal_bundle:
+        os.environ['ERHAI_NATIVE_METAL_BUNDLE'] = str(args.native_metal_bundle.resolve())
     if sys.platform != 'linux':
         parser.error(f'tools/build requires an x86_64 Linux host (got {sys.platform})')
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or

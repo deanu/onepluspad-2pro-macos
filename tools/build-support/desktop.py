@@ -203,6 +203,17 @@ def desktop_recipe(output, recipe, work, development=False):
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
+    nm_bundle_env = os.environ.get('ERHAI_NATIVE_METAL_BUNDLE', '').strip()
+    if nm_bundle_env:
+        nm_bundle = Path(nm_bundle_env).resolve()
+        if not nm_bundle.is_dir() or nm_bundle.suffix != '.bundle':
+            raise ValueError(f'ERHAI_NATIVE_METAL_BUNDLE must be a .bundle directory: {nm_bundle}')
+        for src in sorted(path for path in nm_bundle.rglob('*') if path.is_file()):
+            target = Path('System/Library/Extensions') / nm_bundle.name / src.relative_to(nm_bundle)
+            add(src, str(target), mode=src.stat().st_mode & 0o777)
+        publish_marker = nm_bundle.parent / 'NativeAdrenoMetal.publish'
+        if publish_marker.is_file():
+            add(publish_marker, 'System/Library/Extensions/NativeAdrenoMetal.publish', mode=0o644)
     for name in ('adreno-firmware', 'erhai-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
