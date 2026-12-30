@@ -1102,8 +1102,9 @@ int openPair(Image &dtb, Image &main, const char *stem, const char *source, char
 struct CdspOwner {
     Image dtb, main;
     QcomSmemPartition part;
-    bool enabled, loadState;
+    bool enabled, loadState, auxActive;
     uint32_t votes[3];
+    bool preserve[3];
     unsigned held;
     template<class Done> void wait(uint32_t ms, Done done) {waitUntil(ms, done);}
     bool sleeping() {return __atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) == ComputeStopping;}
@@ -1133,11 +1134,10 @@ struct CdspOwner {
         auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
         if (!db) return false;
         bool ok = readCmdDb(db);
-        const char *names[] = {"cx.lvl", "mxc.lvl", "nsp.lvl"};
-        for (auto name : names) {
+        for (const auto &rail : Sm8750Cdsp::kProxyRails) {
             QcomRpmhResource resource = {};
             uint32_t level;
-            if (!ok || qcom_cmd_db_find(db, kCmdDbSize, name, &resource) || !resource.address ||
+            if (!ok || qcom_cmd_db_find(db, kCmdDbSize, rail.name, &resource) || !resource.address ||
                 qcom_rpmh_level_index(&resource, UINT32_MAX, &level) || !level) {
                 ok = false;
                 break;
@@ -1146,15 +1146,31 @@ struct CdspOwner {
                 ok = false;
                 break;
             }
-            votes[held++] = resource.address;
+            votes[held] = resource.address;
+            preserve[held] = rail.preserveOnDrop;
+            ++held;
         }
         IOFreeData(db, kCmdDbSize);
         return ok;
     }
+    bool acquireAux() {
+        // Hook for live-DT-verified XO clock and CDSP interconnect proxy votes.
+        // Remains a no-op until board verification confirms exact XO/BCM resources.
+        auxActive = true;
+        return true;
+    }
+    bool dropAux() {
+        auxActive = false;
+        return true;
+    }
     bool drop() {
         bool ok = true;
-        for (unsigned i = held; i; --i)
+        for (unsigned i = held; i; --i) {
+            // Never zero global shared rails (mxc.lvl) on handover or teardown,
+            // protecting concurrent VPU/Camera/Display consumers on DRV-2.
+            if (preserve[i-1]) continue;
             if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, votes[i-1], 0)) ok = false;
+        }
         if (ok) held = 0;
         return ok;
     }
@@ -1221,6 +1237,7 @@ struct CdspSession {
     CdspOwner owner;
 };
 CdspSession *gCompute;
+uint32_t gComputeDemand;
 void serviceCompute() {
     if (!gCompute) return;
     auto &edge = gCompute->edge;
@@ -1232,9 +1249,15 @@ void serviceCompute() {
 }
 void startCompute() {
     unsigned request = 0;
-    if (!PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) || request != 1) return;
+    if (!PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) ||
+        (request != Sm8750Cdsp::BringupBootTime && request != Sm8750Cdsp::BringupOnDemand)) return;
+    const bool demanded = __atomic_load_n(&gComputeDemand, __ATOMIC_ACQUIRE) != 0;
     if (!ERHAI_CDSP_VERIFIED) {
         say("CDSP blocked: unverified live DT, power ownership and modem");
+        return;
+    }
+    if (!Sm8750Cdsp::shouldStart(static_cast<Sm8750Cdsp::BringupMode>(request), demanded, ERHAI_CDSP_VERIFIED)) {
+        say("CDSP deferred: on-demand mode awaiting FastRPC client");
         return;
     }
     if (gCompute) {
@@ -1746,6 +1769,16 @@ extern "C" bool sm8750_cdsp_power(bool on) {
         return true;
     }
     return false;
+}
+
+extern "C" bool sm8750_cdsp_request_on_demand(void) {
+    if (!ERHAI_CDSP_VERIFIED) return false;
+    __atomic_store_n(&gComputeDemand, 1u, __ATOMIC_RELEASE);
+    if (computeTransition(ComputeAsleep, ComputeRequested) ||
+        computeTransition(ComputeActive, ComputeRequested)) {
+        wake(kEvCdspPower);
+    }
+    return true;
 }
 
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}

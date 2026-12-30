@@ -11,8 +11,11 @@ struct Fixture {
     Firmware dtb{}, main{};
     Edge edge{};
     unsigned calls = 0, starts = 0, fail = 0, drops = 0, stops = 0, closes = 0;
+    unsigned auxAcquires = 0, auxDrops = 0;
+    unsigned cxZeroed = 0, mxcZeroed = 0, nspZeroed = 0;
+    unsigned heldRails = 0;
     unsigned order[2]{};
-    bool shutdownOk = true, availableNow = true;
+    bool shutdownOk = true, availableNow = true, failAux = false, dropAuxOk = true;
     uint32_t out[QCOM_SMP2P_ITEM_BYTES/4]{}, in[QCOM_SMP2P_ITEM_BYTES/4]{};
     QcomSmp2p peer{};
     QcomGlink remote{};
@@ -41,10 +44,27 @@ struct Fixture {
     }
     bool available() {++calls; return availableNow;}
     bool open() {++calls; return true;}
-    bool acquire() {++calls; return true;}
+    bool acquire() {
+        ++calls;
+        heldRails = 3;
+        return true;
+    }
+    bool acquireAux() {++auxAcquires; return !failAux;}
+    bool dropAux() {++auxDrops; return dropAuxOk;}
     void mask() {++calls;}
     void close() {++closes;}
-    bool drop() {++drops; return true;}
+    bool drop() {
+        ++drops;
+        for (unsigned i = heldRails; i; --i) {
+            const auto &rail = Edge::kProxyRails[i - 1];
+            if (rail.preserveOnDrop) continue;
+            if (std::strcmp(rail.name, "cx.lvl") == 0) ++cxZeroed;
+            else if (std::strcmp(rail.name, "mxc.lvl") == 0) ++mxcZeroed;
+            else if (std::strcmp(rail.name, "nsp.lvl") == 0) ++nspZeroed;
+        }
+        heldRails = 0;
+        return true;
+    }
     bool unload() {++calls; return true;}
     bool start(Firmware &, Edge::Region region, bool &owned) {
         ++starts;
@@ -197,6 +217,34 @@ int main()
         f.bits(6);
         assert(f.edge.state == (end ? Edge::Fault : Edge::Stopped));
         assert(f.edge.send("a",1) == QcomGlinkNotOpen && f.drops == 1);
+        assert(f.auxAcquires == 1 && f.auxDrops == 1);
+        assert(f.cxZeroed == 1 && f.nspZeroed == 1 && f.mxcZeroed == 0);
         assert(f.stops == 2 && f.order[0] == 18 && f.order[1] == 37);
+    }
+    // N0-6 hardening: shared mxc.lvl must never be zeroed on error rollback,
+    // aux XO/interconnect acquisition failure rolls back cleanly, and on-demand
+    // bringup remains gated by both client demand and board verification.
+    {
+        Fixture f;
+        f.failAux = true;
+        assert(!f.edge.boot(f, true) && f.edge.state == Edge::Fault);
+        assert(f.auxAcquires == 1 && f.auxDrops == 1 && f.drops == 1);
+        assert(f.cxZeroed == 1 && f.nspZeroed == 1 && f.mxcZeroed == 0);
+        assert(f.stops == 0 && f.closes == 1);
+    }
+    {
+        Fixture f;
+        f.dropAuxOk = false;
+        f.boot();
+        f.bits(6);
+        assert(f.edge.state == Edge::Quarantined && f.auxDrops == 1 && f.mxcZeroed == 0);
+    }
+    {
+        assert(!Edge::shouldStart(Edge::BringupDisabled, true, true));
+        assert(!Edge::shouldStart(Edge::BringupBootTime, false, false));
+        assert(Edge::shouldStart(Edge::BringupBootTime, false, true));
+        assert(!Edge::shouldStart(Edge::BringupOnDemand, false, true));
+        assert(Edge::shouldStart(Edge::BringupOnDemand, true, true));
+        assert(!Edge::shouldStart(Edge::BringupOnDemand, true, false));
     }
 }

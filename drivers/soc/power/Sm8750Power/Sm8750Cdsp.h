@@ -30,9 +30,28 @@ struct Sm8750Cdsp {
     };
     static constexpr Region dtb() { return {ERHAI_CDSP_DTB_PAS, ERHAI_CDSP_DTB_BASE, ERHAI_CDSP_DTB_SIZE}; }
     static constexpr Region image() { return {ERHAI_CDSP_PAS, ERHAI_CDSP_IMAGE_BASE, ERHAI_CDSP_IMAGE_SIZE}; }
+    struct ProxyRail {
+        const char *name;
+        bool preserveOnDrop;
+    };
+    // Shared global rails such as mxc.lvl (also voted by VPU/Camera/Display on DRV-2)
+    // must never be zeroed on CDSP handover or error teardown (see NOTICE).
+    static constexpr ProxyRail kProxyRails[3] = {
+        {"cx.lvl", false},
+        {"mxc.lvl", true},
+        {"nsp.lvl", false},
+    };
+    static_assert(kProxyRails[1].preserveOnDrop, "mxc.lvl must be preserved on drop");
+    enum BringupMode : uint32_t { BringupDisabled = 0, BringupBootTime = 1, BringupOnDemand = 2 };
+    static constexpr bool shouldStart(BringupMode mode, bool hasClientRequest, bool verified) {
+        if (!verified) return false;
+        if (mode == BringupBootTime) return true;
+        if (mode == BringupOnDemand) return hasClientRequest;
+        return false;
+    }
     enum State { Off, Starting, Waiting, Negotiating, Online, Stopping, Stopped, Fault, Quarantined };
     State state;
-    bool ownDtb, ownImage, proxy, handed;
+    bool ownDtb, ownImage, proxy, auxHeld, handed;
     bool ack, crashed;
     static constexpr uint32_t stopBit = 1u << ERHAI_CDSP_STOP_BIT;
     static constexpr uint32_t ackBit = 1u << ERHAI_CDSP_STOP_ACK_BIT;
@@ -48,6 +67,8 @@ struct Sm8750Cdsp {
         ownImage = false;
         if (ownDtb && !owner.shutdown(dtb().pas)) return;
         ownDtb = false;
+        if (auxHeld && !owner.dropAux()) return;
+        auxHeld = false;
         if (proxy && !owner.drop()) return;
         proxy = false;
         if (!owner.unload()) return;
@@ -56,7 +77,7 @@ struct Sm8750Cdsp {
 
     // A new handshake must not inherit the old channel, ACK or handover.
     bool rearm() {
-        if (state != Stopped || ownDtb || ownImage || proxy) return false;
+        if (state != Stopped || ownDtb || ownImage || proxy || auxHeld) return false;
         state = Off;
         handed = ack = crashed = false;
         channel = nullptr;
@@ -69,8 +90,15 @@ struct Sm8750Cdsp {
         bool ok = owner.open() && dtb().fits(owner.dtb.mdt) && image().fits(owner.main.mdt);
         if (ok) {
             proxy = true;
-            ok = owner.acquire() && owner.prepare(signals) &&
-                 owner.start(owner.dtb, dtb(), ownDtb) && owner.start(owner.main, image(), ownImage);
+            ok = owner.acquire();
+            if (ok) {
+                auxHeld = true;
+                ok = owner.acquireAux();
+            }
+            if (ok) {
+                ok = owner.prepare(signals) &&
+                     owner.start(owner.dtb, dtb(), ownDtb) && owner.start(owner.main, image(), ownImage);
+            }
         }
         if (!ok) stop(owner, true);
         else state = Waiting;
@@ -126,8 +154,10 @@ struct Sm8750Cdsp {
         // fatal wins over coincident ready/handover. Never reconnect across a restart.
         if ((value & 1) || signals.ssr_acked || (!(value & 2) && state != Waiting)) return stop(owner, true);
         if ((value & 4) && !handed) {
+            const bool dropAuxOk = !auxHeld || owner.dropAux();
+            auxHeld = false;
             proxy = false;
-            if (!owner.drop()) {
+            if (!dropAuxOk || !owner.drop()) {
                 stop(owner, true);
                 state = Quarantined;
                 return;
