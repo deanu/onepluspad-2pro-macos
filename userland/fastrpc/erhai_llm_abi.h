@@ -30,6 +30,28 @@ enum {
     ERHAI_QUANT_I8   = 100u, /* raw int8 for direct N2-2 16 MiB comparison */
 };
 
+/* Weight memory layout IDs */
+enum {
+    ERHAI_LAYOUT_PLANAR    = 0u, /* per-row contiguous qs + per-row fp16 d[] */
+    ERHAI_LAYOUT_V128_4ROW = 1u, /* 4-row HVX 128B interleaved super-blocks */
+};
+
+/* Profiling stage indices in erhai_llm_step_stats_t.prof_ticks[] (19.2 MHz ticks) */
+enum {
+    ERHAI_PROF_RMSNORM  = 0u,
+    ERHAI_PROF_QUANT    = 1u,
+    ERHAI_PROF_QKV      = 2u,
+    ERHAI_PROF_ROPE_KV  = 3u,
+    ERHAI_PROF_ATTN     = 4u,
+    ERHAI_PROF_OPROJ    = 5u,
+    ERHAI_PROF_GATE_UP  = 6u,
+    ERHAI_PROF_SWIGLU   = 7u,
+    ERHAI_PROF_DOWN     = 8u,
+    ERHAI_PROF_RESIDUAL = 9u,
+    ERHAI_PROF_SYNC     = 10u,
+    ERHAI_PROF_COUNT    = 11u,
+};
+
 /* Execution phase bitmask for TRANSFORMER_STEP */
 #define ERHAI_LLM_PHASE_ATTN     (1u << 0)
 #define ERHAI_LLM_PHASE_FFN_UP   (1u << 1)
@@ -82,7 +104,8 @@ typedef struct {
     uint32_t n_threads;
     uint32_t use_vtcm;
     uint32_t iters_inside_dsp; /* repeat count inside DSP to amortize RPC */
-    uint32_t reserved[2];
+    uint32_t weight_layout;    /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
+    uint32_t reserved;
 } erhai_llm_gemv_cfg_t;
 
 typedef struct {
@@ -113,7 +136,7 @@ typedef struct {
     uint32_t n_threads;            /* 1..4 */
     uint32_t use_vtcm;             /* 1 = place hot activations in VTCM */
     float    rms_eps;
-    uint32_t reserved0;
+    uint32_t weight_layout;        /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
 
     /* Byte offsets inside attn_weights buffer (in[1]) */
     uint32_t off_wq;
@@ -140,6 +163,7 @@ typedef struct {
     uint32_t threads_used;
     uint32_t vtcm_used_bytes;
     int32_t  status;
+    uint64_t prof_ticks[ERHAI_PROF_COUNT];
 } erhai_llm_step_stats_t;
 
 /* Pure-C IEEE-754 half-precision <-> single-precision helpers (no libm). */
@@ -211,6 +235,10 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
         return (size_t)K;
     }
     return (size_t)K * sizeof(float);
+}
+
+static inline int erhai_llm_can_v128_4row(uint32_t N, uint32_t K) {
+    return ((N & 3u) == 0u) && ((K & 1023u) == 0u) && (N > 0u) && (K > 0u);
 }
 
 #ifdef __cplusplus
