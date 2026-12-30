@@ -5,6 +5,33 @@
 #include "ErhaiCdspBoard.h"
 #include "FastRpcAbi.h"
 
+extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool *handed,
+                                     bool *versionAgreed, bool *channelUp);
+extern "C" bool sm8750_cdsp_request_on_demand(void);
+
+class Sm8750FastRpc : public IOService {
+    OSDeclareDefaultStructors(Sm8750FastRpc);
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        setProperty("IOUserClientClass", "Sm8750FastRpcUserClient");
+        setProperty("CdspVerified", ERHAI_CDSP_VERIFIED ? kOSBooleanTrue : kOSBooleanFalse);
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(Sm8750FastRpc, IOService)
+
+extern "C" void erhai_fastrpc_publish(IOService *provider) {
+    if (!ERHAI_CDSP_VERIFIED || !provider) return;
+    auto *svc = OSTypeAlloc(Sm8750FastRpc);
+    if (!svc) return;
+    if (svc->init() && svc->attach(provider)) {
+        if (!svc->start(provider)) svc->detach(provider);
+    }
+    svc->release();
+}
+
 // IOKit UserClient shell for SM8750 Hexagon CDSP FastRPC.
 // Remains fail-closed while ERHAI_CDSP_VERIFIED is zero so unverified builds
 // never expose live CDSP hardware paths to userspace.
@@ -81,8 +108,20 @@ public:
                 return kIOReturnBadArgument;
             auto *out = static_cast<Sm8750FastRpcDspInfo *>(args->structureOutput);
             bzero(out, sizeof(*out));
+            uint32_t state = 0;
+            uint64_t generation = 0;
+            bool handed = false, versionAgreed = false, channelUp = false;
+            const bool online = sm8750_cdsp_snapshot(&state, &generation, &handed, &versionAgreed, &channelUp);
             out->abiVersion = SM8750_FASTRPC_ABI_VERSION;
+            out->cdspOnline = online ? 1u : 0u;
+            out->computeCb = 2u;
             out->dspArch = SM8750_FASTRPC_DSP_ARCH_V79;
+            out->hvxUnits = 4u;
+            out->hmxAvailable = 1u;
+            out->vtcmBytes = 8u * 1024u * 1024u;
+            out->maxMappings = 64u;
+            out->maxPending = 16u;
+            out->quarantined = (state == 8u) ? 1u : 0u;
             args->structureOutputSize = sizeof(*out);
             return kIOReturnSuccess;
         }

@@ -122,7 +122,7 @@ int main()
 {
     {
         Fixture f;
-        assert(!f.edge.boot(f,ERHAI_CDSP_VERIFIED) && !f.calls && !f.starts);
+        assert(!f.edge.boot(f,false) && !f.calls && !f.starts);
         f.availableNow = false;
         assert(!f.edge.boot(f,true) && f.calls == 1);
         f.availableNow = true;

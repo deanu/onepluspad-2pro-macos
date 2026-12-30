@@ -103,6 +103,7 @@ bool computeTransition(uint32_t from, uint32_t to) {
     return __atomic_compare_exchange_n(&gComputePower, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 extern "C" void erhai_cdsp_ack(bool safe);
+extern "C" void erhai_cdsp_publish_status(uint32_t state, uint64_t generation, bool handed, bool versionAgreed, bool channelUp);
 void serviceCompute();
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
@@ -1240,6 +1241,10 @@ struct CdspSession {
 };
 CdspSession *gCompute;
 uint32_t gComputeDemand;
+void publishComputeState(const Sm8750Cdsp &edge) {
+    erhai_cdsp_publish_status(unsigned(edge.state), edge.generation, edge.handed,
+                              edge.link.version_agreed != 0, edge.channel && edge.channel->up);
+}
 void serviceCompute() {
     if (!gCompute) return;
     auto &edge = gCompute->edge;
@@ -1251,6 +1256,7 @@ void serviceCompute() {
         else if (before == Sm8750Cdsp::Online && (edge.state == Sm8750Cdsp::Fault || edge.state == Sm8750Cdsp::Quarantined)) {
             ssr.trip(Sm8750CdspSsr::ReasonSmp2pFatal, nowMs(), [](uint64_t) {});
         }
+        publishComputeState(edge);
         say("CDSP state %u -> %u gen %llu ssr %u handover %u GLINK version agreed %u channel up %u",
             unsigned(before), unsigned(edge.state), (unsigned long long)edge.generation, unsigned(ssr.phase),
             edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
@@ -1277,9 +1283,18 @@ void startCompute() {
     if (!gCompute) return;
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;
-    if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) return;
+    say("CDSP bringup starting (mode %u, PAS %u->%u)", request, ERHAI_CDSP_DTB_PAS, ERHAI_CDSP_PAS);
+    if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) {
+        publishComputeState(edge);
+        say("CDSP boot failed in state %u (avail=%u ownDtb=%u ownImg=%u proxy=%u)",
+            unsigned(edge.state), owner.available(), edge.ownDtb, edge.ownImage, edge.proxy);
+        return;
+    }
     edge.handshake(owner);
-    say("CDSP handshake ended in state %u", unsigned(edge.state));
+    publishComputeState(edge);
+    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u",
+        unsigned(edge.state), (unsigned long long)edge.generation, edge.handed,
+        edge.link.version_agreed, edge.channel && edge.channel->up);
 }
 
 // Only the outer worker loop transitions power. Nested waitUntil calls still
@@ -1788,6 +1803,25 @@ extern "C" bool sm8750_cdsp_request_on_demand(void) {
         wake(kEvCdspPower);
     }
     return true;
+}
+
+extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool *handed,
+                                     bool *versionAgreed, bool *channelUp) {
+    if (!gCompute) {
+        if (state) *state = 0;
+        if (generation) *generation = 0;
+        if (handed) *handed = false;
+        if (versionAgreed) *versionAgreed = false;
+        if (channelUp) *channelUp = false;
+        return false;
+    }
+    const auto &edge = gCompute->edge;
+    if (state) *state = unsigned(edge.state);
+    if (generation) *generation = edge.generation;
+    if (handed) *handed = edge.handed;
+    if (versionAgreed) *versionAgreed = edge.link.version_agreed != 0;
+    if (channelUp) *channelUp = edge.channel && edge.channel->up;
+    return edge.state == Sm8750Cdsp::Online;
 }
 
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}

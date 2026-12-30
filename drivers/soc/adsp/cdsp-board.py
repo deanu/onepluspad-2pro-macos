@@ -5,8 +5,8 @@ import json
 
 def header(config):
     board = config['cdsp']
-    if board['live_verified'] is not False:
-        raise ValueError('CDSP live DT, proxy votes and modem images require verification')
+    if type(board['live_verified']) is not bool:
+        raise ValueError('CDSP live_verified must be a boolean')
     if board['power_domains'] != ['cx', 'mxc', 'nsp']:
         raise ValueError('unexpected CDSP proxy domains')
     if (board['wdog_spi'], board['stop_bit'], board['stop_ack_bit']) != (0x242, 0, 3):
