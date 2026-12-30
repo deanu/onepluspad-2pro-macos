@@ -295,6 +295,30 @@ size = 6241
 sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
 
 # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
+# Linux-sm8750 v7.2.6 sm8750.dtsi:593-616,5826-5876. The second
+# compatible selects qcom_q6v5_pas.c:1567-1583,1712. Verify against live DT
+# and the stock modem before allowing writes, including global-sync ownership.
+[cdsp]
+live_verified = false
+image = "cdsp"
+dtb = "q6-cdsp-dtb"
+shared = "global-sync"
+pas = 18
+dtb_pas = 37
+power_domains = ["cx", "mxc", "nsp"]
+remote_pid = 5
+smp2p_in = 94
+smp2p_out = 432
+# qcom-ipcc.h:10-12,22. SMEM, mutex and IPCC controller shared with [adsp].
+ipcc_client = 6
+smp2p_signal = 2
+glink_signal = 0
+# qcom_glink_smem.c:34-36,299-306
+glink_desc = 478
+glink_tx = 479
+glink_rx = 480
+channel = "fastrpcglink-apps-dsp"
+
 [adsp]
 image_base = 0x9ee00000
 image_size = 0x05080000
