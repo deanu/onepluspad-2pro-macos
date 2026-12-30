@@ -2222,3 +2222,11 @@ python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-bo
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/fastrpc/tests/user_client.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "fastrpc-userland"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/tests/libcdsprpc_host.c -o "$OUT/t"
+"$OUT/t"
+'''
