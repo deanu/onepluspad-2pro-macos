@@ -1352,7 +1352,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         }
 
         const uint32_t invokeTid = fastrpc::deriveInvokeTid(fClientId, metaSlot);
-        FrpcInvoke msg{fClientId, invokeTid, fPd, in.invoke.handle, in.invoke.sc,
+        FrpcInvoke msg{fClientId, invokeTid, ctx, in.invoke.handle, in.invoke.sc,
                        (static_cast<uint64_t>(fComputeCb) << 32) | metaIova, kPageBytes};
         uint8_t wire[FrpcInvokeBytes]{};
         if (!frpc_encode(wire, sizeof(wire), &msg) || sm8750_cdsp_glink_send(wire, sizeof(wire)) != 0) {

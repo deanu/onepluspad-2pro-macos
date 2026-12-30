@@ -1516,7 +1516,13 @@ void startCompute() {
         // Only an acknowledged shutdown with both PAS owners released may rearm.
         if (!gCompute->edge.rearm()) return;
         bzero(&gCompute->owner, sizeof gCompute->owner);
-    } else gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
+    } else {
+        gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
+        if (gCompute) {
+            gCompute->ssr = Sm8750CdspSsr{};
+            gCompute->policy = Sm8750CdspPowerPolicy{};
+        }
+    }
     if (!gCompute) return;
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;

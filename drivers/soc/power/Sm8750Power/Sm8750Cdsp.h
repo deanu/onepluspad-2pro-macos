@@ -108,6 +108,8 @@ struct Sm8750Cdsp {
         state = Off;
         handed = ack = crashed = false;
         channel = nullptr;
+        signals = {};
+        link = {};
         return true;
     }
 
