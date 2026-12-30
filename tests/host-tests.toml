@@ -2230,3 +2230,13 @@ run = '''
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/tests/libcdsprpc_host.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "fastrpc-npu-smoke"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai-npu-smoke.c -o "$OUT/erhai-npu-smoke"
+"$OUT/erhai-npu-smoke" --mock --all --map-iters 10000 --calc-iters 1000
+"$OUT/erhai-npu-smoke" --mock --info
+! "$OUT/erhai-npu-smoke" --bogus-flag >/dev/null 2>&1 || exit 1
+'''
