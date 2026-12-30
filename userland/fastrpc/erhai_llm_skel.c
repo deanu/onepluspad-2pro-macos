@@ -680,7 +680,7 @@ typedef struct {
     uint32_t       quant_type;
 } erhai_gemv_q_job_t;
 
-/* Fast branchless fp16->fp32 for normal/zero Q4_0/Q8_0 block scales */
+/* Fast branchless fp16->fp32 for scalar tail / non-Hexagon host */
 static inline float erhai_fp16_fast(uint16_t h) {
     uint32_t exp = (uint32_t)(h & 0x7C00u);
     if (__builtin_expect(exp == 0u || exp == 0x7C00u, 0)) {
@@ -692,6 +692,44 @@ static inline float erhai_fp16_fast(uint16_t h) {
     u.u = f;
     return u.f;
 }
+
+#ifdef __hexagon__
+/* IEEE fp32 multiply via native HVX qf32 (works on all HVX v68-v79) */
+static inline HVX_Vector erhai_hvx_vmpy_sf(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+}
+
+/* Bit-exact IEEE-754 fp16->fp32 for 32 zero-extended u32 lanes (normals + +-0) */
+static inline HVX_Vector erhai_hvx_u16w_to_f32(HVX_Vector u) {
+    HVX_Vector v_sign = Q6_Vw_vasl_VwR(Q6_V_vand_VV(u, Q6_V_vsplat_R(0x00008000)), 16);
+    HVX_Vector v_em   = Q6_V_vand_VV(u, Q6_V_vsplat_R(0x00007FFF));
+    HVX_VectorPred qz = Q6_Q_vcmp_eq_VwVw(v_em, Q6_V_vzero());
+    HVX_Vector v_body = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(v_em, Q6_V_vsplat_R(0x0001C000)), 13);
+    return Q6_V_vmux_QVV(qz, v_sign, Q6_V_vor_VV(v_sign, v_body));
+}
+
+/* Convert 64 packed IEEE fp16 values -> 2x32 linear IEEE fp32 vectors */
+static inline void erhai_hvx_fp16_to_f32_pair(HVX_Vector vh,
+                                              HVX_Vector *lo_out,
+                                              HVX_Vector *hi_out) {
+    HVX_VectorPair up = Q6_Wuw_vunpack_Vuh(vh);
+    *lo_out = erhai_hvx_u16w_to_f32(Q6_V_lo_W(up));
+    *hi_out = erhai_hvx_u16w_to_f32(Q6_V_hi_W(up));
+}
+
+/* Reduce 32-lane qf32 HVX accumulator to a single scalar float (once per row) */
+static inline float erhai_hvx_reduce_qf32(HVX_Vector vacc) {
+    /* Vector-domain tree reduction across 32 lanes (5 steps), then 1 scalar read */
+    vacc = Q6_Vqf32_vadd_Vqf32Vqf32(vacc, Q6_V_vror_VR(vacc, 64));
+    vacc = Q6_Vqf32_vadd_Vqf32Vqf32(vacc, Q6_V_vror_VR(vacc, 32));
+    vacc = Q6_Vqf32_vadd_Vqf32Vqf32(vacc, Q6_V_vror_VR(vacc, 16));
+    vacc = Q6_Vqf32_vadd_Vqf32Vqf32(vacc, Q6_V_vror_VR(vacc, 8));
+    vacc = Q6_Vqf32_vadd_Vqf32Vqf32(vacc, Q6_V_vror_VR(vacc, 4));
+    float out[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)out = Q6_Vsf_equals_Vqf32(vacc);
+    return out[0];
+}
+#endif
 
 static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
     erhai_gemv_q_job_t *j = (erhai_gemv_q_job_t *)vctx;
@@ -709,9 +747,9 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
         HVX_Vector v_mask_lo = Q6_V_vsplat_R(0x0F0F0F0F);
         HVX_Vector v_mask_hi = Q6_V_vsplat_R(0xF0F0F0F0);
         HVX_Vector v_eight   = Q6_V_vsplat_R(0x08080808);
-        uint32_t nb8 = nb & ~7u;
+        uint32_t nb64 = nb & ~63u;
+        uint32_t nb8  = nb & ~7u;
         int32_t psum0[32] __attribute__((aligned(128)));
-        int32_t psum1[32] __attribute__((aligned(128)));
 
         uint32_t r = r0;
         for (; r + 2u <= r1; r += 2u) {
@@ -719,8 +757,70 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
             const uint16_t *wd0 = (const uint16_t *)(wqs0 + qs_bytes);
             const uint8_t *wqs1 = j->W + (size_t)(r + 1u) * row_bytes;
             const uint16_t *wd1 = (const uint16_t *)(wqs1 + qs_bytes);
-            float sum0 = 0.0f, sum1 = 0.0f;
+            HVX_Vector vacc0 = Q6_V_vzero();
+            HVX_Vector vacc1 = Q6_V_vzero();
             uint32_t b = 0;
+
+            /* Full HVX-domain 64-block (2048 weights) inner loop: zero scalar stores */
+            for (; b < nb64; b += 64u) {
+                HVX_Vector xs_lo = *(const HVX_Vector *)(j->x_scales + b);
+                HVX_Vector xs_hi = *(const HVX_Vector *)(j->x_scales + b + 32u);
+
+                /* Row 0 & Row 1: convert 64 IEEE fp16 scales -> 2x32 linear fp32 * x_scales */
+                HVX_Vector d0_lo, d0_hi, d1_lo, d1_hi;
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd0 + b), &d0_lo, &d0_hi);
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd1 + b), &d1_lo, &d1_hi);
+                HVX_Vector s0_lo = erhai_hvx_vmpy_sf(d0_lo, xs_lo);
+                HVX_Vector s0_hi = erhai_hvx_vmpy_sf(d0_hi, xs_hi);
+                HVX_Vector s1_lo = erhai_hvx_vmpy_sf(d1_lo, xs_lo);
+                HVX_Vector s1_hi = erhai_hvx_vmpy_sf(d1_hi, xs_hi);
+
+                /* Expand each 32-scale vector into 4x (8 scales repeated x4 lanes) */
+                HVX_Vector vs0_arr[8], vs1_arr[8];
+                {
+                    HVX_VectorPair p0a = Q6_W_vshuff_VVR(s0_lo, s0_lo, -4);
+                    HVX_VectorPair p0b = Q6_W_vshuff_VVR(Q6_V_lo_W(p0a), Q6_V_lo_W(p0a), -4);
+                    HVX_VectorPair p0c = Q6_W_vshuff_VVR(Q6_V_hi_W(p0a), Q6_V_hi_W(p0a), -4);
+                    vs0_arr[0] = Q6_V_lo_W(p0b); vs0_arr[1] = Q6_V_hi_W(p0b);
+                    vs0_arr[2] = Q6_V_lo_W(p0c); vs0_arr[3] = Q6_V_hi_W(p0c);
+                    HVX_VectorPair p0d = Q6_W_vshuff_VVR(s0_hi, s0_hi, -4);
+                    HVX_VectorPair p0e = Q6_W_vshuff_VVR(Q6_V_lo_W(p0d), Q6_V_lo_W(p0d), -4);
+                    HVX_VectorPair p0f = Q6_W_vshuff_VVR(Q6_V_hi_W(p0d), Q6_V_hi_W(p0d), -4);
+                    vs0_arr[4] = Q6_V_lo_W(p0e); vs0_arr[5] = Q6_V_hi_W(p0e);
+                    vs0_arr[6] = Q6_V_lo_W(p0f); vs0_arr[7] = Q6_V_hi_W(p0f);
+
+                    HVX_VectorPair p1a = Q6_W_vshuff_VVR(s1_lo, s1_lo, -4);
+                    HVX_VectorPair p1b = Q6_W_vshuff_VVR(Q6_V_lo_W(p1a), Q6_V_lo_W(p1a), -4);
+                    HVX_VectorPair p1c = Q6_W_vshuff_VVR(Q6_V_hi_W(p1a), Q6_V_hi_W(p1a), -4);
+                    vs1_arr[0] = Q6_V_lo_W(p1b); vs1_arr[1] = Q6_V_hi_W(p1b);
+                    vs1_arr[2] = Q6_V_lo_W(p1c); vs1_arr[3] = Q6_V_hi_W(p1c);
+                    HVX_VectorPair p1d = Q6_W_vshuff_VVR(s1_hi, s1_hi, -4);
+                    HVX_VectorPair p1e = Q6_W_vshuff_VVR(Q6_V_lo_W(p1d), Q6_V_lo_W(p1d), -4);
+                    HVX_VectorPair p1f = Q6_W_vshuff_VVR(Q6_V_hi_W(p1d), Q6_V_hi_W(p1d), -4);
+                    vs1_arr[4] = Q6_V_lo_W(p1e); vs1_arr[5] = Q6_V_hi_W(p1e);
+                    vs1_arr[6] = Q6_V_lo_W(p1f); vs1_arr[7] = Q6_V_hi_W(p1f);
+                }
+
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    size_t boff = (size_t)(b + (g << 3)) << 4;
+                    HVX_Vector vxlo = *(const HVX_Vector *)(j->x_q4_lo + boff);
+                    HVX_Vector vxhi = *(const HVX_Vector *)(j->x_q4_hi + boff);
+                    HVX_Vector vr0  = *(const erhai_hvx_u_t *)(wqs0 + boff);
+                    HVX_Vector vr1  = *(const erhai_hvx_u_t *)(wqs1 + boff);
+                    HVX_Vector vlo0 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(vr0, v_mask_lo), v_eight);
+                    HVX_Vector vhi0 = Q6_Vb_vsub_VbVb(Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(vr0, v_mask_hi), 4), v_eight);
+                    HVX_Vector vlo1 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(vr1, v_mask_lo), v_eight);
+                    HVX_Vector vhi1 = Q6_Vb_vsub_VbVb(Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(vr1, v_mask_hi), 4), v_eight);
+                    HVX_Vector vp0  = Q6_Vw_vrmpyacc_VwVbVb(Q6_Vw_vrmpy_VbVb(vlo0, vxlo), vhi0, vxhi);
+                    HVX_Vector vp1  = Q6_Vw_vrmpyacc_VwVbVb(Q6_Vw_vrmpy_VbVb(vlo1, vxlo), vhi1, vxhi);
+                    vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(vp0), vs0_arr[g]));
+                    vacc1 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc1, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(vp1), vs1_arr[g]));
+                }
+            }
+
+            float sum0 = erhai_hvx_reduce_qf32(vacc0);
+            float sum1 = erhai_hvx_reduce_qf32(vacc1);
+
             for (; b < nb8; b += 8u) {
                 size_t boff = (size_t)b << 4;
                 HVX_Vector vxlo = *(const HVX_Vector *)(j->x_q4_lo + boff);
@@ -733,17 +833,17 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
                 HVX_Vector vhi1 = Q6_Vb_vsub_VbVb(Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(vr1, v_mask_hi), 4), v_eight);
                 HVX_Vector vp0  = Q6_Vw_vrmpyacc_VwVbVb(Q6_Vw_vrmpy_VbVb(vlo0, vxlo), vhi0, vxhi);
                 HVX_Vector vp1  = Q6_Vw_vrmpyacc_VwVbVb(Q6_Vw_vrmpy_VbVb(vlo1, vxlo), vhi1, vxhi);
-                /* Vector-domain 4-lane reduction before scalar store: 2 shifts + 2 adds */
                 vp0 = Q6_Vw_vadd_VwVw(vp0, Q6_V_vror_VR(vp0, 4));
                 vp0 = Q6_Vw_vadd_VwVw(vp0, Q6_V_vror_VR(vp0, 8));
+                *(HVX_Vector *)psum0 = vp0;
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    sum0 += (float)psum0[g * 4u] * (erhai_fp16_fast(wd0[b + g]) * j->x_scales[b + g]);
+                }
                 vp1 = Q6_Vw_vadd_VwVw(vp1, Q6_V_vror_VR(vp1, 4));
                 vp1 = Q6_Vw_vadd_VwVw(vp1, Q6_V_vror_VR(vp1, 8));
-                *(HVX_Vector *)psum0 = vp0;
-                *(HVX_Vector *)psum1 = vp1;
+                *(HVX_Vector *)psum0 = vp1;
                 for (uint32_t g = 0; g < 8u; ++g) {
-                    float xs = j->x_scales[b + g];
-                    sum0 += (float)psum0[g * 4u] * (erhai_fp16_fast(wd0[b + g]) * xs);
-                    sum1 += (float)psum1[g * 4u] * (erhai_fp16_fast(wd1[b + g]) * xs);
+                    sum1 += (float)psum0[g * 4u] * (erhai_fp16_fast(wd1[b + g]) * j->x_scales[b + g]);
                 }
             }
             for (; b < nb; ++b) {
@@ -767,8 +867,38 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
         for (; r < r1; ++r) {
             const uint8_t *wqs0 = j->W + (size_t)r * row_bytes;
             const uint16_t *wd0 = (const uint16_t *)(wqs0 + qs_bytes);
-            float sum0 = 0.0f;
+            HVX_Vector vacc0 = Q6_V_vzero();
             uint32_t b = 0;
+            for (; b < nb64; b += 64u) {
+                HVX_Vector xs_lo = *(const HVX_Vector *)(j->x_scales + b);
+                HVX_Vector xs_hi = *(const HVX_Vector *)(j->x_scales + b + 32u);
+                HVX_Vector d0_lo, d0_hi;
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd0 + b), &d0_lo, &d0_hi);
+                HVX_Vector s0_lo = erhai_hvx_vmpy_sf(d0_lo, xs_lo);
+                HVX_Vector s0_hi = erhai_hvx_vmpy_sf(d0_hi, xs_hi);
+                HVX_Vector vs0_arr[8];
+                HVX_VectorPair p0a = Q6_W_vshuff_VVR(s0_lo, s0_lo, -4);
+                HVX_VectorPair p0b = Q6_W_vshuff_VVR(Q6_V_lo_W(p0a), Q6_V_lo_W(p0a), -4);
+                HVX_VectorPair p0c = Q6_W_vshuff_VVR(Q6_V_hi_W(p0a), Q6_V_hi_W(p0a), -4);
+                vs0_arr[0] = Q6_V_lo_W(p0b); vs0_arr[1] = Q6_V_hi_W(p0b);
+                vs0_arr[2] = Q6_V_lo_W(p0c); vs0_arr[3] = Q6_V_hi_W(p0c);
+                HVX_VectorPair p0d = Q6_W_vshuff_VVR(s0_hi, s0_hi, -4);
+                HVX_VectorPair p0e = Q6_W_vshuff_VVR(Q6_V_lo_W(p0d), Q6_V_lo_W(p0d), -4);
+                HVX_VectorPair p0f = Q6_W_vshuff_VVR(Q6_V_hi_W(p0d), Q6_V_hi_W(p0d), -4);
+                vs0_arr[4] = Q6_V_lo_W(p0e); vs0_arr[5] = Q6_V_hi_W(p0e);
+                vs0_arr[6] = Q6_V_lo_W(p0f); vs0_arr[7] = Q6_V_hi_W(p0f);
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    size_t boff = (size_t)(b + (g << 3)) << 4;
+                    HVX_Vector vxlo = *(const HVX_Vector *)(j->x_q4_lo + boff);
+                    HVX_Vector vxhi = *(const HVX_Vector *)(j->x_q4_hi + boff);
+                    HVX_Vector vr0  = *(const erhai_hvx_u_t *)(wqs0 + boff);
+                    HVX_Vector vlo0 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(vr0, v_mask_lo), v_eight);
+                    HVX_Vector vhi0 = Q6_Vb_vsub_VbVb(Q6_Vuh_vlsr_VuhR(Q6_V_vand_VV(vr0, v_mask_hi), 4), v_eight);
+                    HVX_Vector vp0  = Q6_Vw_vrmpyacc_VwVbVb(Q6_Vw_vrmpy_VbVb(vlo0, vxlo), vhi0, vxhi);
+                    vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(vp0), vs0_arr[g]));
+                }
+            }
+            float sum0 = erhai_hvx_reduce_qf32(vacc0);
             for (; b < nb8; b += 8u) {
                 size_t boff = (size_t)b << 4;
                 HVX_Vector vxlo = *(const HVX_Vector *)(j->x_q4_lo + boff);
@@ -821,17 +951,71 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
         size_t qs_bytes = (size_t)nb << 5;
         size_t row_bytes = qs_bytes + ((size_t)nb << 1);
 #ifdef __hexagon__
-        uint32_t nb4 = nb & ~3u;
+        uint32_t nb64 = nb & ~63u;
+        uint32_t nb4  = nb & ~3u;
         int32_t psum0[32] __attribute__((aligned(128)));
-        int32_t psum1[32] __attribute__((aligned(128)));
         uint32_t r = r0;
         for (; r + 2u <= r1; r += 2u) {
             const int8_t *wqs0 = (const int8_t *)(j->W + (size_t)(r + 0u) * row_bytes);
             const uint16_t *wd0 = (const uint16_t *)((const uint8_t *)wqs0 + qs_bytes);
             const int8_t *wqs1 = (const int8_t *)(j->W + (size_t)(r + 1u) * row_bytes);
             const uint16_t *wd1 = (const uint16_t *)((const uint8_t *)wqs1 + qs_bytes);
-            float sum0 = 0.0f, sum1 = 0.0f;
+            HVX_Vector vacc0 = Q6_V_vzero();
+            HVX_Vector vacc1 = Q6_V_vzero();
             uint32_t b = 0;
+
+            /* Full HVX-domain 64-block (2048 weights) inner loop: zero scalar stores */
+            for (; b < nb64; b += 64u) {
+                HVX_Vector xs_lo = *(const HVX_Vector *)(j->x_scales + b);
+                HVX_Vector xs_hi = *(const HVX_Vector *)(j->x_scales + b + 32u);
+
+                HVX_Vector d0_lo, d0_hi, d1_lo, d1_hi;
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd0 + b), &d0_lo, &d0_hi);
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd1 + b), &d1_lo, &d1_hi);
+                HVX_Vector s0_lo = erhai_hvx_vmpy_sf(d0_lo, xs_lo);
+                HVX_Vector s0_hi = erhai_hvx_vmpy_sf(d0_hi, xs_hi);
+                HVX_Vector s1_lo = erhai_hvx_vmpy_sf(d1_lo, xs_lo);
+                HVX_Vector s1_hi = erhai_hvx_vmpy_sf(d1_hi, xs_hi);
+
+                /* Process 2 halves of 32 blocks (each 32 blocks -> 8x 128B Q8_0 chunks) */
+                HVX_Vector s0_halves[2] = { s0_lo, s0_hi };
+                HVX_Vector s1_halves[2] = { s1_lo, s1_hi };
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    HVX_VectorPair p0a = Q6_W_vshuff_VVR(s0_halves[h], s0_halves[h], -4);
+                    HVX_VectorPair p0b = Q6_W_vshuff_VVR(Q6_V_lo_W(p0a), Q6_V_lo_W(p0a), -4);
+                    HVX_VectorPair p0c = Q6_W_vshuff_VVR(Q6_V_hi_W(p0a), Q6_V_hi_W(p0a), -4);
+                    HVX_Vector q0_4[4] = { Q6_V_lo_W(p0b), Q6_V_hi_W(p0b), Q6_V_lo_W(p0c), Q6_V_hi_W(p0c) };
+
+                    HVX_VectorPair p1a = Q6_W_vshuff_VVR(s1_halves[h], s1_halves[h], -4);
+                    HVX_VectorPair p1b = Q6_W_vshuff_VVR(Q6_V_lo_W(p1a), Q6_V_lo_W(p1a), -4);
+                    HVX_VectorPair p1c = Q6_W_vshuff_VVR(Q6_V_hi_W(p1a), Q6_V_hi_W(p1a), -4);
+                    HVX_Vector q1_4[4] = { Q6_V_lo_W(p1b), Q6_V_hi_W(p1b), Q6_V_lo_W(p1c), Q6_V_hi_W(p1c) };
+
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        HVX_VectorPair e0 = Q6_W_vshuff_VVR(q0_4[q], q0_4[q], -4);
+                        HVX_VectorPair e1 = Q6_W_vshuff_VVR(q1_4[q], q1_4[q], -4);
+                        uint32_t b0 = b + (h << 5) + (q << 3);
+                        size_t boff0 = (size_t)b0 << 5;
+                        size_t boff1 = (size_t)(b0 + 4u) << 5;
+
+                        HVX_Vector vx0  = *(const HVX_Vector *)(j->x_qs + boff0);
+                        HVX_Vector vw0a = *(const erhai_hvx_u_t *)(wqs0 + boff0);
+                        HVX_Vector vw1a = *(const erhai_hvx_u_t *)(wqs1 + boff0);
+                        vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw0a, vx0)), Q6_V_lo_W(e0)));
+                        vacc1 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc1, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw1a, vx0)), Q6_V_lo_W(e1)));
+
+                        HVX_Vector vx1  = *(const HVX_Vector *)(j->x_qs + boff1);
+                        HVX_Vector vw0b = *(const erhai_hvx_u_t *)(wqs0 + boff1);
+                        HVX_Vector vw1b = *(const erhai_hvx_u_t *)(wqs1 + boff1);
+                        vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw0b, vx1)), Q6_V_hi_W(e0)));
+                        vacc1 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc1, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw1b, vx1)), Q6_V_hi_W(e1)));
+                    }
+                }
+            }
+
+            float sum0 = erhai_hvx_reduce_qf32(vacc0);
+            float sum1 = erhai_hvx_reduce_qf32(vacc1);
+
             for (; b < nb4; b += 4u) {
                 size_t boff = (size_t)b << 5;
                 HVX_Vector vx  = *(const HVX_Vector *)(j->x_qs + boff);
@@ -839,19 +1023,19 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
                 HVX_Vector vw1 = *(const erhai_hvx_u_t *)(wqs1 + boff);
                 HVX_Vector vp0 = Q6_Vw_vrmpy_VbVb(vw0, vx);
                 HVX_Vector vp1 = Q6_Vw_vrmpy_VbVb(vw1, vx);
-                /* Vector-domain 8-lane reduction before scalar store: 3 shifts + 3 adds */
                 vp0 = Q6_Vw_vadd_VwVw(vp0, Q6_V_vror_VR(vp0, 4));
                 vp0 = Q6_Vw_vadd_VwVw(vp0, Q6_V_vror_VR(vp0, 8));
                 vp0 = Q6_Vw_vadd_VwVw(vp0, Q6_V_vror_VR(vp0, 16));
+                *(HVX_Vector *)psum0 = vp0;
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    sum0 += (float)psum0[g << 3] * (erhai_fp16_fast(wd0[b + g]) * j->x_scales[b + g]);
+                }
                 vp1 = Q6_Vw_vadd_VwVw(vp1, Q6_V_vror_VR(vp1, 4));
                 vp1 = Q6_Vw_vadd_VwVw(vp1, Q6_V_vror_VR(vp1, 8));
                 vp1 = Q6_Vw_vadd_VwVw(vp1, Q6_V_vror_VR(vp1, 16));
-                *(HVX_Vector *)psum0 = vp0;
-                *(HVX_Vector *)psum1 = vp1;
+                *(HVX_Vector *)psum0 = vp1;
                 for (uint32_t g = 0; g < 4u; ++g) {
-                    float xs = j->x_scales[b + g];
-                    sum0 += (float)psum0[g << 3] * (erhai_fp16_fast(wd0[b + g]) * xs);
-                    sum1 += (float)psum1[g << 3] * (erhai_fp16_fast(wd1[b + g]) * xs);
+                    sum1 += (float)psum0[g << 3] * (erhai_fp16_fast(wd1[b + g]) * j->x_scales[b + g]);
                 }
             }
             for (; b < nb; ++b) {
@@ -874,8 +1058,37 @@ static void erhai_gemv_q_worker(void *vctx, uint32_t tid, uint32_t nth) {
         for (; r < r1; ++r) {
             const int8_t *wqs0 = (const int8_t *)(j->W + (size_t)r * row_bytes);
             const uint16_t *wd0 = (const uint16_t *)((const uint8_t *)wqs0 + qs_bytes);
-            float sum0 = 0.0f;
+            HVX_Vector vacc0 = Q6_V_vzero();
             uint32_t b = 0;
+            for (; b < nb64; b += 64u) {
+                HVX_Vector xs_lo = *(const HVX_Vector *)(j->x_scales + b);
+                HVX_Vector xs_hi = *(const HVX_Vector *)(j->x_scales + b + 32u);
+                HVX_Vector d0_lo, d0_hi;
+                erhai_hvx_fp16_to_f32_pair(*(const erhai_hvx_u_t *)(wd0 + b), &d0_lo, &d0_hi);
+                HVX_Vector s0_halves[2] = {
+                    erhai_hvx_vmpy_sf(d0_lo, xs_lo),
+                    erhai_hvx_vmpy_sf(d0_hi, xs_hi)
+                };
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    HVX_VectorPair p0a = Q6_W_vshuff_VVR(s0_halves[h], s0_halves[h], -4);
+                    HVX_VectorPair p0b = Q6_W_vshuff_VVR(Q6_V_lo_W(p0a), Q6_V_lo_W(p0a), -4);
+                    HVX_VectorPair p0c = Q6_W_vshuff_VVR(Q6_V_hi_W(p0a), Q6_V_hi_W(p0a), -4);
+                    HVX_Vector q0_4[4] = { Q6_V_lo_W(p0b), Q6_V_hi_W(p0b), Q6_V_lo_W(p0c), Q6_V_hi_W(p0c) };
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        HVX_VectorPair e0 = Q6_W_vshuff_VVR(q0_4[q], q0_4[q], -4);
+                        uint32_t b0 = b + (h << 5) + (q << 3);
+                        size_t boff0 = (size_t)b0 << 5;
+                        size_t boff1 = (size_t)(b0 + 4u) << 5;
+                        HVX_Vector vx0  = *(const HVX_Vector *)(j->x_qs + boff0);
+                        HVX_Vector vw0a = *(const erhai_hvx_u_t *)(wqs0 + boff0);
+                        vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw0a, vx0)), Q6_V_lo_W(e0)));
+                        HVX_Vector vx1  = *(const HVX_Vector *)(j->x_qs + boff1);
+                        HVX_Vector vw0b = *(const erhai_hvx_u_t *)(wqs0 + boff1);
+                        vacc0 = Q6_Vqf32_vadd_Vqf32Vqf32(vacc0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_Vw_vrmpy_VbVb(vw0b, vx1)), Q6_V_hi_W(e0)));
+                    }
+                }
+            }
+            float sum0 = erhai_hvx_reduce_qf32(vacc0);
             for (; b < nb4; b += 4u) {
                 size_t boff = (size_t)b << 5;
                 HVX_Vector vx  = *(const HVX_Vector *)(j->x_qs + boff);
