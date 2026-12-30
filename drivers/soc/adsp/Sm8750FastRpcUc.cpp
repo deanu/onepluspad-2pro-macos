@@ -110,7 +110,7 @@ void cleanCacheRange(const void *ptr, size_t bytes) {
     asm volatile("dsb sy" ::: "memory");
 }
 
-void cleanInvalidateCacheRange(const void *ptr, size_t bytes) {
+[[maybe_unused]] void cleanInvalidateCacheRange(const void *ptr, size_t bytes) {
     uint64_t ctr = 0;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
@@ -624,25 +624,20 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             desc->release();
             return false;
         }
-        // Zero and clean+invalidate CPU caches before transferring ownership away from HLOS.
+        // Zero and clean CPU caches before handing init_mem IOVA to CDSP.
+        // OPD2413 CDSP fastrpc DT node declares `qcom,non-secure-domain` with no `qcom,vmids`
+        // (Apps SMMU Stage-1 governs compute-cb access; QHEE rejects MP_ASSIGN(HLOS->CDSP RWX)
+        // on HLOS DRAM with x0=-2, x1=0x56), matching Linux drivers/misc/fastrpc.c.
         void *va = desc->getBytesNoCopy();
         bzero(va, bytes);
-        cleanInvalidateCacheRange(va, bytes);
-        if (sm8750_cdsp_assign_mem(pa, bytes, /*toCdsp=*/true) != 0) {
-            IOLog("Sm8750FastRpc: allocInitMem MP_ASSIGN(HLOS->CDSP RWX) failed pa=%#llx bytes=%u\n",
-                  (unsigned long long)pa, bytes);
-            (void)fStage1->unmap(mapping);
-            desc->complete();
-            desc->release();
-            return false;
-        }
-        IOLog("Sm8750FastRpc: allocInitMem ready pa=%#llx iova=%#x bytes=%u (MP_ASSIGN CDSP RWX)\n",
+        cleanCacheRange(va, bytes);
+        IOLog("Sm8750FastRpc: allocInitMem ready pa=%#llx iova=%#x bytes=%u (contiguous 1MiB-aligned RWX)\n",
               (unsigned long long)pa, mapping.iova, bytes);
         fInitMemDesc = desc;
         fInitMemMap = mapping;
         fInitMemPa = pa;
         fInitMemBytes = bytes;
-        fInitMemAssigned = true;
+        fInitMemAssigned = false;
         return true;
     }
 
