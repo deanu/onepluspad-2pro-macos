@@ -2277,3 +2277,12 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 name = "cdsp-fw-verify"
 paths = ["boards/erhai/board.toml", "drivers/soc/adsp/cdsp-fw-verify.py", "drivers/soc/adsp/tests/cdsp_fw_verify.py"]
 run = "python3 drivers/soc/adsp/tests/cdsp_fw_verify.py"
+
+[[test]]
+name = "cdsp-power-policy"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/fastrpc/FastRpcAbi.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/mdt -Idrivers/common/scm drivers/soc/power/Sm8750Power/tests/cdsp_power_policy_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''

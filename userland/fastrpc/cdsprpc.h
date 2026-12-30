@@ -44,6 +44,8 @@ int cdsprpc_async_poll(cdsprpc_session_t *sess, uint32_t max_events, uint32_t ti
                        struct Sm8750FastRpcAsyncPollOut *out);
 int cdsprpc_async_cancel(cdsprpc_session_t *sess, uint64_t ticket, uint64_t job_id,
                          struct Sm8750FastRpcAsyncCancelOut *out);
+int cdsprpc_control(cdsprpc_session_t *sess, const struct Sm8750FastRpcControlIn *in,
+                    struct Sm8750FastRpcControlOut *out);
 
 #ifdef __APPLE__
 int cdsprpc_open_iokit(cdsprpc_session_t *sess);

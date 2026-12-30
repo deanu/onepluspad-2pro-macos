@@ -125,6 +125,11 @@ public:
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncCancelOut))
                 return kIOReturnBadArgument;
             return kIOReturnNotReady;
+        case Sm8750FastRpcMethodControl:
+            if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcControlIn) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcControlOut))
+                return kIOReturnBadArgument;
+            return kIOReturnNotReady;
         default:
             return kIOReturnBadArgument;
         }

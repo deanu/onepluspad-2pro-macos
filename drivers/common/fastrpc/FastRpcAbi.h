@@ -17,7 +17,9 @@ enum {
     Sm8750FastRpcMethodAsyncSubmit        = 6u,
     Sm8750FastRpcMethodAsyncPoll          = 7u,
     Sm8750FastRpcMethodAsyncCancel        = 8u,
-    Sm8750FastRpcMethodCount              = 9u,
+    /* Linux drivers/misc/fastrpc.c FASTRPC_IOCTL_CONTROL */ 
+    Sm8750FastRpcMethodControl            = 9u,
+    Sm8750FastRpcMethodCount              = 10u,
 };
 
 enum {
@@ -168,14 +170,43 @@ struct Sm8750FastRpcAsyncCancelOut {
     uint32_t reserved;
 };
 
+/* Linux drivers/misc/fastrpc.c FASTRPC_CONTROL_LATENCY / perf vote levels */
+enum Sm8750FastRpcPerfLevel {
+    Sm8750FastRpcPerfIdle    = 0u,
+    Sm8750FastRpcPerfLow     = 1u,
+    Sm8750FastRpcPerfNominal = 2u,
+    Sm8750FastRpcPerfTurbo   = 3u,
+};
+
+enum Sm8750FastRpcControlReq {
+    Sm8750FastRpcControlSetPerf   = 1u,
+    Sm8750FastRpcControlQueryPerf = 2u,
+};
+
+struct Sm8750FastRpcControlIn {
+    uint32_t request;
+    uint32_t perfLevel;
+    uint32_t latencyUs;
+    uint32_t reserved;
+};
+
+struct Sm8750FastRpcControlOut {
+    uint32_t activePerfLevel;
+    uint32_t dvfsVoteCount;
+    uint32_t idleSuspended;
+    uint32_t reserved;
+};
+
 #if defined(__cplusplus)
 static_assert(sizeof(struct Sm8750FastRpcDspInfo) <= 4096u, "DspInfo exceeds inline IOKit limit");
 static_assert(sizeof(struct Sm8750FastRpcInvokeIn) <= 4096u, "InvokeIn exceeds inline IOKit limit");
 static_assert(sizeof(struct Sm8750FastRpcAsyncSubmitIn) <= 4096u, "AsyncSubmitIn exceeds inline IOKit limit");
 static_assert(sizeof(struct Sm8750FastRpcAsyncPollOut) <= 4096u, "AsyncPollOut exceeds inline IOKit limit");
+static_assert(sizeof(struct Sm8750FastRpcControlIn) <= 4096u, "ControlIn exceeds inline IOKit limit");
 #else
 _Static_assert(sizeof(struct Sm8750FastRpcDspInfo) <= 4096u, "DspInfo exceeds inline IOKit limit");
 _Static_assert(sizeof(struct Sm8750FastRpcInvokeIn) <= 4096u, "InvokeIn exceeds inline IOKit limit");
 _Static_assert(sizeof(struct Sm8750FastRpcAsyncSubmitIn) <= 4096u, "AsyncSubmitIn exceeds inline IOKit limit");
 _Static_assert(sizeof(struct Sm8750FastRpcAsyncPollOut) <= 4096u, "AsyncPollOut exceeds inline IOKit limit");
+_Static_assert(sizeof(struct Sm8750FastRpcControlIn) <= 4096u, "ControlIn exceeds inline IOKit limit");
 #endif

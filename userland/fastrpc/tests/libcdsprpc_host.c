@@ -63,6 +63,13 @@ static int mock_call(void *vctx, uint32_t selector,
         memcpy(out_buf, &out, sizeof(out));
         return 0;
     }
+    case Sm8750FastRpcMethodControl: {
+        assert(in_len == sizeof(struct Sm8750FastRpcControlIn));
+        const struct Sm8750FastRpcControlIn *in = (const struct Sm8750FastRpcControlIn *)in_buf;
+        struct Sm8750FastRpcControlOut out = { in->perfLevel, in->perfLevel ? 1u : 0u, 0u, 0u };
+        memcpy(out_buf, &out, sizeof(out));
+        return 0;
+    }
     default:
         return EINVAL;
     }
@@ -104,6 +111,13 @@ int main(void)
     inv.handle = 5u;
     inv.ctrlMapId = map_out.mapId;
     assert(cdsprpc_invoke(&sess, &inv, &inv_out) == 0 && inv_out.dspRet == -3);
+
+    struct Sm8750FastRpcControlIn ctl_in = { Sm8750FastRpcControlSetPerf, Sm8750FastRpcPerfTurbo, 0u, 0u };
+    struct Sm8750FastRpcControlOut ctl_out = {0};
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0 && ctl_out.activePerfLevel == Sm8750FastRpcPerfTurbo && ctl_out.dvfsVoteCount == 1u);
+    ctl_in.perfLevel = 99u;
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == EINVAL);
+
     assert(cdsprpc_mem_unmap(&sess, map_out.mapId) == 0);
     cdsprpc_close(&sess);
     assert(ctx.closed == 1);
