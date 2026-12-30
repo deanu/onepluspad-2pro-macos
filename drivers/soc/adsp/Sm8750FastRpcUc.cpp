@@ -28,6 +28,10 @@ extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint3
 extern "C" void sm8750_cdsp_power_release_session(uint32_t sessionId);
 extern "C" bool sm8750_cdsp_power_begin_invoke(void);
 extern "C" void sm8750_cdsp_power_end_invoke(void);
+extern "C" void sm8750_cdsp_register_ssr_cb(void (*onFault)(uint64_t faultGen),
+                                            void (*onRebuilt)(uint64_t newGen));
+extern "C" int sm8750_cdsp_trigger_ssr(uint64_t *outNewGen, uint32_t *outRestarts,
+                                       uint32_t *outOnline, uint32_t *outPhase);
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 namespace {
@@ -114,6 +118,27 @@ void cdspFastRpcRxDispatch(uint64_t generation, const uint8_t *data, uint32_t by
     if (!matched) {
         IOLog("Sm8750FastRpc: rx unmatched len=%u ctx=%#llx ret=%d\n", bytes, (unsigned long long)ctx, retval);
     }
+}
+
+void cdspOnSsrFault(uint64_t faultGen) {
+    if (!gRpcLock) return;
+    uint32_t aborted = 0u;
+    const uint64_t tNow = nowUs();
+    IOLockLock(gRpcLock);
+    for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+        if (gWaiters[i].active && !gWaiters[i].done && gWaiters[i].generation <= faultGen) {
+            gWaiters[i].done = true;
+            gWaiters[i].aborted = true;
+            gWaiters[i].dspRet = -ESHUTDOWN;
+            gWaiters[i].doneUs = tNow;
+            void *target = gWaiters[i].isAsync ? gWaiters[i].wakeAddr : static_cast<void *>(&gWaiters[i]);
+            if (target) IOLockWakeup(gRpcLock, target, false);
+            ++aborted;
+        }
+    }
+    IOLockUnlock(gRpcLock);
+    IOLog("Sm8750FastRpc: SSR fault gen=%llu aborted %u in-flight RPC(s)\n",
+          (unsigned long long)faultGen, aborted);
 }
 
 void metaZero(uint8_t *p, uint32_t n) { bzero(p, n); }
@@ -479,6 +504,7 @@ public:
         if (!IOService::start(provider)) return false;
         ensureGlobalsInit();
         sm8750_cdsp_glink_register_rx(cdspFastRpcRxDispatch);
+        sm8750_cdsp_register_ssr_cb(cdspOnSsrFault, nullptr);
         setProperty("IOUserClientClass", "Sm8750FastRpcUserClient");
         setProperty("CdspVerified", ERHAI_CDSP_VERIFIED ? kOSBooleanTrue : kOSBooleanFalse);
         registerService();
@@ -769,12 +795,14 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             }
         }
         const bool completed = gWaiters[wIdx].done;
+        const bool aborted = gWaiters[wIdx].aborted;
         const int32_t ret = gWaiters[wIdx].dspRet;
         gWaiters[wIdx] = {};
         IOLockUnlock(gRpcLock);
 
         IOLockLock(fLock);
         if (fActiveInvokes) --fActiveInvokes;
+        if (aborted) return kIOReturnAborted;
         if (!completed) return kIOReturnTimeout;
         outDspRet = ret;
         return kIOReturnSuccess;
@@ -1451,6 +1479,20 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             if (rc == EBUSY) return kIOReturnBusy;
             if (rc == ENOMEM) return kIOReturnNoMemory;
             if (rc == ENODEV) return kIOReturnNotReady;
+            return rc ? kIOReturnError : kIOReturnSuccess;
+        }
+        if (in.request == Sm8750FastRpcControlTriggerSsr) {
+            uint64_t newGen = 0;
+            uint32_t restarts = 0, online = 0, phase = 0;
+            IOLockUnlock(fLock);
+            const int rc = sm8750_cdsp_trigger_ssr(&newGen, &restarts, &online, &phase);
+            IOLockLock(fLock);
+            out.activePerfLevel = static_cast<uint32_t>(newGen);
+            out.dvfsVoteCount = restarts;
+            out.idleSuspended = online;
+            out.reserved = phase;
+            if (rc == ENODEV) return kIOReturnNotReady;
+            if (rc == ETIMEDOUT) return kIOReturnTimeout;
             return rc ? kIOReturnError : kIOReturnSuccess;
         }
         return kIOReturnNotReady;
