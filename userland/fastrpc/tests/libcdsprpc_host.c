@@ -391,6 +391,23 @@ void test_listener_dispatch(void)
     assert(cdsprpc_listener_dispatch_blob(&core, 1u, (0u << 24) | (3u << 16) | (1u << 8),
                                           inb, at, outb, sizeof(outb), &out_len) != 0);
 
+    /* 6) Extended method 36 (fopen_with_env_fd) must return AEE_EUNSUPPORTED (0x14) so shell falls back to method 19. */
+    memset(inb, 0, sizeof(inb));
+    at = 0u;
+    uint32_t ext36 = 36u;
+    at = pack_in_buf(inb, at, &ext36, 4u);
+    at = pack_in_buf(inb, at, "ADSP_LIBRARY_PATH", 18u);
+    at = pack_in_buf(inb, at, ";", 2u);
+    at = pack_in_buf(inb, at, "./liberhai_calc_skel.so", 24u);
+    at = pack_in_buf(inb, at, "r", 2u);
+    at = pack_out_len(inb, at, 8u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 1u, (31u << 24) | (5u << 16) | (1u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) == 0x14);
+
+    /* 7) Leading "./" prefix resolves cleanly inside whitelisted directory. */
+    char resolved[CDSPRPC_APPS_STD_PATH_CAP];
+    assert(cdsprpc_apps_std_resolve_path(&core.std, "./liberhai_calc_skel.so", resolved, sizeof(resolved)) == 0);
+
     cdsprpc_listener_core_destroy(&core);
     unlink(path);
     rmdir(dir);

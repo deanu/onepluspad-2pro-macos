@@ -401,6 +401,7 @@ int cdsprpc_apps_std_resolve_path(const cdsprpc_apps_std_t *svc, const char *req
     if (!svc || !svc->dir_count || !req || !*req || !out_path || out_cap < 4u) return EINVAL;
     const char *p = req;
     if (strncmp(p, "file:///", 8u) == 0) p += 8u;
+    while (strncmp(p, "./", 2u) == 0) p += 2u;
 
     char clean[CDSPRPC_APPS_STD_PATH_CAP];
     size_t len = 0u;
@@ -538,11 +539,11 @@ int cdsprpc_apps_std_fclose(cdsprpc_apps_std_t *svc, uint32_t fd)
 #define LISTENER_MAX_BUFS         8u
 
 #define AEE_OK           0
-#define AEE_EFAILED      ((int32_t)-1)
-#define AEE_ENOMEMORY    ((int32_t)0x80000402u)
-#define AEE_EBADPARM     ((int32_t)0x8000040eu)
-#define AEE_EUNSUPPORTED ((int32_t)0x80000414u)
-#define AEE_EINTERRUPTED ((int32_t)0x80000419u)
+#define AEE_EFAILED      1
+#define AEE_ENOMEMORY    0x002
+#define AEE_EBADPARM     0x00e
+#define AEE_EUNSUPPORTED 0x014
+#define AEE_EINTERRUPTED 0x02e
 
 static void le_put32(uint8_t *p, uint32_t v)
 {

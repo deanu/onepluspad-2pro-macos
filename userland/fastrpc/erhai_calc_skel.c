@@ -4,7 +4,8 @@
  * Built with upstream LLVM/Clang Hexagon backend:
  *   clang --target=hexagon-unknown-none-elf -mv79 -mhvx -mhvx-length=128B \
  *         -O2 -ffreestanding -fPIC -fno-builtin -c erhai_calc_skel.c -o erhai_calc_skel.o
- *   ld.lld -shared --hash-style=sysv -soname liberhai_calc_skel.so erhai_calc_skel.o -o liberhai_calc_skel.so
+ *   ld.lld -shared --hash-style=sysv -z max-page-size=0x1000 -Bsymbolic \
+ *          -soname liberhai_calc_skel.so -T hexagon_skel.ld erhai_calc_skel.o -o liberhai_calc_skel.so
  */
 
 typedef __UINT32_TYPE__ uint32_t;
@@ -27,10 +28,12 @@ extern int qurt_hvx_lock(int mode) __attribute__((weak));
 extern int qurt_hvx_unlock(void) __attribute__((weak));
 
 enum {
-    ERHAI_CALC_METHOD_SUM     = 0u, /* in[0]=int32[], out[0]=int64 sum */
-    ERHAI_CALC_METHOD_VEC_ADD = 1u, /* in[0]=int32[], in[1]=int32[], out[0]=int32[] */
-    ERHAI_CALC_METHOD_DOT_I32 = 2u, /* in[0]=int32[], in[1]=int32[], out[0]=int64 dot */
-    ERHAI_CALC_METHOD_HVX_ADD = 3u, /* in[0]=int32[], in[1]=int32[], out[0]=int32[], out[1]=uint32 used_hvx */
+    ERHAI_CALC_METHOD_OPEN    = 0u, /* FastRPC remote_handle64 open (writes uint64 handle if outbuf) */
+    ERHAI_CALC_METHOD_CLOSE   = 1u, /* FastRPC remote_handle64 close */
+    ERHAI_CALC_METHOD_SUM     = 2u, /* in[0]=int32[], out[0]=int64 sum */
+    ERHAI_CALC_METHOD_VEC_ADD = 3u, /* in[0]=int32[], in[1]=int32[], out[0]=int32[] */
+    ERHAI_CALC_METHOD_DOT_I32 = 4u, /* in[0]=int32[], in[1]=int32[], out[0]=int64 dot */
+    ERHAI_CALC_METHOD_HVX_ADD = 5u, /* in[0]=int32[], in[1]=int32[], out[0]=int32[], out[1]=uint32 used_hvx */
 };
 
 static void hvx_add_128b_block(const int32_t *a, const int32_t *b, int32_t *c)
@@ -47,12 +50,24 @@ static void hvx_add_128b_block(const int32_t *a, const int32_t *b, int32_t *c)
     );
 }
 
-int erhai_calc_skel_handle_invoke(uint32_t sc, erhai_remote_arg_t *pra)
+typedef __UINT64_TYPE__ uint64_t;
+
+int erhai_calc_skel_handle_invoke(uint64_t h, uint32_t sc, erhai_remote_arg_t *pra)
 {
+    (void)h;
     const uint32_t method  = (sc >> 24) & 0xffu;
     const uint32_t inbufs  = (sc >> 16) & 0xffu;
     const uint32_t outbufs = (sc >> 8) & 0xffu;
 
+    if (method == ERHAI_CALC_METHOD_OPEN) {
+        if (pra && outbufs >= 1u && pra[inbufs].buf.pv && pra[inbufs].buf.nLen >= 8u) {
+            *(uint64_t *)pra[inbufs].buf.pv = 1u;
+        }
+        return 0;
+    }
+    if (method == ERHAI_CALC_METHOD_CLOSE) {
+        return 0;
+    }
     if (!pra) return -1;
 
     switch (method) {

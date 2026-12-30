@@ -611,12 +611,12 @@ static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const ch
         }
         *vsum = 0;
 
-        /* 1) calculator_sum (method 0: 1 in, 1 out) */
+        /* 1) calculator_sum (method 2: 1 in, 1 out; 0=open, 1=close) */
         struct Sm8750FastRpcInvokeIn inv;
         struct Sm8750FastRpcInvokeOut out;
         memset(&inv, 0, sizeof(inv));
         inv.handle = calc_handle;
-        inv.sc = (0u << 24) | (1u << 16) | (1u << 8);
+        inv.sc = (2u << 24) | (1u << 16) | (1u << 8);
         inv.argCount = 2u;
         inv.timeoutMs = 2000u;
         inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
@@ -631,10 +631,10 @@ static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const ch
             break;
         }
 
-        /* 2) vec_add_i32 (method 1: 2 in, 1 out) */
+        /* 2) vec_add_i32 (method 3: 2 in, 1 out) */
         memset(&inv, 0, sizeof(inv));
         inv.handle = calc_handle;
-        inv.sc = (1u << 24) | (2u << 16) | (1u << 8);
+        inv.sc = (3u << 24) | (2u << 16) | (1u << 8);
         inv.argCount = 3u;
         inv.timeoutMs = 2000u;
         inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
@@ -658,11 +658,11 @@ static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const ch
         }
         if (fail) break;
 
-        /* 3) dot_i32 (method 2: 2 in, 1 out) */
+        /* 3) dot_i32 (method 4: 2 in, 1 out) */
         *vsum = 0;
         memset(&inv, 0, sizeof(inv));
         inv.handle = calc_handle;
-        inv.sc = (2u << 24) | (2u << 16) | (1u << 8);
+        inv.sc = (4u << 24) | (2u << 16) | (1u << 8);
         inv.argCount = 3u;
         inv.timeoutMs = 2000u;
         inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
@@ -678,12 +678,12 @@ static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const ch
             break;
         }
 
-        /* 4) hvx_vec_add_i32 (method 3: 2 in, 2 out) */
+        /* 4) hvx_vec_add_i32 (method 5: 2 in, 2 out) */
         memset(vc, 0, kVecBytes);
         *vhvx_flag = 0u;
         memset(&inv, 0, sizeof(inv));
         inv.handle = calc_handle;
-        inv.sc = (3u << 24) | (2u << 16) | (2u << 8);
+        inv.sc = (5u << 24) | (2u << 16) | (2u << 8);
         inv.argCount = 4u;
         inv.timeoutMs = 2000u;
         inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
