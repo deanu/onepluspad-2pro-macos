@@ -15,6 +15,14 @@ constexpr bool selectable(unsigned context) {
     return found;
 }
 
+// OPD2413 QHEE-trapped Apps SMMU free SMR slots hold illegal S2CR baselines
+// (e.g. 0x0300006e: type=0, bank=110 >= banks, or type=3 reserved). Writing
+// an unrestorable S2CR back through trapped MMIO triggers an SError.
+constexpr bool s2crRestorable(uint32_t s2cr, uint32_t banks) {
+    const uint32_t type = (s2cr >> 16) & 3u;
+    return type == 1u || type == 2u || (type == 0u && (s2cr & 0xffu) < banks);
+}
+
 // Software table owner, no MMIO. The caller serializes this object and
 // owns the contiguous, zero-use table pool until hardware is detached.
 // Verify must check the complete SID set and exclusive ownership of pool

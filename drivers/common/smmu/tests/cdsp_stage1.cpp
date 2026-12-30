@@ -106,4 +106,13 @@ int main() {
     assert(live.map(livePa, 1, m1) && live.map(livePa, 1, m2) && m1.iova != m2.iova && refIo.totalPins == 2);
     assert(live.unmap(m1) && refIo.totalPins == 1 && live.unmap(m2) && refIo.totalPins == 0);
     assert(live.detach() && refIo.totalPins == 0);
+
+    // QHEE-trapped Apps SMMU S2CR rollback guard: reject observed free-slot baseline
+    // 0x0300006e (type=0, bank=110 >= 83) and reserved type=3, allow bypass/fault/valid bank.
+    assert(!cdsp::s2crRestorable(0x0300006eu, 83u));
+    assert(!cdsp::s2crRestorable(0x00030000u, 83u));
+    assert(!cdsp::s2crRestorable(83u, 83u));
+    assert(cdsp::s2crRestorable(0x00010000u, 83u));
+    assert(cdsp::s2crRestorable(0x00020000u, 83u));
+    assert(cdsp::s2crRestorable(77u, 83u));
 }

@@ -114,6 +114,7 @@ struct CdspSmmuBackend {
     uintptr_t mmuBase = 0;
     uint64_t *tableVa = nullptr;
     uint32_t tablePages = 0;
+    uint32_t hwBanks = 0;
     uint32_t hwBank = 0;
     uint32_t cbOffset = 0;
     uint32_t nMatches = 0;
@@ -183,14 +184,13 @@ struct CdspSmmuBackend {
         if (bankBound) {
             for (uint32_t i = nWritten; i > 0; --i) {
                 const SmrSave &m = matches[i - 1u];
-                wr(smrOffset(m.slot), m.oldSmr);
-                if (rd(smrOffset(m.slot)) != m.oldSmr) return false;
-                // Free SMR slots on QHEE-trapped Apps SMMU hold S2CR type=3 (e.g. 0x0300006e);
-                // writing type=3 back aborts with an implementation-specific SError.
-                // Only restore S2CR for previously valid SMRs with a legal S2CR type.
-                const bool wasValid = (m.oldSmr >> 31) != 0u;
-                const uint32_t oldType = (m.oldS2cr >> 16) & 3u;
-                if (wasValid && oldType != 3u) {
+                const uint32_t restoreSmr = (m.oldSmr >> 31) ? m.oldSmr : (m.oldSmr & ~0x80000000u);
+                wr(smrOffset(m.slot), restoreSmr);
+                if (rd(smrOffset(m.slot)) != restoreSmr) return false;
+                // Free SMR slots on QHEE-trapped Apps SMMU hold illegal S2CR baselines
+                // (e.g. 0x0300006e: type=0, bank=110 >= banks, or type=3 reserved).
+                // Only restore S2CR for previously valid SMRs whose saved S2CR is legal.
+                if ((m.oldSmr >> 31) != 0u && cdsp::s2crRestorable(m.oldS2cr, hwBanks)) {
                     wr(s2crOffset(m.slot), m.oldS2cr);
                     if (rd(s2crOffset(m.slot)) != m.oldS2cr) return false;
                 }
@@ -231,6 +231,7 @@ struct CdspSmmuBackend {
             banks > 128u || (numPages + banks) * kPageBytes > kAppsSmmuSize || oas != 1u) {
             return false;
         }
+        hwBanks = banks;
 
         bool used[128]{};
         bool covered[kMaxSidsPerCb]{};
