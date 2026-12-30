@@ -77,6 +77,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 }
 #include "Sm8750Cdsp.h"
 #include "Sm8750CdspSsr.h"
+#include "Sm8750CdspPowerPolicy.h"
 
 namespace {
 // IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
@@ -1320,18 +1321,107 @@ struct CdspTxSlot {
     uint8_t data[kCdspTxMaxBytes];
 };
 IOLock *gCdspTxLock = nullptr;
+IOLock *gCdspPolicyLock = nullptr;
 CdspTxSlot gCdspTxQueue[kCdspTxDepth]{};
 uint32_t gCdspTxHead = 0, gCdspTxCount = 0;
 using CdspRxCallback = void (*)(uint64_t generation, const uint8_t *data, uint32_t bytes);
 CdspRxCallback gCdspRxCb = nullptr;
 
+struct CdspPolicyVoteOps {
+    bool ready = false;
+    uint32_t cxAddr = 0, nspAddr = 0, co0Addr = 0;
+    uint32_t cxLevels[4]{};
+    uint32_t nspLevels[4]{};
+
+    bool ensureReady() {
+        if (ready) return true;
+        auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        if (!db) return false;
+        bool ok = readCmdDb(db);
+        QcomRpmhResource cx = {}, nsp = {}, co0 = {};
+        uint32_t cxMax = 0, nspMax = 0;
+        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &cx) && cx.address &&
+            !qcom_rpmh_level_index(&cx, UINT32_MAX, &cxMax) && cxMax &&
+            !qcom_cmd_db_find(db, kCmdDbSize, "nsp.lvl", &nsp) && nsp.address &&
+            !qcom_rpmh_level_index(&nsp, UINT32_MAX, &nspMax) && nspMax &&
+            !qcom_cmd_db_find(db, kCmdDbSize, Sm8750Cdsp::kAuxBcmName, &co0) &&
+            co0.address && (co0.address >> 16) == 5u) {
+            cxAddr = cx.address;
+            nspAddr = nsp.address;
+            co0Addr = co0.address;
+            cxLevels[0] = 0u;
+            cxLevels[1] = 1u;
+            cxLevels[2] = (cxMax > 1u) ? (cxMax / 2u) : cxMax;
+            cxLevels[3] = cxMax;
+            nspLevels[0] = 0u;
+            nspLevels[1] = 1u;
+            nspLevels[2] = (nspMax > 1u) ? (nspMax / 2u) : nspMax;
+            nspLevels[3] = nspMax;
+            ready = true;
+        }
+        IOFreeData(db, kCmdDbSize);
+        return ready;
+    }
+
+    bool voteRail(const char *rail, uint32_t level) {
+        if (!rail || level > Sm8750CdspPowerPolicy::PerfTurbo) return false;
+        if (!strcmp(rail, "mxc.lvl")) return false; // shared rail: never touched by policy
+        if (!ensureReady()) return false;
+        if (!strcmp(rail, "cx.lvl")) {
+            const int rc = sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, cxAddr, cxLevels[level]);
+            say("CDSP policy rail cx.lvl -> lvl=%u (arc=%u) rc=%d", level, cxLevels[level], rc);
+            return rc == 0;
+        }
+        if (!strcmp(rail, "nsp.lvl")) {
+            const int rc = sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, nspAddr, nspLevels[level]);
+            say("CDSP policy rail nsp.lvl -> lvl=%u (arc=%u) rc=%d", level, nspLevels[level], rc);
+            return rc == 0;
+        }
+        return false;
+    }
+
+    bool voteInterconnect(uint32_t level) {
+        if (!ensureReady()) return false;
+        const uint32_t word = level ? Sm8750Cdsp::kAuxBcmOn : Sm8750Cdsp::kAuxBcmOff;
+        return writeBatch(&co0Addr, &word, 1u, level ? "CDSP policy CO0 on" : "CDSP policy CO0 off") == 0;
+    }
+};
+
 struct CdspSession {
     Sm8750Cdsp edge;
     Sm8750CdspSsr ssr;
+    Sm8750CdspPowerPolicy policy;
+    CdspPolicyVoteOps voteOps;
     CdspOwner owner;
     alignas(8) uint8_t rxIntents[kCdspRxIntentCount * kCdspRxIntentSize];
 };
 CdspSession *gCompute;
+
+void tickComputeIdle() {
+    if (!gCompute || !gCdspPolicyLock) return;
+    IOLockLock(gCdspPolicyLock);
+    const auto before = gCompute->policy.state;
+    const uint32_t beforeLvl = gCompute->policy.heldNspLevel;
+    gCompute->policy.tickIdle(gCompute->voteOps, nowMs());
+    const auto after = gCompute->policy.state;
+    const uint32_t afterLvl = gCompute->policy.heldNspLevel;
+    const bool zeroVotes = gCompute->policy.hasZeroResidualVotes();
+    IOLockUnlock(gCdspPolicyLock);
+    if (before != after || beforeLvl != afterLvl) {
+        say("CDSP policy idle transition state %u -> %u nsp %u -> %u zeroVotes=%u",
+            unsigned(before), unsigned(after), beforeLvl, afterLvl, zeroVotes ? 1u : 0u);
+    }
+}
+
+bool computeNeedsIdleTick() {
+    if (!gCompute || !gCdspPolicyLock) return false;
+    IOLockLock(gCdspPolicyLock);
+    const bool need = (gCompute->policy.state == Sm8750CdspPowerPolicy::Active) &&
+                      (gCompute->policy.inflightInvokes == 0u) &&
+                      (gCompute->policy.heldNspLevel > 0u || gCompute->policy.activeSessions == 0u);
+    IOLockUnlock(gCdspPolicyLock);
+    return need;
+}
 uint32_t gComputeDemand;
 
 void cdspGlinkReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -1377,7 +1467,14 @@ void serviceCompute() {
     auto before = edge.state;
     edge.service(gCompute->owner);
     if (before != edge.state) {
-        if (edge.state == Sm8750Cdsp::Online) ssr.markOnline(edge.generation);
+        if (edge.state == Sm8750Cdsp::Online) {
+            ssr.markOnline(edge.generation);
+            if (gCdspPolicyLock) {
+                IOLockLock(gCdspPolicyLock);
+                gCompute->policy.start(nowMs());
+                IOLockUnlock(gCdspPolicyLock);
+            }
+        }
         else if (before == Sm8750Cdsp::Online && (edge.state == Sm8750Cdsp::Fault || edge.state == Sm8750Cdsp::Quarantined)) {
             ssr.trip(Sm8750CdspSsr::ReasonSmp2pFatal, nowMs(), [](uint64_t) {});
         }
@@ -1410,6 +1507,7 @@ void startCompute() {
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;
     if (!gCdspTxLock) gCdspTxLock = IOLockAlloc();
+    if (!gCdspPolicyLock) gCdspPolicyLock = IOLockAlloc();
     edge.rxStorage = gCompute->rxIntents;
     edge.rxIntentSize = kCdspRxIntentSize;
     edge.rxIntentCount = kCdspRxIntentCount;
@@ -1423,7 +1521,14 @@ void startCompute() {
         return;
     }
     edge.handshake(owner);
-    if (edge.state == Sm8750Cdsp::Online) gCompute->ssr.markOnline(edge.generation);
+    if (edge.state == Sm8750Cdsp::Online) {
+        gCompute->ssr.markOnline(edge.generation);
+        if (gCdspPolicyLock) {
+            IOLockLock(gCdspPolicyLock);
+            gCompute->policy.start(nowMs());
+            IOLockUnlock(gCdspPolicyLock);
+        }
+    }
     publishComputeState(edge);
     uint32_t inBytes = 0, rxBytes = 0;
     auto *rawIn = itemIn(owner.part, ERHAI_CDSP_SMP2P_IN, &inBytes);
@@ -1787,10 +1892,14 @@ void adspThread(void *, wait_result_t) {
     // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
     // control reply carries a bounded deadline.
     for (;;) {
-        if (ERHAI_CDSP_VERIFIED) computePower();
+        if (ERHAI_CDSP_VERIFIED) {
+            computePower();
+            tickComputeIdle();
+        }
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 0) | (pending ? kEvSend : 0));
+        const uint32_t waitMs = pending ? 1000u : (ERHAI_CDSP_VERIFIED && computeNeedsIdleTick() ? 250u : 0u);
+        service(waitEvents(waitMs) | (pending ? kEvSend : 0));
     }
 }
 
@@ -2014,6 +2123,73 @@ extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
     IOLockUnlock(gCdspTxLock);
     wake(kEvCdsp);
     return QcomGlinkOk;
+}
+
+extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint32_t perfLevel,
+                                         uint32_t latencyUs, uint32_t *outActiveLevel,
+                                         uint32_t *outVoteCount, uint32_t *outIdleSuspended,
+                                         uint32_t *outStateFlags) {
+    if (!gCompute || !gCdspPolicyLock) return ENODEV;
+    IOLockLock(gCdspPolicyLock);
+    auto &pol = gCompute->policy;
+    auto &ops = gCompute->voteOps;
+    const uint64_t tNow = nowMs();
+    pol.tickIdle(ops, tNow);
+    struct { uint32_t activePerfLevel; uint32_t dvfsVoteCount; uint32_t idleSuspended; uint32_t reserved; } out{};
+    int rc = 0;
+    uint32_t extraFlags = 0u;
+    if (req == 6u) {
+        if (perfLevel == 0u) {
+            pol.tickIdle(ops, tNow + latencyUs);
+            out = {pol.heldNspLevel, pol.activeVoteCount, pol.state == Sm8750CdspPowerPolicy::IdleSuspended ? 1u : 0u, 0u};
+        } else if (perfLevel == 1u) {
+            const bool sleepOk = pol.beginSleep(ops, tNow);
+            const bool zeroDuringSleep = pol.hasZeroResidualVotes();
+            const bool wakeOk = pol.completeWake(ops, tNow + 10u);
+            say("CDSP policy controlled sleep/wake self-test: sleepOk=%u zeroVotes=%u wakeOk=%u state=%u nsp=%u",
+                sleepOk ? 1u : 0u, zeroDuringSleep ? 1u : 0u, wakeOk ? 1u : 0u,
+                unsigned(pol.state), pol.heldNspLevel);
+            if (sleepOk && zeroDuringSleep && wakeOk) extraFlags |= 0x200u;
+            else rc = EIO;
+            out = {pol.heldNspLevel, pol.activeVoteCount, pol.state == Sm8750CdspPowerPolicy::IdleSuspended ? 1u : 0u, 0u};
+        } else {
+            rc = EINVAL;
+        }
+    } else {
+        Sm8750CdspPowerPolicy::ControlReq in{req, perfLevel, latencyUs, 0u};
+        rc = pol.handleControl(ops, sessionId, in, tNow, out);
+    }
+    const uint32_t flags = static_cast<uint32_t>(pol.state) | (pol.hasZeroResidualVotes() ? 0x100u : 0u) | extraFlags;
+    IOLockUnlock(gCdspPolicyLock);
+    if (outActiveLevel) *outActiveLevel = out.activePerfLevel;
+    if (outVoteCount) *outVoteCount = out.dvfsVoteCount;
+    if (outIdleSuspended) *outIdleSuspended = out.idleSuspended;
+    if (outStateFlags) *outStateFlags = flags;
+    wake(kEvCdsp);
+    return rc;
+}
+
+extern "C" void sm8750_cdsp_power_release_session(uint32_t sessionId) {
+    if (!gCompute || !gCdspPolicyLock || !sessionId) return;
+    IOLockLock(gCdspPolicyLock);
+    (void)gCompute->policy.releaseSession(gCompute->voteOps, sessionId, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
+    wake(kEvCdsp);
+}
+
+extern "C" bool sm8750_cdsp_power_begin_invoke(void) {
+    if (!gCompute || !gCdspPolicyLock) return true;
+    IOLockLock(gCdspPolicyLock);
+    const bool ok = gCompute->policy.beginInvoke(gCompute->voteOps, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
+    return ok;
+}
+
+extern "C" void sm8750_cdsp_power_end_invoke(void) {
+    if (!gCompute || !gCdspPolicyLock) return;
+    IOLockLock(gCdspPolicyLock);
+    gCompute->policy.endInvoke(gCompute->voteOps, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
 }
 
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}

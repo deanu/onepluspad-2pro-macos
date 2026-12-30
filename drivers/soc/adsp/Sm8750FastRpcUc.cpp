@@ -21,6 +21,13 @@ extern "C" uint64_t sm8750_adsp_now_ms(void);
 extern "C" int sm8750_cdsp_assign_mem(uint64_t phys, uint64_t size, bool toCdsp);
 extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes);
 extern "C" void sm8750_cdsp_glink_register_rx(void (*cb)(uint64_t generation, const uint8_t *data, uint32_t bytes));
+extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint32_t perfLevel,
+                                         uint32_t latencyUs, uint32_t *outActiveLevel,
+                                         uint32_t *outVoteCount, uint32_t *outIdleSuspended,
+                                         uint32_t *outStateFlags);
+extern "C" void sm8750_cdsp_power_release_session(uint32_t sessionId);
+extern "C" bool sm8750_cdsp_power_begin_invoke(void);
+extern "C" void sm8750_cdsp_power_end_invoke(void);
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 namespace {
@@ -799,6 +806,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             }
         }
         if (fActiveInvokes) --fActiveInvokes;
+        sm8750_cdsp_power_end_invoke();
         fAsyncRes[idx] = {};
     }
 
@@ -922,6 +930,9 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             }
         } else {
             IOLog("Sm8750FastRpc: SMMU detach failed for cb %u, keeping tables/buffers pinned\n", fComputeCb);
+        }
+        if (fSessionId) {
+            sm8750_cdsp_power_release_session(fSessionId);
         }
         if (detached && fSessionId && gArbiter && gArbiterLock) {
             IOLockLock(gArbiterLock);
@@ -1207,9 +1218,11 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         }
         int32_t dspRet = 0;
         const uint32_t timeoutMs = in.timeoutMs ? in.timeoutMs : kDefaultRpcTimeoutMs;
+        (void)sm8750_cdsp_power_begin_invoke();
         const uint32_t invokeTid = fastrpc::deriveInvokeTid(fClientId, metaSlot);
         const IOReturn kr = sendAndWaitRpcLocked(fClientId, invokeTid, fPd, in.handle, in.sc,
                                                  metaIova, kPageBytes, timeoutMs, dspRet);
+        sm8750_cdsp_power_end_invoke();
         fMetaSlots.release(metaSlot);
         for (uint32_t i = 0; i < in.argCount; ++i) {
             if (argSlots[i] >= 0 && fMaps[argSlots[i]].busyCount) --fMaps[argSlots[i]].busyCount;
@@ -1332,6 +1345,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             res.argSlots[i] = argSlots[i];
             if (argSlots[i] >= 0) ++fMaps[argSlots[i]].busyCount;
         }
+        (void)sm8750_cdsp_power_begin_invoke();
         ++fActiveInvokes;
 
         bzero(&out, sizeof(out));
@@ -1421,6 +1435,22 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             if (rc == ENOSPC) return kIOReturnNoResources;
             if (rc == EINVAL) return kIOReturnBadArgument;
             if (rc == ENOENT) return kIOReturnNotFound;
+            return rc ? kIOReturnError : kIOReturnSuccess;
+        }
+        if (in.request == Sm8750FastRpcControlSetPerf ||
+            in.request == Sm8750FastRpcControlQueryPerf ||
+            in.request == Sm8750FastRpcControlPowerSelfTest) {
+            uint32_t activeLvl = 0, votes = 0, idleSusp = 0, flags = 0;
+            const int rc = sm8750_cdsp_power_control(fSessionId, in.request, in.perfLevel, in.latencyUs,
+                                                     &activeLvl, &votes, &idleSusp, &flags);
+            out.activePerfLevel = activeLvl;
+            out.dvfsVoteCount = votes;
+            out.idleSuspended = idleSusp;
+            out.reserved = flags;
+            if (rc == EINVAL) return kIOReturnBadArgument;
+            if (rc == EBUSY) return kIOReturnBusy;
+            if (rc == ENOMEM) return kIOReturnNoMemory;
+            if (rc == ENODEV) return kIOReturnNotReady;
             return rc ? kIOReturnError : kIOReturnSuccess;
         }
         return kIOReturnNotReady;
