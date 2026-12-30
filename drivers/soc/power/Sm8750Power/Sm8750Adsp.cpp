@@ -70,6 +70,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include "Sm8750DspPas.h"
 #include "Sm8750Adsp.h"
 #include "AdspHealth.h"
 #include "ErhaiAdspBoard.h"
@@ -648,12 +649,11 @@ template <typename F> bool secure(const char *what, F call) {
         r.busy, (unsigned long long)us);
     return status == Sm8750ScmOk;
 }
-void shutdownPas(uint32_t pas) {
-    const uint64_t args[4] = {pas, 0, 0, 0};
+bool shutdownPas(uint32_t pas) {
     char what[32];
     snprintf(what, sizeof what, "PAS %u shutdown", pas);
-    secure(what, [&](Sm8750SmcResult *out) {
-        return Sm8750ScmCall(&gScm, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out);
+    return secure(what, [&](Sm8750SmcResult *out) {
+        return sm8750_dsp_shutdown(&gScm, pas, out);
     });
 }
 
@@ -672,6 +672,7 @@ struct Image {  // plain data, zero at start: the two live in static storage (a 
     uint64_t size;
     QcomMdtImage mdt;
     IOBufferMemoryDescriptor *meta;
+    bool initialized;  // PAS shutdown is valid only after init_image succeeded.
 };
 Image gDtbImage, gAdspImage;
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sm8750_fw_read(context, offset, to, length);}
@@ -681,6 +682,7 @@ void release(Image &image) {
     image.file = nullptr; image.meta = nullptr;
 }
 int openImage(Image &image, const char *path) {
+    image.initialized = false;
     int rc = sm8750_fw_open(path, &image.file, &image.size);
     if (rc) {image.file = nullptr; return rc;}
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
@@ -787,6 +789,7 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
     if (!beginOf(firstStep, 1, name)) return 1;
     snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, pas, phys, r);})) return -1;
+    image.initialized = true;
     stageOf(firstStep, 1);
     if (image.mdt.relocatable) {
         if (!beginOf(firstStep, 2, name)) return 1;
@@ -1071,20 +1074,20 @@ bool enableDoorbells() {
     return true;
 }
 
-int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
+int openPair(Image &dtb, Image &main, const char *stem, const char *source, char *path, size_t size) {
     const bool modem = !strcmp(source, "modem:");
-    snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
+    snprintf(path, size, modem ? "%s%s_dtb" : "%s/%s_dtb.mbn", source, stem);
     int rc = openImage(dtb, path);
     if (rc) return rc;
-    snprintf(path, size, modem ? "%sadsp" : "%s/adsp.mbn", source);
-    if ((rc = openImage(adsp, path))) release(dtb);
+    snprintf(path, size, modem ? "%s%s" : "%s/%s.mbn", source, stem);
+    if ((rc = openImage(main, path))) release(dtb);
     return rc;
 }
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
     const char *source = chosen ? chosen : "modem:";
     for (unsigned i = 0;; ++i) {
-        const int rc = openPair(dtb, adsp, source, path, size);
+        const int rc = openPair(dtb, adsp, "adsp", source, path, size);
         if (!rc) return 0;
         if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable
         if (i == sizeof pauses / sizeof pauses[0]) return rc;
