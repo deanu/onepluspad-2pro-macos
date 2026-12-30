@@ -11,7 +11,8 @@ HERE = Path(__file__).resolve().parent
 
 def build_tool(work: Path, out_dir: Path, name: str, ident: str, srcs: tuple[str, ...],
                sdk: str, cc: str, ld: str, signer: str,
-               extra_frameworks: tuple[str, ...] = ()) -> None:
+               extra_frameworks: tuple[str, ...] = (),
+               extra_libs: tuple[str, ...] = ()) -> None:
     binary = out_dir / name
     objs = []
     for src in srcs:
@@ -30,7 +31,7 @@ def build_tool(work: Path, out_dir: Path, name: str, ident: str, srcs: tuple[str
     subprocess.run([
         ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
         '-syslibroot', sdk, '-o', binary, *objs,
-        *fw_args, '-lSystem',
+        *fw_args, *extra_libs, '-lSystem',
     ], check=True)
     subprocess.run([
         signer, 'sign', '--config-file', '/dev/null',
@@ -68,6 +69,9 @@ def main():
                extra_frameworks=('IOSurface',))
     build_tool(work, out_dir, 'erhai-npu-hmx-probe', 'org.erhai.npu-hmx-probe',
                ('libcdsprpc.c', 'erhai-npu-hmx-probe.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npu-ane-verify', 'org.erhai.npu-ane-verify',
+               ('erhai_mil_graph.c', 'erhai-npu-ane-verify.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',), extra_libs=('-lobjc',))
 
 
 if __name__ == '__main__':

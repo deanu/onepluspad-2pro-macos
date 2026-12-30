@@ -27,8 +27,10 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
 #endif
+#include "../../drivers/common/ane/VirtualAneAbi.h"
 
 #include "cdsprpc.h"
 #include "erhai_llm_abi.h"
@@ -173,6 +175,13 @@ struct npud_daemon {
     pthread_mutex_t   idle_lock;
     pthread_cond_t    idle_cond;
     int               idle_stop;
+
+    int               ane_bridge;
+    pthread_t         ane_thr;
+    int               ane_thr_started;
+    uint64_t          ane_jobs_completed;
+    uint64_t          ane_jobs_failed;
+    npud_graph_slot_t ane_graphs[64];
 };
 
 static int npud_dma_alloc_locked(npud_daemon_t *d, npud_dma_t *m, size_t len, uint32_t flags) {
@@ -1922,10 +1931,386 @@ static void *npud_client_thread(void *arg) {
     return NULL;
 }
 
+#ifdef __APPLE__
+static npud_graph_slot_t *npud_ane_find_graph(npud_daemon_t *d, uint32_t graph_id) {
+    if (graph_id == 0u) return NULL;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (d->ane_graphs[i].used && d->ane_graphs[i].graph_id == graph_id) {
+            return &d->ane_graphs[i];
+        }
+    }
+    return NULL;
+}
+
+static void npud_ane_handle_compile(npud_daemon_t *d, const ErhaiAneBrokerJobOut *job,
+                                    ErhaiAneBrokerCompleteIn *comp) {
+    const ErhaiAneCompileIn *cin = &job->payload.compile;
+    IOSurfaceRef ir_sf = NULL, w_sf = NULL;
+    int ir_locked = 0, w_locked = 0;
+    const void *ir_ptr = NULL;
+    const void *w_ptr = NULL;
+    int rc = 0;
+
+    if (cin->ir_surface_id != 0u) {
+        ir_sf = IOSurfaceLookup(cin->ir_surface_id);
+        if (!ir_sf || IOSurfaceGetAllocSize(ir_sf) < cin->ir_len) {
+            rc = ENOENT;
+        } else if (IOSurfaceLock(ir_sf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+            rc = EACCES;
+        } else {
+            ir_locked = 1;
+            ir_ptr = IOSurfaceGetBaseAddress(ir_sf);
+        }
+    } else if (cin->ir_len <= ERHAI_ANE_MAX_INLINE_IR) {
+        ir_ptr = cin->inline_ir;
+    } else {
+        rc = EINVAL;
+    }
+
+    if (rc == 0 && cin->weights_len > 0u) {
+        w_sf = IOSurfaceLookup(cin->weights_surface_id);
+        if (!w_sf || IOSurfaceGetAllocSize(w_sf) < cin->weights_len) {
+            rc = ENOENT;
+        } else if (IOSurfaceLock(w_sf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+            rc = EACCES;
+        } else {
+            w_locked = 1;
+            w_ptr = IOSurfaceGetBaseAddress(w_sf);
+        }
+    }
+
+    erhai_mil_graph_t *graph = NULL;
+    erhai_mil_compile_report_t report;
+    memset(&report, 0, sizeof(report));
+    if (rc == 0) {
+        erhai_mil_compile_desc_t cdesc;
+        memset(&cdesc, 0, sizeof(cdesc));
+        cdesc.ir_data = ir_ptr;
+        cdesc.ir_len = cin->ir_len;
+        cdesc.ir_format = cin->ir_format;
+        cdesc.weights_data = w_ptr;
+        cdesc.weights_len = cin->weights_len;
+        cdesc.flags = cin->flags;
+        cdesc.gate.enable_gate = cin->enable_gate;
+        cdesc.gate.verify_first_run = cin->verify_first_run;
+        cdesc.gate.min_cosine = (cin->min_cosine_x1e6 > 0u) ? ((float)cin->min_cosine_x1e6 / 1e6f) : 0.999f;
+        cdesc.gate.max_abs_err = (cin->max_abs_err_x1e6 > 0u) ? ((float)cin->max_abs_err_x1e6 / 1e6f) : 1e-2f;
+        cdesc.gate.max_int_err = cin->max_int_err;
+        rc = erhai_mil_compile(&cdesc, &graph, &report);
+    }
+
+    if (rc == 0) {
+        pthread_mutex_lock(&d->dsp_lock);
+        npud_graph_slot_t *slot = NULL;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            if (!d->ane_graphs[i].used) { slot = &d->ane_graphs[i]; break; }
+        }
+        if (!slot) {
+            erhai_mil_destroy(graph);
+            rc = ENOSPC;
+        } else {
+            memset(slot, 0, sizeof(*slot));
+            slot->used = 1;
+            slot->graph = graph;
+            d->active_graphs++;
+            uint32_t mapped_bufs = 0u;
+            uint64_t mapped_bytes = 0u;
+            if (cin->weights_len > 0u && w_ptr) {
+                rc = npud_dma_alloc_locked(d, &slot->weights, cin->weights_len, SM8750_FASTRPC_MAP_READ);
+                if (rc == 0) {
+                    memcpy(slot->weights.buf, w_ptr, cin->weights_len);
+                    mapped_bufs++;
+                    mapped_bytes += cin->weights_len;
+                }
+            }
+            if (rc == 0) {
+                uint32_t nt = erhai_mil_graph_num_tensors(graph);
+                for (uint32_t tid = 0; tid < nt; ++tid) {
+                    if (erhai_mil_graph_is_io_tensor(graph, tid)) continue;
+                    size_t tbytes = erhai_mil_graph_tensor_bytes(graph, tid);
+                    rc = npud_dma_alloc_locked(d, &slot->inter[tid], tbytes,
+                                               SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE);
+                    if (rc != 0) break;
+                    mapped_bufs++;
+                    mapped_bytes += tbytes;
+                }
+            }
+            if (rc == 0) {
+                if ((rc = npud_dma_alloc_locked(d, &slot->ml_params, 128u, SM8750_FASTRPC_MAP_READ)) == 0 &&
+                    (rc = npud_dma_alloc_locked(d, &slot->ml_stats, sizeof(erhai_ml_stats_t),
+                                                SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0 &&
+                    (rc = npud_dma_alloc_locked(d, &slot->llm_cfg, sizeof(erhai_llm_gemv_cfg_t),
+                                                SM8750_FASTRPC_MAP_READ)) == 0 &&
+                    (rc = npud_dma_alloc_locked(d, &slot->llm_stats, sizeof(erhai_llm_gemv_stats_t),
+                                                SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0) {
+                    mapped_bufs += 4u;
+                }
+            }
+            if (rc == 0) {
+                slot->graph_id = ++d->next_graph_id;
+                slot->mapped_buffers = mapped_bufs;
+                slot->mapped_bytes = mapped_bytes;
+                comp->broker_graph_id = slot->graph_id;
+                comp->result.compile.num_tensors = report.num_tensors;
+                comp->result.compile.num_nodes = report.num_nodes;
+                comp->result.compile.cdsp_ml_nodes = report.cdsp_ml_nodes;
+                comp->result.compile.cdsp_llm_nodes = report.cdsp_llm_nodes;
+                comp->result.compile.cpu_nodes = report.cpu_nodes;
+                comp->result.compile.unsupported_nodes = report.unsupported_nodes;
+                comp->result.compile.num_inputs = report.num_inputs;
+                comp->result.compile.num_outputs = report.num_outputs;
+                for (uint32_t i = 0; i < ERHAI_ANE_MAX_IO; ++i) {
+                    comp->result.compile.in_bytes[i] = report.in_bytes[i];
+                    comp->result.compile.out_bytes[i] = report.out_bytes[i];
+                }
+            } else {
+                npud_graph_slot_free_locked(d, slot);
+            }
+        }
+        pthread_mutex_unlock(&d->dsp_lock);
+    }
+
+    if (w_locked) IOSurfaceUnlock(w_sf, kIOSurfaceLockReadOnly, NULL);
+    if (w_sf) CFRelease(w_sf);
+    if (ir_locked) IOSurfaceUnlock(ir_sf, kIOSurfaceLockReadOnly, NULL);
+    if (ir_sf) CFRelease(ir_sf);
+    comp->status = rc;
+}
+
+static void npud_ane_handle_eval(npud_daemon_t *d, const ErhaiAneBrokerJobOut *job,
+                                 ErhaiAneBrokerCompleteIn *comp) {
+    const ErhaiAneEvalIn *ein = &job->payload.eval;
+    npud_surf_bind_t binds[ERHAI_MIL_MAX_IO * 2u];
+    uint32_t num_binds = 0u;
+    memset(binds, 0, sizeof(binds));
+    int rc = 0;
+
+    for (uint32_t pass = 0; pass < 2u && rc == 0; ++pass) {
+        uint32_t cnt = (pass == 0u) ? ein->num_inputs : ein->num_outputs;
+        for (uint32_t i = 0; i < cnt && rc == 0; ++i) {
+            uint32_t sid = (pass == 0u) ? ein->in_surface_ids[i] : ein->out_surface_ids[i];
+            uint32_t req_len = (pass == 0u) ? ein->in_lens[i] : ein->out_lens[i];
+            int existing = -1;
+            for (uint32_t b = 0; b < num_binds; ++b) {
+                if (binds[b].surf_id == sid) { existing = (int)b; break; }
+            }
+            if (existing >= 0) {
+                if (pass == 1u) binds[existing].read_only = 0;
+                if (binds[existing].alloc_sz < req_len) rc = EINVAL;
+                continue;
+            }
+            IOSurfaceRef sf = IOSurfaceLookup(sid);
+            if (!sf) { rc = ENOENT; break; }
+            binds[num_binds].surf_id = sid;
+            binds[num_binds].surf = sf;
+            binds[num_binds].read_only = (pass == 0u) ? 1 : 0;
+            binds[num_binds].alloc_sz = IOSurfaceGetAllocSize(sf);
+            if (binds[num_binds].alloc_sz < req_len) { rc = EINVAL; num_binds++; break; }
+            num_binds++;
+        }
+    }
+    for (uint32_t b = 0; b < num_binds && rc == 0; ++b) {
+        IOSurfaceLockOptions lopt = binds[b].read_only ? kIOSurfaceLockReadOnly : 0;
+        if (IOSurfaceLock(binds[b].surf, lopt, NULL) != kIOReturnSuccess) { rc = EACCES; break; }
+        binds[b].locked = 1;
+        binds[b].base = IOSurfaceGetBaseAddress(binds[b].surf);
+        if (!binds[b].base || (((uintptr_t)binds[b].base & 4095u) != 0u)) { rc = EINVAL; break; }
+    }
+
+    if (rc == 0) {
+        pthread_mutex_lock(&d->dsp_lock);
+        npud_graph_slot_t *slot = npud_ane_find_graph(d, job->broker_graph_id);
+        if (!slot) {
+            rc = ENOENT;
+        } else {
+            d->active_dsp_ops++;
+            npud_ensure_awake_locked(d);
+            uint32_t zc_count = 0u;
+            for (uint32_t b = 0; b < num_binds && rc == 0; ++b) {
+                uint32_t mflags = binds[b].read_only
+                                      ? SM8750_FASTRPC_MAP_READ
+                                      : (SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE);
+                size_t map_len = (binds[b].alloc_sz + 4095u) & ~(size_t)4095u;
+                struct Sm8750FastRpcMemMapOut mo;
+                memset(&mo, 0, sizeof(mo));
+                rc = d->mock ? 0 : cdsprpc_mem_map(&d->sess, (uint64_t)(uintptr_t)binds[b].base,
+                                                   map_len, mflags, &mo);
+                if (rc == 0) {
+                    binds[b].dma.buf = binds[b].base;
+                    binds[b].dma.len = binds[b].alloc_sz;
+                    binds[b].dma.map_id = d->mock ? 1u : mo.mapId;
+                    binds[b].dma.mapped = 1;
+                    binds[b].dma.owned_mem = 0;
+                    d->active_mappings++;
+                    zc_count++;
+                }
+            }
+            if (rc == 0) {
+                erhai_mil_eval_desc_t edesc;
+                memset(&edesc, 0, sizeof(edesc));
+                edesc.num_inputs = ein->num_inputs;
+                edesc.num_outputs = ein->num_outputs;
+                edesc.flags = ein->flags;
+                for (uint32_t i = 0; i < ein->num_inputs; ++i) {
+                    edesc.in_surface_ids[i] = ein->in_surface_ids[i];
+                    for (uint32_t b = 0; b < num_binds; ++b) {
+                        if (binds[b].surf_id == ein->in_surface_ids[i]) {
+                            edesc.inputs[i].host_ptr = binds[b].base;
+                            edesc.inputs[i].len = ein->in_lens[i];
+                            edesc.inputs[i].backend_dma = &binds[b].dma;
+                            break;
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < ein->num_outputs; ++i) {
+                    edesc.out_surface_ids[i] = ein->out_surface_ids[i];
+                    for (uint32_t b = 0; b < num_binds; ++b) {
+                        if (binds[b].surf_id == ein->out_surface_ids[i]) {
+                            edesc.outputs[i].host_ptr = binds[b].base;
+                            edesc.outputs[i].len = ein->out_lens[i];
+                            edesc.outputs[i].backend_dma = &binds[b].dma;
+                            break;
+                        }
+                    }
+                }
+                erhai_mil_tensor_view_t inter_views[ERHAI_MIL_MAX_TENSORS];
+                memset(inter_views, 0, sizeof(inter_views));
+                uint32_t nt = erhai_mil_graph_num_tensors(slot->graph);
+                for (uint32_t tid = 0; tid < nt; ++tid) {
+                    if (slot->inter[tid].mapped) {
+                        inter_views[tid].host_ptr = slot->inter[tid].buf;
+                        inter_views[tid].len = slot->inter[tid].len;
+                        inter_views[tid].backend_dma = &slot->inter[tid];
+                    }
+                }
+                edesc.intermediate_views = inter_views;
+                edesc.num_intermediate_views = nt;
+
+                erhai_mil_eval_stats_t estats;
+                memset(&estats, 0, sizeof(estats));
+                npud_graph_ctx_t gctx = { d, slot };
+                erhai_mil_backend_t backend;
+                backend.ctx = &gctx;
+                backend.run_ml_op = npud_graph_run_ml_op;
+                backend.run_llm_gemv = npud_graph_run_llm_gemv;
+                rc = erhai_mil_eval(slot->graph, &edesc, &backend, &estats);
+                if (rc == 0) {
+                    comp->result.eval.cdsp_nodes_run = estats.cdsp_nodes_run;
+                    comp->result.eval.cpu_nodes_run = estats.cpu_nodes_run;
+                    comp->result.eval.gate_fallbacks = estats.gate_fallbacks;
+                    comp->result.eval.unsupported_fallbacks = estats.unsupported_fallbacks;
+                    comp->result.eval.backend_fallbacks = estats.backend_fallbacks;
+                    comp->result.eval.last_fallback_reason = estats.last_fallback_reason;
+                    comp->result.eval.zero_copy_surfaces = zc_count;
+                    comp->result.eval.wall_us = estats.wall_us;
+                    comp->result.eval.dsp_us = estats.dsp_us;
+                    float wc = estats.worst_cos;
+                    if (wc < 0.0f) wc = 0.0f;
+                    if (wc > 1.0f) wc = 1.0f;
+                    comp->result.eval.worst_cos_x1e6 = (uint32_t)(wc * 1e6f + 0.5f);
+                    float me = estats.max_abs_err;
+                    if (me < 0.0f) me = 0.0f;
+                    if (me > 1000.0f) me = 1000.0f;
+                    comp->result.eval.max_abs_err_x1e6 = (uint32_t)(me * 1e6f + 0.5f);
+                }
+            }
+            for (uint32_t b = 0; b < num_binds; ++b) {
+                npud_dma_free_locked(d, &binds[b].dma);
+            }
+            d->active_dsp_ops--;
+            d->last_active_us = npud_now_us();
+        }
+        pthread_mutex_unlock(&d->dsp_lock);
+    }
+
+    for (uint32_t b = 0; b < num_binds; ++b) {
+        if (binds[b].locked) {
+            IOSurfaceUnlock(binds[b].surf, binds[b].read_only ? kIOSurfaceLockReadOnly : 0, NULL);
+        }
+        if (binds[b].surf) CFRelease(binds[b].surf);
+    }
+    comp->status = rc;
+}
+
+static void *npud_ane_broker_thread(void *arg) {
+    npud_daemon_t *d = (npud_daemon_t *)arg;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                   IOServiceMatching(ERHAI_ANE_SERVICE_VIRTIO));
+    if (!svc) {
+        fprintf(stderr, "[erhai-npud] --ane-bridge: %s service not found\n", ERHAI_ANE_SERVICE_VIRTIO);
+        return NULL;
+    }
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), ErhaiAneClientTypeBroker, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+        fprintf(stderr, "[erhai-npud] --ane-bridge: IOServiceOpen(broker) failed kr=0x%x\n", kr);
+        return NULL;
+    }
+    printf("[erhai-npud] --ane-bridge: connected to %s as privileged broker\n", ERHAI_ANE_SERVICE_VIRTIO);
+    fflush(stdout);
+
+    while (!g_stop) {
+        ErhaiAneBrokerDequeueIn deq_in;
+        deq_in.timeout_ms = 500u;
+        deq_in.reserved = 0u;
+        ErhaiAneBrokerJobOut job;
+        memset(&job, 0, sizeof(job));
+        size_t out_sz = sizeof(job);
+        kr = IOConnectCallStructMethod(conn, ErhaiAneSelBrokerDequeue,
+                                       &deq_in, sizeof(deq_in), &job, &out_sz);
+        if (kr == kIOReturnTimeout || kr == kIOReturnAborted) continue;
+        if (kr != KERN_SUCCESS) {
+            fprintf(stderr, "[erhai-npud] --ane-bridge: dequeue failed kr=0x%x\n", kr);
+            break;
+        }
+
+        ErhaiAneBrokerCompleteIn comp;
+        memset(&comp, 0, sizeof(comp));
+        comp.job_id = job.job_id;
+
+        if (job.op == ErhaiAneOpCompile) {
+            npud_ane_handle_compile(d, &job, &comp);
+        } else if (job.op == ErhaiAneOpEvaluate) {
+            npud_ane_handle_eval(d, &job, &comp);
+        } else if (job.op == ErhaiAneOpUnload) {
+            pthread_mutex_lock(&d->dsp_lock);
+            npud_graph_slot_t *slot = npud_ane_find_graph(d, job.broker_graph_id);
+            if (slot) npud_graph_slot_free_locked(d, slot);
+            pthread_mutex_unlock(&d->dsp_lock);
+            comp.status = 0;
+        } else {
+            comp.status = ENOTSUP;
+        }
+
+        pthread_mutex_lock(&d->dsp_lock);
+        d->total_requests++;
+        if (comp.status == 0) d->ane_jobs_completed++;
+        else { d->ane_jobs_failed++; d->failed_requests++; }
+        pthread_mutex_unlock(&d->dsp_lock);
+
+        size_t zero = 0;
+        (void)IOConnectCallStructMethod(conn, ErhaiAneSelBrokerComplete,
+                                        &comp, sizeof(comp), NULL, &zero);
+    }
+
+    IOServiceClose(conn);
+    pthread_mutex_lock(&d->dsp_lock);
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (d->ane_graphs[i].used) npud_graph_slot_free_locked(d, &d->ane_graphs[i]);
+    }
+    pthread_mutex_unlock(&d->dsp_lock);
+    printf("[erhai-npud] --ane-bridge: broker stopped (completed=%llu failed=%llu)\n",
+           (unsigned long long)d->ane_jobs_completed, (unsigned long long)d->ane_jobs_failed);
+    fflush(stdout);
+    return NULL;
+}
+#endif
+
 static void npud_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [--socket <path>] [--dir <skel_dir>] [--shell <shell_path>]\n"
-            "          [--idle-ms <ms>] [--mock] [--verbose]\n",
+            "          [--idle-ms <ms>] [--ane-bridge] [--mock] [--verbose]\n",
             prog);
 }
 
@@ -1945,6 +2330,8 @@ int main(int argc, char **argv) {
             snprintf(d.shell_path, sizeof(d.shell_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) {
             d.idle_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ane-bridge") == 0) {
+            d.ane_bridge = 1;
         } else if (strcmp(argv[i], "--mock") == 0) {
             d.mock = 1;
         } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
@@ -2017,8 +2404,16 @@ int main(int argc, char **argv) {
     if (pthread_create(&d.idle_thr, NULL, npud_idle_thread, &d) == 0) {
         d.idle_thr_started = 1;
     }
+#ifdef __APPLE__
+    if (d.ane_bridge) {
+        if (pthread_create(&d.ane_thr, NULL, npud_ane_broker_thread, &d) == 0) {
+            d.ane_thr_started = 1;
+        }
+    }
+#endif
 
-    printf("[erhai-npud] listening on %s (mock=%d idle_ms=%u)\n", d.sock_path, d.mock, d.idle_ms);
+    printf("[erhai-npud] listening on %s (mock=%d idle_ms=%u ane_bridge=%d)\n",
+           d.sock_path, d.mock, d.idle_ms, d.ane_bridge);
     fflush(stdout);
 
     while (!g_stop) {
@@ -2084,6 +2479,9 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&d.idle_lock);
     if (d.idle_thr_started) {
         pthread_join(d.idle_thr, NULL);
+    }
+    if (d.ane_thr_started) {
+        pthread_join(d.ane_thr, NULL);
     }
 
     /* Shut down any remaining client sockets and wait for client threads to drain. */
