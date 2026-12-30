@@ -9,6 +9,18 @@ def header(config):
         raise ValueError('CDSP live DT, proxy votes and modem images require verification')
     if board['power_domains'] != ['cx', 'mxc', 'nsp']:
         raise ValueError('unexpected CDSP proxy domains')
+    if (board['wdog_spi'], board['stop_bit'], board['stop_ack_bit']) != (0x242, 0, 3):
+        raise ValueError('unexpected CDSP interrupt or SMP2P stop')
+    if (board['clocks'] != ['xo'] or board['dma_coherent'] is not True or
+            board['interconnects'] != [[0x166, 0, 7], [0x19, 1, 7]]):
+        raise ValueError('unexpected CDSP clock, coherency or interconnect')
+    rows = board['compute_cb']
+    if [row[0] for row in rows] != [*range(1, 9), 12, 13, 14]:
+        raise ValueError('unexpected compute context list')
+    for cb, *streams in rows:
+        if not streams or any(not (0 < sid <= 0x7fff and mask in (0, 0x20, 0x40))
+                              for sid, mask in streams):
+            raise ValueError(f'invalid SMMU stream in compute-cb@{cb}')
     ranges = sorted((base, base + size, name) for name, base, size in config['sensors']['reserved'])
     by_name = {}
     end = 0

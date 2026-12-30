@@ -30,6 +30,12 @@ int main()
     r.write(kIdr1,8);
     r.write(kIdr2,kIdr2Ptfs4k|0x20);
     sm8750dsp::Domain<Registers,4> d{r,ids,sizeof r.regs,tick};
+    // OPD2413 IDR0: a conflicting high slot must be seen before allocation.
+    r.write(kIdr0,0x4c017e84);
+    r.write(smrOffset(131),0x80ff1003);
+    assert(!d.bind(root) && !d.bankTouched);
+    r.write(smrOffset(131),0);
+    assert(d.bind(root) && d.nMatches == 4 && d.rollbackSmmu());
     r.write(kIdr0,kIdr0S1ts|3);
     assert(!d.bind(root) && !d.bankTouched);
     r.write(kIdr0,kIdr0S1ts|4);

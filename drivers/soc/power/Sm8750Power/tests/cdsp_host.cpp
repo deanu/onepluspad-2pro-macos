@@ -26,6 +26,19 @@ struct Fixture {
         m.relocatable = m.segment[0].load = 1;
         dtb = main;
     }
+    bool asleep = false;
+    unsigned response = 0, kicks = 0;
+    bool sleeping() {return asleep;}
+    template<class Done> void wait(unsigned ms, Done done) {
+        assert(ms == 5000);
+        if (done()) return;
+        if (edge.state == Edge::Stopping) {
+            assert(qcom_smp2p_out_value(&edge.signals, 0) == 1);
+            assert(edge.send("a", 1) == QcomGlinkNotOpen);
+            bits(response);
+        }
+        done();
+    }
     bool available() {++calls; return availableNow;}
     bool open() {++calls; return true;}
     bool acquire() {++calls; return true;}
@@ -60,10 +73,11 @@ struct Fixture {
     bool prepare(QcomSmp2p &s) {
         qcom_smp2p_init_out(&s, out, 0, 5);
         qcom_smp2p_init_out(&peer, in, 5, 0);
+        assert(qcom_smp2p_add_entry(&s, "master-kernel") == 0);
         return qcom_smp2p_add_entry(&peer, "slave-kernel") == 0;
     }
     uint32_t *inbound() {return in;}
-    void kick() {}
+    void kick() {++kicks;}
     void receive(QcomGlink &) {assert(false);}
     bool connect(QcomGlink &link) {
         QcomGlinkFifo a{offsets, offsets+1, tx, sizeof tx}, b{offsets+2, offsets+3, rx, sizeof rx};
@@ -118,6 +132,46 @@ int main()
         assert(!f.edge.boot(f,true) && f.edge.state == Edge::Quarantined);
         assert(f.stops == 1 && f.order[0] == 18 && !f.drops && !f.closes);
     }
+    {
+        Fixture f;
+        assert(f.edge.boot(f,true) && !f.edge.signals.in);
+        f.asleep = true;
+        f.edge.handshake(f);
+        f.edge.suspend(f);
+        assert(f.edge.state == Edge::Fault && f.stops == 2 && !f.edge.rearm());
+    }
+    for (bool ready : {false, true}) {
+        Fixture f;
+        assert(f.edge.boot(f,true));
+        if (ready) f.bits(2);
+        f.edge.handshake(f);
+        assert(f.edge.state == Edge::Fault && f.stops == 2);
+    }
+    for (unsigned ack : {0u, 8u, 9u, 10u}) {
+        Fixture f;
+        f.boot();
+        f.asleep = true;
+        if (ack == 10) f.bits(10); // stale acknowledgement
+        f.response = ack;
+        unsigned before = f.kicks;
+        f.edge.suspend(f);
+        assert(f.kicks == before + (ack == 10 ? 0 : 2));
+        assert(!qcom_smp2p_out_value(&f.edge.signals,0));
+        assert(f.edge.state == (ack == 8 ? Edge::Stopped : Edge::Fault));
+        f.bits(8);
+        assert(f.stops == 2);
+        if (ack == 8) {
+            assert(f.edge.rearm() && !f.edge.channel && !f.edge.handed && !f.edge.ack);
+            f.asleep = false;
+            f.starts = 0;
+            f.boot();
+            for (unsigned i=0; i<6; ++i) {
+                assert(qcom_glink_poll(&f.remote) >= 0);
+                f.bits(6);
+            }
+            assert(f.edge.state == Edge::Online);
+        } else assert(!f.edge.rearm());
+    }
     for (unsigned cmd : {unsigned(QCOM_GLINK_OPEN), unsigned(QCOM_GLINK_VERSION_ACK)}) {
         Fixture f;
         f.boot();
@@ -139,7 +193,7 @@ int main()
         f.bits(6);
         assert(f.edge.state == Edge::Online && f.edge.send("a",1) == 0);
         if (end) f.bits(end == 1 ? 7 : 0);
-        else f.edge.stop(f,false);
+        else {f.response = 8; f.edge.suspend(f);}
         f.bits(6);
         assert(f.edge.state == (end ? Edge::Fault : Edge::Stopped));
         assert(f.edge.send("a",1) == QcomGlinkNotOpen && f.drops == 1);

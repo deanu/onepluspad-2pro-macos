@@ -30,9 +30,12 @@ struct Sm8750Cdsp {
     };
     static constexpr Region dtb() { return {ERHAI_CDSP_DTB_PAS, ERHAI_CDSP_DTB_BASE, ERHAI_CDSP_DTB_SIZE}; }
     static constexpr Region image() { return {ERHAI_CDSP_PAS, ERHAI_CDSP_IMAGE_BASE, ERHAI_CDSP_IMAGE_SIZE}; }
-    enum State { Off, Starting, Waiting, Negotiating, Online, Stopped, Fault, Quarantined };
+    enum State { Off, Starting, Waiting, Negotiating, Online, Stopping, Stopped, Fault, Quarantined };
     State state;
     bool ownDtb, ownImage, proxy, handed;
+    bool ack, crashed;
+    static constexpr uint32_t stopBit = 1u << ERHAI_CDSP_STOP_BIT;
+    static constexpr uint32_t ackBit = 1u << ERHAI_CDSP_STOP_ACK_BIT;
     QcomSmp2p signals;
     QcomGlink link;
     QcomGlinkChannel *channel;
@@ -51,6 +54,15 @@ struct Sm8750Cdsp {
         state = fault ? Fault : Stopped;
     }
 
+    // A new handshake must not inherit the old channel, ACK or handover.
+    bool rearm() {
+        if (state != Stopped || ownDtb || ownImage || proxy) return false;
+        state = Off;
+        handed = ack = crashed = false;
+        channel = nullptr;
+        return true;
+    }
+
     template<class Owner> bool boot(Owner &owner, bool verified) {
         if (!verified || state != Off || !owner.available()) return false;
         state = Starting;
@@ -66,12 +78,51 @@ struct Sm8750Cdsp {
         return ok;
     }
 
+    // qcom_q6v5_pas.c:334 and qcom_glink_native.c:1260-1265. Give the
+    // whole OPEN exchange one bounded interval, including VERSION and handover.
+    template<class Owner> void handshake(Owner &owner) {
+        const State phases[] = {Waiting, Negotiating};
+        for (State phase : phases) {
+            if (state != phase) continue;
+            owner.wait(5000, [&] {
+                if (owner.sleeping()) return true;
+                service(owner);
+                return state != phase;
+            });
+            if (owner.sleeping()) return;
+            if (state == phase) stop(owner, true);
+        }
+    }
+
+    // qcom_q6v5.c:198-215. A previous ACK cannot satisfy a new request.
+    // On a lost ACK we still shut PAS down but do not automatically reboot.
+    template<class Owner> void suspend(Owner &owner) {
+        if (state != Online && state != Waiting && state != Negotiating) return;
+        if (qcom_smp2p_check_in(signals.in, signals.local_pid, signals.remote_pid)) return stop(owner, true);
+        int index = signals.in ? qcom_smp2p_find_in(&signals, "slave-kernel") : -1;
+        if (index < 0 || (qcom_smp2p_in_value(&signals, index) & (ackBit | 1u))) return stop(owner, true);
+        state = Stopping;
+        if (!qcom_smp2p_update(&signals, 0, stopBit, stopBit)) return stop(owner, true);
+        owner.kick();
+        owner.wait(5000, [&] {
+            service(owner);
+            return ack || crashed;
+        });
+        if (qcom_smp2p_update(&signals, 0, stopBit, 0)) owner.kick();
+        stop(owner, !ack || crashed);
+    }
+
     template<class Owner> void service(Owner &owner) {
-        if (state != Waiting && state != Negotiating && state != Online) return;
+        if (state != Waiting && state != Negotiating && state != Online && state != Stopping) return;
         if (!signals.in) signals.in = owner.inbound();
         if (!signals.in && state == Waiting) return;
         uint32_t value, changed;
         if (qcom_smp2p_service(&signals, "slave-kernel", &value, &changed)) owner.kick();
+        if (state == Stopping) {
+            crashed |= (value & 1) || signals.ssr_acked;
+            ack |= (value & changed & ackBit) != 0;
+            return;
+        }
         // fatal wins over coincident ready/handover. Never reconnect across a restart.
         if ((value & 1) || signals.ssr_acked || (!(value & 2) && state != Waiting)) return stop(owner, true);
         if ((value & 4) && !handed) {

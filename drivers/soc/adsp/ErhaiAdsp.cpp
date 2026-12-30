@@ -7,6 +7,9 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
 #include "Sm8750Adsp.h"
+#include "ErhaiCdspBoard.h"
+#include <Sm8750PowerContract.h>
+extern "C" bool sm8750_cdsp_power(bool on);
 extern "C" void sm8750_adsp_wake_drain(void);
 
 namespace {
@@ -63,9 +66,19 @@ public:
         if(!publish()){owner=nullptr;thread_call_free(notify);notify=nullptr;return false;}
         retain();
         setProperty("IOPlatformWakeAction", 80000u, 32);
+        unsigned request = 0;
+        if (PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) && request == 1) {
+            if (!ERHAI_CDSP_VERIFIED) IOLog("CDSP blocked: unverified board and firmware\n");
+            else if (sm8750power::join(this) != kIOReturnSuccess) IOLog("CDSP blocked: PM join failed\n");
+        }
         sm8750_adsp_start();
         registerService();
         return true;
+    }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        // Sm8750PowerContract.h: async acknowledgement, 30 s watchdog.
+        if (sm8750_cdsp_power(state == sm8750power::kOn)) return 30000000;
+        return kIOPMAckImplied;
     }
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override {
         if (name && name->isEqualTo("IOPlatformWakeAction")) {
@@ -76,3 +89,8 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(ErhaiAdsp, IOService)
+
+extern "C" void erhai_cdsp_ack(bool safe) {
+    if (!safe) sm8750power::cancelSystemSleep("ErhaiAdsp", "CDSP shutdown unconfirmed");
+    owner->acknowledgeSetPowerState();
+}

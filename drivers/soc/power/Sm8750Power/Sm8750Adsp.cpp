@@ -95,7 +95,13 @@ constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMA
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
 constexpr uint32_t kCdspP2p = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_SMP2P_SIGNAL);
 constexpr uint32_t kCdspGlink = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_GLINK_SIGNAL);
-constexpr uint32_t kEvCdsp = 8;
+constexpr uint32_t kEvCdsp = 8, kEvCdspPower = 32;
+enum : uint32_t { ComputeAsleep, ComputeRequested, ComputeActive, ComputeStopping };
+uint32_t gComputePower = ComputeAsleep;
+bool computeTransition(uint32_t from, uint32_t to) {
+    return __atomic_compare_exchange_n(&gComputePower, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+extern "C" void erhai_cdsp_ack(bool safe);
 void serviceCompute();
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
@@ -1099,6 +1105,8 @@ struct CdspOwner {
     bool enabled, loadState;
     uint32_t votes[3];
     unsigned held;
+    template<class Done> void wait(uint32_t ms, Done done) {waitUntil(ms, done);}
+    bool sleeping() {return __atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) == ComputeStopping;}
     bool available() {
         return !gKnobs.loadFirst && gQmp.state == QcomQmpOpen &&
                !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID, &part);
@@ -1229,14 +1237,28 @@ void startCompute() {
         say("CDSP blocked: unverified live DT, power ownership and modem");
         return;
     }
-    gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
+    if (gCompute) {
+        // Only an acknowledged shutdown with both PAS owners released may rearm.
+        if (!gCompute->edge.rearm()) return;
+        bzero(&gCompute->owner, sizeof gCompute->owner);
+    } else gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
     if (!gCompute) return;
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;
     if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) return;
-    serviceCompute();
-    // qcom_q6v5_pas.c:334, ready timeout. Keep serving ADSP while waiting.
-    if (!waitUntil(5000, [&] {return edge.state != Sm8750Cdsp::Waiting;})) edge.stop(owner, true);
+    edge.handshake(owner);
+    say("CDSP handshake ended in state %u", unsigned(edge.state));
+}
+
+// Only the outer worker loop transitions power. Nested waitUntil calls still
+// pump ADSP and IPCC but cannot recursively start or stop compute.
+void computePower() {
+    if (computeTransition(ComputeRequested, ComputeActive)) startCompute();
+    if (__atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) != ComputeStopping) return;
+    if (gCompute) gCompute->edge.suspend(gCompute->owner);
+    bool safe = !gCompute || gCompute->edge.state != Sm8750Cdsp::Quarantined;
+    __atomic_store_n(&gComputePower, ComputeAsleep, __ATOMIC_RELEASE);
+    erhai_cdsp_ack(safe);
 }
 
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
@@ -1573,10 +1595,10 @@ void adspThread(void *, wait_result_t) {
     const bool dsp = start() && startGlink();
     startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
     if (!dsp) return;
-    startCompute();
     // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
     // control reply carries a bounded deadline.
     for (;;) {
+        if (ERHAI_CDSP_VERIFIED) computePower();
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 0) | (pending ? kEvSend : 0));
@@ -1710,6 +1732,20 @@ extern "C" int sm8750_adsp_send(Sm8750AdspChannel *c, const void *data, uint32_t
 
 extern "C" int sm8750_adsp_on_thread(void) {
     return current_thread() == __atomic_load_n(&gThread, __ATOMIC_ACQUIRE);
+}
+
+// The PM callback only posts work. An off racing the initial start either
+// cancels the request before it runs or gets an asynchronous acknowledgement.
+extern "C" bool sm8750_cdsp_power(bool on) {
+    if (!ERHAI_CDSP_VERIFIED) return false;
+    if (on) {
+        if (computeTransition(ComputeAsleep, ComputeRequested)) wake(kEvCdspPower);
+    } else if (!computeTransition(ComputeRequested, ComputeAsleep) &&
+               computeTransition(ComputeActive, ComputeStopping)) {
+        wake(kEvCdspPower);
+        return true;
+    }
+    return false;
 }
 
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}

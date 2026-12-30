@@ -18,7 +18,7 @@ bool bankTouched = false;
 bool find(Match (&matches)[count], unsigned &nMatches, unsigned &bank, unsigned &cb, unsigned &oas) {
     const unsigned id0 = mmu.read(kIdr0), id1 = mmu.read(kIdr1), id2 = mmu.read(kIdr2);
     unsigned groups = id0 & 255, banks = id1 & 255, pages = 2u << ((id1 >> 28) & 7);
-    if (groups > 128) groups = 128;
+    // NUMSMRG is eight bits. OPD2413 IDR0 reports 132, including slots above 127.
     oas = idr2Oas(id2);
     if (!(id0 & kIdr0S1ts) || !(id2 & kIdr2Ptfs4k) || (id1 >> 31) || !groups || banks < 2 ||
         banks > 128 || (pages + banks)*4096 > bytes || !oas || oas > 5) return false;
