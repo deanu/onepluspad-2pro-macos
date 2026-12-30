@@ -347,9 +347,80 @@ static void test_ggml_to_planar_repack(void) {
     }
 }
 
+static void test_large_k4096_q4_q8_and_fp16_edges(void) {
+    /* Verify bit-exact IEEE-754 fp16->fp32 edge patterns used by HVX qf32 */
+    const uint16_t h_edges[] = {
+        0x0000u, /* +0.0 */
+        0x8000u, /* -0.0 */
+        0x3c00u, /* +1.0 */
+        0xbc00u, /* -1.0 */
+        0x0400u, /* min normal 2^-14 */
+        0x8400u, /* -2^-14 */
+        0x7bffu, /* max normal 65504.0 */
+        0xfbffu  /* -65504.0 */
+    };
+    const float f_expect[] = {
+        0.0f, -0.0f, 1.0f, -1.0f,
+        6.103515625e-5f, -6.103515625e-5f,
+        65504.0f, -65504.0f
+    };
+    for (size_t i = 0; i < sizeof(h_edges) / sizeof(h_edges[0]); ++i) {
+        float got = erhai_fp16_to_fp32(h_edges[i]);
+        assert(got == f_expect[i]);
+    }
+
+    /* Verify K=4096 planar Q4_0 and Q8_0 GEMV matches reference */
+    const uint32_t N = 16, K = 4096;
+    uint32_t seed = 0x20261230u;
+    uint64_t h = 0;
+    erhai_remote_arg_t open_args[1] = { {.buf = {&h, sizeof(h)}} };
+    assert(erhai_llm_skel_handle_invoke(0, make_sc(ERHAI_LLM_METHOD_OPEN, 0, 1), open_args) == 0);
+
+    float *xf = (float *)malloc(K * sizeof(float));
+    float *yf_ref = (float *)malloc(N * sizeof(float));
+    float *yf_got = (float *)malloc(N * sizeof(float));
+    for (uint32_t i = 0; i < K; ++i) xf[i] = erhai_llm_rand_f32(&seed, 1.0f);
+
+    size_t wq4_bytes = (size_t)N * erhai_llm_row_bytes(K, ERHAI_QUANT_Q4_0);
+    uint8_t *Wq4 = (uint8_t *)malloc(wq4_bytes);
+    erhai_llm_fill_q4_0_matrix(Wq4, N, K, &seed, 0.03f);
+    erhai_llm_ref_gemv_q4_0(Wq4, xf, yf_ref, N, K);
+
+    erhai_llm_gemv_cfg_t gcfg = {K, N, ERHAI_QUANT_Q4_0, 4u, 1u, 1u, {0, 0}};
+    erhai_llm_gemv_stats_t gst;
+    erhai_remote_arg_t gargs[5] = {
+        {.buf = {&gcfg, sizeof(gcfg)}},
+        {.buf = {Wq4, (uint32_t)wq4_bytes}},
+        {.buf = {xf, K * sizeof(float)}},
+        {.buf = {yf_got, N * sizeof(float)}},
+        {.buf = {&gst, sizeof(gst)}}
+    };
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_GEMV_BENCH, 3, 2), gargs) == 0);
+    erhai_llm_accuracy_t acc4 = erhai_llm_compare_f32(yf_ref, yf_got, N);
+    assert(acc4.cosine_sim > 0.999999);
+    assert(acc4.max_abs_err < 1e-3);
+
+    size_t wq8_bytes = (size_t)N * erhai_llm_row_bytes(K, ERHAI_QUANT_Q8_0);
+    uint8_t *Wq8 = (uint8_t *)malloc(wq8_bytes);
+    erhai_llm_fill_q8_0_matrix(Wq8, N, K, &seed, 0.01f);
+    erhai_llm_ref_gemv_q8_0(Wq8, xf, yf_ref, N, K);
+
+    gcfg.quant_type = ERHAI_QUANT_Q8_0;
+    gargs[1].buf.pv = Wq8;
+    gargs[1].buf.nLen = (uint32_t)wq8_bytes;
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_GEMV_BENCH, 3, 2), gargs) == 0);
+    erhai_llm_accuracy_t acc8 = erhai_llm_compare_f32(yf_ref, yf_got, N);
+    assert(acc8.cosine_sim > 0.999999);
+    assert(acc8.max_abs_err < 1e-3);
+
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
+    free(xf); free(yf_ref); free(yf_got); free(Wq4); free(Wq8);
+}
+
 int main(void) {
     test_fp16_and_math();
     test_gemv_q4_q8_i8();
+    test_large_k4096_q4_q8_and_fp16_edges();
     test_transformer_fused_prefill_and_decode(ERHAI_QUANT_Q4_0);
     test_transformer_fused_prefill_and_decode(ERHAI_QUANT_Q8_0);
     test_gguf_v3_parser();
