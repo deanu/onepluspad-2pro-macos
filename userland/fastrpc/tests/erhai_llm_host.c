@@ -775,6 +775,42 @@ static void test_q4_128_superblock_and_k1024(void) {
     erhai_llm_accuracy_t acc_t = erhai_llm_compare_f32(tx_ref, tx_got, n_prefill * dim);
     assert(acc_t.nonfinite_count == 0u && acc_t.cosine_sim > 0.9999);
 
+    /* Verify optional 5th input buffer (split ffn_down_w, off_wdown=0) matches 4-buffer output */
+    float *tx_split = (float *)malloc((size_t)n_prefill * dim * sizeof(float));
+    uint16_t *kv_split = (uint16_t *)calloc(kv_cnt, sizeof(uint16_t));
+    for (uint32_t i = 0; i < n_prefill * dim; ++i) tx_split[i] = tx_got[i];
+    /* Re-init tx_split from a fresh deterministic seed and compare 4-buf vs 5-buf */
+    uint32_t seed2 = 0x778899AAu;
+    for (uint32_t i = 0; i < n_prefill * dim; ++i) {
+        tx_ref[i] = erhai_llm_rand_f32(&seed2, 0.3f);
+        tx_split[i] = tx_ref[i];
+    }
+    memset(kv_ref, 0, kv_cnt * sizeof(uint16_t));
+    assert(erhai_llm_ref_transformer_step(&cfg_p, attn_p, ffn_p, norms, tx_ref, kv_ref) == 0);
+    erhai_llm_step_cfg_t cfg_split = cfg_v;
+    cfg_split.off_wdown = 0u;
+    erhai_remote_arg_t sargs5[8] = {
+        {.buf = {&cfg_split, sizeof(cfg_split)}},
+        {.buf = {attn_v, (uint32_t)attn_v_sz}},
+        {.buf = {ffn_v, (uint32_t)(2u * sz_wg_v)}},
+        {.buf = {norms, (uint32_t)(norms_cnt * sizeof(float))}},
+        {.buf = {ffn_v + 2u * sz_wg_v, (uint32_t)sz_wd_v}},
+        {.buf = {tx_split, (uint32_t)(n_prefill * dim * sizeof(float))}},
+        {.buf = {kv_split, (uint32_t)(kv_cnt * sizeof(uint16_t))}},
+        {.buf = {&st, sizeof(st)}}
+    };
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 5, 3), sargs5) == 0);
+    erhai_llm_accuracy_t acc_sp = erhai_llm_compare_f32(tx_ref, tx_split, n_prefill * dim);
+    assert(acc_sp.nonfinite_count == 0u && acc_sp.cosine_sim > 0.9999);
+    /* Also verify 1-token Decode path with 5th input buffer */
+    cfg_p.seq_pos = n_prefill; cfg_p.n_tokens = 1u;
+    cfg_split.seq_pos = n_prefill; cfg_split.n_tokens = 1u;
+    assert(erhai_llm_ref_transformer_step(&cfg_p, attn_p, ffn_p, norms, tx_ref, kv_ref) == 0);
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 5, 3), sargs5) == 0);
+    erhai_llm_accuracy_t acc_spd = erhai_llm_compare_f32(tx_ref, tx_split, dim);
+    assert(acc_spd.nonfinite_count == 0u && acc_spd.cosine_sim > 0.9999);
+    free(tx_split); free(kv_split);
+
     assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
     free(x); free(y_ref); free(y_got); free(w_planar); free(w_v128); free(w_f32);
     free(attn_p); free(ffn_p); free(attn_v); free(ffn_v);

@@ -66,6 +66,7 @@ extern int      HAP_release_VTCM(void *pVA) __attribute__((weak));
 extern int      HAP_power_set(void *context, void *request) __attribute__((weak));
 extern int      sysmon_set_dcvs_v3_core_perf_mode(void *request, uint32_t perf_mode) __attribute__((weak));
 extern int      sysmon_set_dcvs_v3_bus_perf_mode(void *request, uint32_t perf_mode) __attribute__((weak));
+extern int      sysmon_set_dcvs_v3_protected_bus_corners(void *request, uint8_t enable) __attribute__((weak));
 extern int      sysmon_set_ddr_perf_mode(void *request, uint32_t perf_mode) __attribute__((weak));
 extern void    *malloc(size_t n) __attribute__((weak));
 extern void     free(void *p) __attribute__((weak));
@@ -95,14 +96,16 @@ enum {
     ERHAI_HAP_POWER_SET_MIPS_BW  = 1,
     ERHAI_HAP_POWER_SET_HVX      = 5,
     ERHAI_HAP_POWER_SET_APPTYPE  = 6,
-    ERHAI_HAP_POWER_SET_DCVS_V2  = 8,
-    ERHAI_HAP_POWER_SET_DCVS_V3  = 11,
+    ERHAI_HAP_POWER_SET_DCVS_V2  = 7,
+    ERHAI_HAP_POWER_SET_DCVS_V3  = 12,
+    ERHAI_HAP_POWER_SET_HMX      = 13,
 };
 
 enum {
     ERHAI_HAP_APP_COMPUTE        = 4,    /* HAP_POWER_COMPUTE_CLIENT_CLASS */
     ERHAI_HAP_DCVS_PERF_MODE     = 0x10, /* HAP_DCVS_V2_PERFORMANCE_MODE */
     ERHAI_HAP_VCORNER_DISABLE    = 0x10,
+    ERHAI_HAP_VCORNER_TURBO      = 0x80,
     ERHAI_HAP_VCORNER_TURBO_PLUS = 0x90,
     ERHAI_HAP_VCORNER_MAX        = 0xA0,
 };
@@ -114,6 +117,13 @@ typedef struct {
 } erhai_hap_dcvs_params_t;
 
 typedef struct {
+    uint32_t min_corner;
+    uint32_t max_corner;
+    uint32_t target_corner;
+    uint32_t param1;
+} erhai_hap_dcvs_v3_params_t;
+
+typedef struct {
     uint32_t type;
     uint32_t _pad0; /* 8-byte alignment for union containing uint64_t */
     union {
@@ -121,6 +131,9 @@ typedef struct {
         struct {
             uint8_t power_up;
         } hvx;
+        struct {
+            uint8_t power_up;
+        } hmx;
         struct {
             uint8_t  set_mips;
             uint8_t  _pad_m[3];
@@ -137,37 +150,50 @@ typedef struct {
         } mips_bw;
         struct {
             uint8_t  dcvs_enable;
-            uint8_t  _pad_e[3];
-            uint32_t dcvs_option;
+            uint8_t  dcvs_option;
+            uint8_t  set_latency;
+            uint8_t  _pad0;
+            int32_t  latency;
             uint8_t  set_dcvs_params;
             uint8_t  _pad_p[3];
             erhai_hap_dcvs_params_t dcvs_params;
-            uint8_t  set_latency;
-            uint8_t  _pad_l[3];
-            int32_t  latency;
         } dcvs_v2;
         struct {
-            uint8_t  set_dcvs_enable;
-            uint8_t  dcvs_enable;
-            uint8_t  _pad_e[2];
-            uint32_t dcvs_option;
-            uint8_t  set_bus_params;
-            uint8_t  _pad_b[3];
-            erhai_hap_dcvs_params_t bus_params;
-            uint8_t  set_core_params;
-            uint8_t  _pad_c[3];
-            erhai_hap_dcvs_params_t core_params;
-            uint8_t  set_sleep_disable;
-            uint8_t  sleep_disable;
-            uint8_t  _pad_s[2];
-            uint8_t  set_latency;
-            uint8_t  _pad_l[3];
-            int32_t  latency;
-            uint8_t  ext[64]; /* room for sysmon_set_dcvs_v3_*_perf_mode extensions */
+            uint8_t  set_dcvs_enable;      /* +0x08 */
+            uint8_t  dcvs_enable;          /* +0x09 */
+            uint8_t  dcvs_option;          /* +0x0a (1B short-enum) */
+            uint8_t  set_latency;          /* +0x0b */
+            int32_t  latency;              /* +0x0c */
+            uint8_t  set_core_params;      /* +0x10 */
+            uint8_t  _pad_c;               /* +0x11 */
+            uint16_t core_min_corner;      /* +0x12 (2B short-enum) */
+            uint16_t core_max_corner;      /* +0x14 */
+            uint16_t core_target_corner;   /* +0x16 */
+            uint32_t core_param1;          /* +0x18 */
+            uint32_t core_perf_mode;       /* +0x1c */
+            uint32_t core_param3;          /* +0x20 */
+            uint8_t  set_bus_params;       /* +0x24 */
+            uint8_t  _pad_b;               /* +0x25 */
+            uint16_t bus_min_corner;       /* +0x26 (2B short-enum) */
+            uint16_t bus_max_corner;       /* +0x28 */
+            uint16_t bus_target_corner;    /* +0x2a */
+            uint32_t bus_param1;           /* +0x2c */
+            uint32_t bus_perf_mode;        /* +0x30 */
+            uint32_t bus_protected_corners;/* +0x34 */
+            uint8_t  set_duty_cycle;       /* +0x38 */
+            uint8_t  _pad_dc[3];
+            uint32_t active_time;          /* +0x3c */
+            uint32_t period;               /* +0x40 */
+            uint32_t ddr_perf_mode;        /* +0x44 */
+            uint32_t _res[3];              /* +0x48..+0x53 */
+            uint8_t  set_sleep_disable;    /* +0x54 */
+            uint8_t  sleep_disable;        /* +0x55 */
         } dcvs_v3;
-        uint8_t raw[160];
+        uint8_t raw[112]; /* total sizeof(erhai_hap_power_req_t) == 0x78 (120B) */
     } u;
 } erhai_hap_power_req_t;
+
+_Static_assert(sizeof(erhai_hap_power_req_t) == 120u, "HAP_power_request_t must be 120B");
 
 /* ---- Zero-libm / zero-divsf3 / zero-udivsi3 math helpers ---- */
 static inline uint64_t erhai_read_upcycle(void) {
@@ -513,24 +539,40 @@ static void erhai_llm_apply_power(erhai_llm_ctx_t *c, uint32_t enable,
     req.u.hvx.power_up = enable ? 1u : 0u;
     int rc_hvx = HAP_power_set(pctx, &req);
 
-    /* 3. DCVS_v3 Turbo/MAX core + bus corners & sleep disable + high perf_mode */
+    /* 3. Explicit MIPS + DDR Bus BW vote (issued before DCVS_v3 so DCVS_v3 wins) */
+    memset(&req, 0, sizeof(req));
+    req.type = ERHAI_HAP_POWER_SET_MIPS_BW;
+    req.u.mips_bw.set_mips = 1u;
+    req.u.mips_bw.mipsPerThread = enable ? 2500u : 0u;
+    req.u.mips_bw.mipsTotal = enable ? 6000u : 0u;
+    req.u.mips_bw.set_bus_bw = 1u;
+    req.u.mips_bw.bwBytePerSec = enable ? (76ull * 1024ull * 1024ull * 1024ull) : 0ull;
+    req.u.mips_bw.busbwUsagePercentage = enable ? 100u : 0u;
+    req.u.mips_bw.set_latency = 1u;
+    req.u.mips_bw.latency = enable ? 40 : 65535;
+    int rc_mb = HAP_power_set(pctx, &req);
+
+    /* 4. DCVS_v3 MAX core + bus corners (with protected bus corners) & sleep disable */
     memset(&req, 0, sizeof(req));
     req.type = ERHAI_HAP_POWER_SET_DCVS_V3;
     req.u.dcvs_v3.set_dcvs_enable = 1u;
     req.u.dcvs_v3.dcvs_enable = enable ? 0u : 1u; /* 0 = lock at target corner */
     req.u.dcvs_v3.dcvs_option = ERHAI_HAP_DCVS_PERF_MODE;
-    req.u.dcvs_v3.set_bus_params = 1u;
-    req.u.dcvs_v3.bus_params.min_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.bus_params.max_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.bus_params.target_corner = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.set_core_params = 1u;
-    req.u.dcvs_v3.core_params.min_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.core_params.max_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.core_params.target_corner = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
-    req.u.dcvs_v3.set_sleep_disable = 1u;
-    req.u.dcvs_v3.sleep_disable = enable ? 1u : 0u;
     req.u.dcvs_v3.set_latency = 1u;
     req.u.dcvs_v3.latency = enable ? 40 : 65535;
+    req.u.dcvs_v3.set_core_params = 1u;
+    req.u.dcvs_v3.core_min_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.core_max_corner    = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.core_target_corner = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.set_bus_params = 1u;
+    req.u.dcvs_v3.bus_min_corner     = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.bus_max_corner     = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.bus_target_corner  = enable ? ERHAI_HAP_VCORNER_MAX : ERHAI_HAP_VCORNER_DISABLE;
+    req.u.dcvs_v3.set_sleep_disable = 1u;
+    req.u.dcvs_v3.sleep_disable = enable ? 1u : 0u;
+    if (sysmon_set_dcvs_v3_protected_bus_corners) {
+        sysmon_set_dcvs_v3_protected_bus_corners(&req, enable ? 1u : 0u);
+    }
     if (enable) {
         if (sysmon_set_dcvs_v3_core_perf_mode) sysmon_set_dcvs_v3_core_perf_mode(&req, 0u /* HIGH */);
         if (sysmon_set_dcvs_v3_bus_perf_mode)  sysmon_set_dcvs_v3_bus_perf_mode(&req, 0u /* HIGH */);
@@ -538,7 +580,7 @@ static void erhai_llm_apply_power(erhai_llm_ctx_t *c, uint32_t enable,
     }
     int rc_v3 = HAP_power_set(pctx, &req);
 
-    /* 4. DCVS_v2 fallback if v3 returned error */
+    /* 5. DCVS_v2 fallback if v3 returned error */
     int rc_v2 = 0;
     if (rc_v3 != 0) {
         memset(&req, 0, sizeof(req));
@@ -553,19 +595,6 @@ static void erhai_llm_apply_power(erhai_llm_ctx_t *c, uint32_t enable,
         req.u.dcvs_v2.latency = enable ? 40 : 65535;
         rc_v2 = HAP_power_set(pctx, &req);
     }
-
-    /* 5. Explicit MIPS + DDR Bus BW vote */
-    memset(&req, 0, sizeof(req));
-    req.type = ERHAI_HAP_POWER_SET_MIPS_BW;
-    req.u.mips_bw.set_mips = 1u;
-    req.u.mips_bw.mipsPerThread = enable ? 2500u : 0u;
-    req.u.mips_bw.mipsTotal = enable ? 6000u : 0u;
-    req.u.mips_bw.set_bus_bw = 1u;
-    req.u.mips_bw.bwBytePerSec = enable ? (60ull * 1024ull * 1024ull * 1024ull) : 0ull;
-    req.u.mips_bw.busbwUsagePercentage = enable ? 100u : 0u;
-    req.u.mips_bw.set_latency = 1u;
-    req.u.mips_bw.latency = enable ? 40 : 65535;
-    int rc_mb = HAP_power_set(pctx, &req);
 
     c->boost_active = enable ? 1 : 0;
     if (out) {
@@ -3083,6 +3112,7 @@ static int erhai_skel_transformer_step(
     const erhai_llm_step_cfg_t *cfg,
     const uint8_t *attn_w,
     const uint8_t *ffn_w,
+    const uint8_t *ffn_down_w,
     const float *norms_and_rope,
     float *hidden_states,
     uint16_t *kv_cache,
@@ -3368,7 +3398,9 @@ static int erhai_skel_transformer_step(
                     uint64_t p1 = erhai_read_hw_ticks();
                     prof[ERHAI_PROF_QUANT] += (p1 - p0);
 
-                    erhai_skel_gemm4_q(c, ffn_w + f_base + cfg->off_wdown, x_scales_b, x_qs_b, x_q4_lo_b, x_q4_hi_b, x_q4_neg8_b, ffn_out_b, dim, hidden, cfg->weight_quant, btok, nth);
+                    const uint8_t *wdown_ptr = ffn_down_w ? (ffn_down_w + f_base + cfg->off_wdown)
+                                                          : (ffn_w + f_base + cfg->off_wdown);
+                    erhai_skel_gemm4_q(c, wdown_ptr, x_scales_b, x_qs_b, x_q4_lo_b, x_q4_hi_b, x_q4_neg8_b, ffn_out_b, dim, hidden, cfg->weight_quant, btok, nth);
                     weight_bytes += (uint64_t)dim * row_hid;
                     uint64_t p2 = erhai_read_hw_ticks();
                     prof[ERHAI_PROF_DOWN] += (p2 - p1);
@@ -3492,7 +3524,9 @@ static int erhai_skel_transformer_step(
                 uint64_t p1 = erhai_read_hw_ticks();
                 prof[ERHAI_PROF_QUANT] += (p1 - p0);
 
-                erhai_skel_gemv_q(c, ffn_w + f_base + cfg->off_wdown, x_scales, x_qs, x_q4_lo, x_q4_hi, x_q4_neg8, ffn_out, dim, hidden, cfg->weight_quant, cfg->weight_layout, nth);
+                const uint8_t *wdown_ptr = ffn_down_w ? (ffn_down_w + f_base + cfg->off_wdown)
+                                                      : (ffn_w + f_base + cfg->off_wdown);
+                erhai_skel_gemv_q(c, wdown_ptr, x_scales, x_qs, x_q4_lo, x_q4_hi, x_q4_neg8, ffn_out, dim, hidden, cfg->weight_quant, cfg->weight_layout, nth);
                 weight_bytes += (uint64_t)dim * row_hid;
                 uint64_t p2 = erhai_read_hw_ticks();
                 prof[ERHAI_PROF_DOWN] += (p2 - p1);
@@ -3683,19 +3717,21 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
     }
 
     if (method == ERHAI_LLM_METHOD_TRANSFORMER_STEP) {
-        /* in: [0]=cfg, [1]=attn_w, [2]=ffn_w, [3]=norms_and_rope
+        /* in: [0]=cfg, [1]=attn_w, [2]=ffn_w, [3]=norms_and_rope, [4]=ffn_down_w (optional)
          * out: [0]=hidden_states (in/out), [1]=kv_cache (in/out), [2]=stats */
         if (in_n < 4u || out_n < 3u || !pra) return -1;
         const erhai_llm_step_cfg_t *cfg = (const erhai_llm_step_cfg_t *)pra[0].buf.pv;
         const uint8_t *attn_w = (const uint8_t *)pra[1].buf.pv;
         const uint8_t *ffn_w  = (const uint8_t *)pra[2].buf.pv;
         const float   *norms  = (const float *)pra[3].buf.pv;
+        const uint8_t *ffn_down_w = (in_n >= 5u && pra[4].buf.pv && pra[4].buf.nLen > 0u)
+                                  ? (const uint8_t *)pra[4].buf.pv : NULL;
         float         *hidden = (float *)pra[in_n + 0u].buf.pv;
         uint16_t      *kv     = (uint16_t *)pra[in_n + 1u].buf.pv;
         erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)pra[in_n + 2u].buf.pv;
         if (!cfg || !attn_w || !ffn_w || !norms || !hidden || !kv || !st) return -2;
 
-        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, norms, hidden, kv, st);
+        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, ffn_down_w, norms, hidden, kv, st);
         st->status = rc;
         return rc;
     }

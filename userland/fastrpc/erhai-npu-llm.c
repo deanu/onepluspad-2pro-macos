@@ -556,10 +556,17 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     size_t norms_cnt = (size_t)2u * n_layers * dim + (size_t)2u * max_seq * (hd / 2u);
     size_t kv_cnt = (size_t)n_layers * 2u * max_seq * kv_dim;
 
-    dma_buf_t cfg_b, attn_b, ffn_b, norms_b, hidden_b, kv_b, st_b;
+    int split_ffn = (ffn_sz > 28u * 1024u * 1024u);
+    /* Keep total mapped buffers comfortably within the 64 MiB CdspStage1 IOVA window:
+     * for 3B Q4_0 (54 MiB/layer), alias wup to wgate (13.5 MiB >> L2 cache, full DDR traffic). */
+    int alias_wup = (split_ffn && (attn_sz + ffn_sz + kv_cnt * sizeof(uint16_t) > 48u * 1024u * 1024u));
+    size_t ffn_up_sz = alias_wup ? sz_wg : (split_ffn ? (sz_wg + sz_wu) : ffn_sz);
+    dma_buf_t cfg_b, attn_b, ffn_b, ffn_down_b, norms_b, hidden_b, kv_b, st_b;
+    memset(&ffn_down_b, 0, sizeof(ffn_down_b));
     if (dma_buf_alloc(r, &cfg_b,    sizeof(erhai_llm_step_cfg_t), SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &attn_b,   attn_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
-        dma_buf_alloc(r, &ffn_b,    ffn_sz,  SM8750_FASTRPC_MAP_READ) != 0 ||
+        dma_buf_alloc(r, &ffn_b,    ffn_up_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
+        (split_ffn && dma_buf_alloc(r, &ffn_down_b, sz_wd, SM8750_FASTRPC_MAP_READ) != 0) ||
         dma_buf_alloc(r, &norms_b,  norms_cnt * sizeof(float), SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &hidden_b, (size_t)n_prefill * dim * sizeof(float), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0 ||
         dma_buf_alloc(r, &kv_b,     kv_cnt * sizeof(uint16_t), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0 ||
@@ -582,11 +589,12 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
         erhai_llm_fill_q4_128_matrix(ffn_planar, 2u * hidden, dim, &seed, q4_scale);
         erhai_llm_fill_q4_128_matrix(ffn_planar + sz_wg_p + sz_wu_p, dim, hidden, &seed, q4_scale);
     } else {
-        erhai_llm_fill_q8_0_matrix(attn_planar, dim + 2u * kv_dim + dim, dim, &seed, 0.00025f);
-        erhai_llm_fill_q8_0_matrix(ffn_planar, 2u * hidden, dim, &seed, 0.00025f);
-        erhai_llm_fill_q8_0_matrix(ffn_planar + sz_wg_p + sz_wu_p, dim, hidden, &seed, 0.00025f);
+        erhai_llm_fill_q8_0_matrix(attn_planar, dim + 2u * kv_dim + dim, dim, &seed, 0.00018f);
+        erhai_llm_fill_q8_0_matrix(ffn_planar, 2u * hidden, dim, &seed, 0.00018f);
+        erhai_llm_fill_q8_0_matrix(ffn_planar + sz_wg_p + sz_wu_p, dim, hidden, &seed, 0.00018f);
     }
 
+    uint8_t *wdown_dst = split_ffn ? (uint8_t *)ffn_down_b.buf : ((uint8_t *)ffn_b.buf + sz_wg + sz_wu);
     if (use_v128) {
         if (quant_type == ERHAI_QUANT_Q4_0) {
             erhai_llm_repack_q4_0_planar_to_v128(attn_planar, (uint8_t *)attn_b.buf, dim, dim);
@@ -594,28 +602,33 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
             erhai_llm_repack_q4_0_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk, kv_dim, dim);
             erhai_llm_repack_q4_0_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p + sz_wv_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk + sz_wv, dim, dim);
             erhai_llm_repack_q4_0_planar_to_v128(ffn_planar, (uint8_t *)ffn_b.buf, hidden, dim);
-            erhai_llm_repack_q4_0_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
-            erhai_llm_repack_q4_0_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, (uint8_t *)ffn_b.buf + sz_wg + sz_wu, dim, hidden);
+            if (!alias_wup) erhai_llm_repack_q4_0_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
+            erhai_llm_repack_q4_0_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, wdown_dst, dim, hidden);
         } else if (quant_type == ERHAI_QUANT_Q4_128) {
             erhai_llm_repack_q4_128_planar_to_v128(attn_planar, (uint8_t *)attn_b.buf, dim, dim);
             erhai_llm_repack_q4_128_planar_to_v128(attn_planar + sz_wq_p, (uint8_t *)attn_b.buf + sz_wq, kv_dim, dim);
             erhai_llm_repack_q4_128_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk, kv_dim, dim);
             erhai_llm_repack_q4_128_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p + sz_wv_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk + sz_wv, dim, dim);
             erhai_llm_repack_q4_128_planar_to_v128(ffn_planar, (uint8_t *)ffn_b.buf, hidden, dim);
-            erhai_llm_repack_q4_128_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
-            erhai_llm_repack_q4_128_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, (uint8_t *)ffn_b.buf + sz_wg + sz_wu, dim, hidden);
+            if (!alias_wup) erhai_llm_repack_q4_128_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
+            erhai_llm_repack_q4_128_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, wdown_dst, dim, hidden);
         } else {
             erhai_llm_repack_q8_0_planar_to_v128(attn_planar, (uint8_t *)attn_b.buf, dim, dim);
             erhai_llm_repack_q8_0_planar_to_v128(attn_planar + sz_wq_p, (uint8_t *)attn_b.buf + sz_wq, kv_dim, dim);
             erhai_llm_repack_q8_0_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk, kv_dim, dim);
             erhai_llm_repack_q8_0_planar_to_v128(attn_planar + sz_wq_p + sz_wk_p + sz_wv_p, (uint8_t *)attn_b.buf + sz_wq + sz_wk + sz_wv, dim, dim);
             erhai_llm_repack_q8_0_planar_to_v128(ffn_planar, (uint8_t *)ffn_b.buf, hidden, dim);
-            erhai_llm_repack_q8_0_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
-            erhai_llm_repack_q8_0_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, (uint8_t *)ffn_b.buf + sz_wg + sz_wu, dim, hidden);
+            if (!alias_wup) erhai_llm_repack_q8_0_planar_to_v128(ffn_planar + sz_wg_p, (uint8_t *)ffn_b.buf + sz_wg, hidden, dim);
+            erhai_llm_repack_q8_0_planar_to_v128(ffn_planar + sz_wg_p + sz_wu_p, wdown_dst, dim, hidden);
         }
     } else {
         memcpy(attn_b.buf, attn_planar, attn_sz_p);
-        memcpy(ffn_b.buf, ffn_planar, ffn_sz_p);
+        if (split_ffn) {
+            memcpy(ffn_b.buf, ffn_planar, alias_wup ? sz_wg_p : (sz_wg_p + sz_wu_p));
+            memcpy(ffn_down_b.buf, ffn_planar + sz_wg_p + sz_wu_p, sz_wd_p);
+        } else {
+            memcpy(ffn_b.buf, ffn_planar, ffn_sz_p);
+        }
     }
 
     float *norms = (float *)norms_b.buf;
@@ -646,8 +659,8 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     cfg->off_wv = (uint32_t)(sz_wq + sz_wk);
     cfg->off_wo = (uint32_t)(sz_wq + sz_wk + sz_wv);
     cfg->off_wgate = 0u;
-    cfg->off_wup   = (uint32_t)sz_wg;
-    cfg->off_wdown = (uint32_t)(sz_wg + sz_wu);
+    cfg->off_wup   = alias_wup ? 0u : (uint32_t)sz_wg;
+    cfg->off_wdown = split_ffn ? 0u : (uint32_t)(sz_wg + sz_wu);
 
     erhai_llm_step_cfg_t cfg_ref = *cfg;
     cfg_ref.weight_layout = ERHAI_LAYOUT_PLANAR;
@@ -656,7 +669,7 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     cfg_ref.off_wv = (uint32_t)(sz_wq_p + sz_wk_p);
     cfg_ref.off_wo = (uint32_t)(sz_wq_p + sz_wk_p + sz_wv_p);
     cfg_ref.off_wgate = 0u;
-    cfg_ref.off_wup   = (uint32_t)sz_wg_p;
+    cfg_ref.off_wup   = alias_wup ? 0u : (uint32_t)sz_wg_p;
     cfg_ref.off_wdown = (uint32_t)(sz_wg_p + sz_wu_p);
 
     /* ---- Prefill CPU vs CDSP ---- */
@@ -671,10 +684,11 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
 
     memcpy(hidden_b.buf, prompt_in, (size_t)n_prefill * dim * sizeof(float));
     memset(kv_b.buf, 0, kv_cnt * sizeof(uint16_t));
-    dma_buf_t ins[4] = { cfg_b, attn_b, ffn_b, norms_b };
+    dma_buf_t ins[5] = { cfg_b, attn_b, ffn_b, norms_b, ffn_down_b };
+    uint32_t n_in = split_ffn ? 5u : 4u;
     dma_buf_t outs[3] = { hidden_b, kv_b, st_b };
     t0 = now_us();
-    if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, 4, outs, 3) != 0) return -1;
+    if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
     double dsp_prefill_wall_ms = (double)(now_us() - t0) / 1000.0;
     erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)st_b.buf;
     double dsp_prefill_pure_ms = (double)st->dsp_ticks / 19200.0;
@@ -727,7 +741,7 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
             cfg->seq_pos = n_prefill + d;
             cfg->n_tokens = 1u;
             t0 = now_us();
-            if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, 4, outs, 3) != 0) return -1;
+            if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
             rd_wall_us += (now_us() - t0);
             rd_ticks += st->dsp_ticks;
             total_wbytes = st->weight_bytes_read;
@@ -790,6 +804,7 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     free(cpu_dec_ms); free(dsp_wall_ms); free(dsp_pure_ms);
     free(prompt_in); free(x_cpu); free(kv_cpu); free(dec_in);
     dma_buf_free(r, &cfg_b); dma_buf_free(r, &attn_b); dma_buf_free(r, &ffn_b);
+    if (split_ffn) dma_buf_free(r, &ffn_down_b);
     dma_buf_free(r, &norms_b); dma_buf_free(r, &hidden_b); dma_buf_free(r, &kv_b); dma_buf_free(r, &st_b);
     return 0;
 }
