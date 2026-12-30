@@ -2204,3 +2204,12 @@ run = '''
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/fastrpc/tests/session.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "cdsp-stage1"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/smmu/", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/smmu/tests/cdsp_stage1.cpp -o "$OUT/t"
+"$OUT/t"
+'''

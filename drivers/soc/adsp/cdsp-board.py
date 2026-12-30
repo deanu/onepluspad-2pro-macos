@@ -21,6 +21,16 @@ def header(config):
         if not streams or any(not (0 < sid <= 0x7fff and mask in (0, 0x20, 0x40))
                               for sid, mask in streams):
             raise ValueError(f'invalid SMMU stream in compute-cb@{cb}')
+    # Expand masked pairs to exact SIDs. A repeated match in one context
+    # (CB12) is harmless after deduplication. Cross-context matches are not.
+    owners = {}
+    for cb, *streams in rows:
+        for sid, mask in streams:
+            for exact in {sid, sid ^ mask}:
+                owners.setdefault(exact, set()).add(cb)
+    conflicts = {cb for ids in owners.values() if len(ids) > 1 for cb in ids}
+    entries = [f'{{{cb}, {sid:#x}, {int(cb in conflicts)}}}'
+               for sid, ids in sorted(owners.items()) for cb in sorted(ids)]
     ranges = sorted((base, base + size, name) for name, base, size in config['sensors']['reserved'])
     by_name = {}
     end = 0
@@ -30,6 +40,7 @@ def header(config):
         by_name[name] = base, limit - base
         end = limit
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once']
+    lines.append('#define ERHAI_CDSP_STREAMS {' + ', '.join(entries) + '}')
     for key, expected in [('image', 'cdsp'), ('dtb', 'q6-cdsp-dtb'), ('shared', 'global-sync')]:
         if board[key] != expected:
             raise ValueError(f'invalid CDSP {key}')
