@@ -48,6 +48,8 @@ def main():
                ('libcdsprpc.c', 'erhai-npu-smoke.c'), sdk, cc, ld, signer)
     build_tool(work, out_dir, 'erhai-npu-bench', 'org.erhai.npu-bench',
                ('libcdsprpc.c', 'erhai-npu-bench.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npu-llm', 'org.erhai.npu-llm',
+               ('libcdsprpc.c', 'erhai-npu-llm.c'), sdk, cc, ld, signer)
 
 
 if __name__ == '__main__':
