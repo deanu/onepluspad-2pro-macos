@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Cross-build and sign usr/local/bin/{erhai-npu-smoke,erhai-npu-bench} for macOS arm64e."""
+"""Cross-build and sign usr/local/bin/{erhai-npu-smoke,erhai-npu-bench,erhai-npu-llm,erhai-npu-n3-verify,erhai-npud,erhai-npu-ctl} for macOS arm64e."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +10,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def build_tool(work: Path, out_dir: Path, name: str, ident: str, srcs: tuple[str, ...],
-               sdk: str, cc: str, ld: str, signer: str) -> None:
+               sdk: str, cc: str, ld: str, signer: str,
+               extra_frameworks: tuple[str, ...] = ()) -> None:
     binary = out_dir / name
     objs = []
     for src in srcs:
@@ -22,10 +23,14 @@ def build_tool(work: Path, out_dir: Path, name: str, ident: str, srcs: tuple[str
         ], check=True)
         objs.append(obj)
 
+    fw_args = ['-framework', 'CoreFoundation', '-framework', 'IOKit']
+    for fw in extra_frameworks:
+        fw_args.extend(['-framework', fw])
+
     subprocess.run([
         ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
         '-syslibroot', sdk, '-o', binary, *objs,
-        '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lSystem',
+        *fw_args, '-lSystem',
     ], check=True)
     subprocess.run([
         signer, 'sign', '--config-file', '/dev/null',
@@ -52,6 +57,12 @@ def main():
                ('libcdsprpc.c', 'erhai-npu-llm.c'), sdk, cc, ld, signer)
     build_tool(work, out_dir, 'erhai-npu-n3-verify', 'org.erhai.npu-n3-verify',
                ('libcdsprpc.c', 'erhai-npu-n3-verify.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npud', 'org.erhai.npud',
+               ('libcdsprpc.c', 'erhai-npud.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',))
+    build_tool(work, out_dir, 'erhai-npu-ctl', 'org.erhai.npu-ctl',
+               ('erhai-npu-ctl.c',), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',))
 
 
 if __name__ == '__main__':
