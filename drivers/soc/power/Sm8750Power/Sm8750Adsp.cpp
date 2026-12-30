@@ -75,6 +75,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "AdspHealth.h"
 #include "ErhaiAdspBoard.h"
 }
+#include "Sm8750Cdsp.h"
 
 namespace {
 // IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
@@ -92,6 +93,10 @@ constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS, kRscDrv = E
 constexpr uint64_t kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
 constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
+constexpr uint32_t kCdspP2p = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_SMP2P_SIGNAL);
+constexpr uint32_t kCdspGlink = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_GLINK_SIGNAL);
+constexpr uint32_t kEvCdsp = 8;
+void serviceCompute();
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
@@ -405,6 +410,7 @@ void ipccPrimaryIrq(void *) {
         if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
         else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
         else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+        else if (ERHAI_CDSP_VERIFIED && (id == kCdspP2p || id == kCdspGlink)) bits |= kEvCdsp;
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
         wr(gIpcc, kIpccRecvClear, id);
     }
@@ -436,6 +442,7 @@ uint32_t pollHardware() {
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            else if (ERHAI_CDSP_VERIFIED && (id == kCdspP2p || id == kCdspGlink)) bits |= kEvCdsp;
         }
         if (bits) __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
         if (glinkRxPending()) bits |= kEvGlink;
@@ -917,6 +924,7 @@ void serviceGlink() {
     if (up && gStage >= Sm8750AdspGlink && gStage < Sm8750AdspChannelUp) stage(Sm8750AdspChannelUp);
 }
 void service(uint32_t bits) {
+    if (bits & kEvCdsp) serviceCompute();
     ObserveWrite observing;
     if ((bits & kEvAop) && gQmp.ram) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink | kEvSend)) {serviceSmp2p(); watchSoccp();}
@@ -1083,6 +1091,154 @@ int openPair(Image &dtb, Image &main, const char *stem, const char *source, char
     if ((rc = openImage(main, path))) release(dtb);
     return rc;
 }
+// Shared FAT and IPCC stay on the ADSP worker. Board verification must
+// cover XO, interconnect and global-sync before enabling this path.
+struct CdspOwner {
+    Image dtb, main;
+    QcomSmemPartition part;
+    bool enabled, loadState;
+    uint32_t votes[3];
+    unsigned held;
+    bool available() {
+        return !gKnobs.loadFirst && gQmp.state == QcomQmpOpen &&
+               !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID, &part);
+    }
+    bool open() {
+        char dir[80] = {}, path[112];
+        bool chosen = PE_parse_boot_argn("sm8750-cdsp-fw", dir, sizeof dir) && dir[0];
+        return !openPair(dtb, main, "cdsp", chosen ? dir : "modem:", path, sizeof path);
+    }
+    void close() {release(dtb); release(main);}
+    bool powerMessage(bool on) {
+        if (qcom_qmp_send(&gQmp, on ? "{class: image, res: load_state, name: cdsp, val: on}" :
+                                    "{class: image, res: load_state, name: cdsp, val: off}") != QcomQmpSending) return false;
+        loadState = on;
+        // Same AOSS timeout as the ADSP load_state transaction.
+        if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) return true;
+        qcom_qmp_abandon(&gQmp);
+        return false;
+    }
+    bool acquire() {
+        if (!powerMessage(true)) return false;
+        // qcom_q6v5_pas.c:152-174 requests the highest performance state.
+        // Resolve ARC levels from cmd-db as soccpProxy does, never raw votes.
+        auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        if (!db) return false;
+        bool ok = readCmdDb(db);
+        const char *names[] = {"cx.lvl", "mxc.lvl", "nsp.lvl"};
+        for (auto name : names) {
+            QcomRpmhResource resource = {};
+            uint32_t level;
+            if (!ok || qcom_cmd_db_find(db, kCmdDbSize, name, &resource) || !resource.address ||
+                qcom_rpmh_level_index(&resource, UINT32_MAX, &level) || !level) {
+                ok = false;
+                break;
+            }
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, resource.address, level)) {
+                ok = false;
+                break;
+            }
+            votes[held++] = resource.address;
+        }
+        IOFreeData(db, kCmdDbSize);
+        return ok;
+    }
+    bool drop() {
+        bool ok = true;
+        for (unsigned i = held; i; --i)
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, votes[i-1], 0)) ok = false;
+        if (ok) held = 0;
+        return ok;
+    }
+    bool unload() {return !loadState || powerMessage(false);}
+    bool start(Image &fw, Sm8750Cdsp::Region r, bool &owned) {
+        int rc = startImage(fw, r.pas == ERHAI_CDSP_PAS ? "CDSP" : "CDSP DTB", r.pas, r.base, r.size, -1);
+        owned = fw.initialized;
+        return !rc && owned;
+    }
+    bool shutdown(uint32_t pas) {return shutdownPas(pas);}
+    void kick() {ring(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_SMP2P_SIGNAL);}
+    static void bell(void *) {ring(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_GLINK_SIGNAL);}
+    void mask() {
+        if (!enabled) return;
+        wr(gIpcc, kIpccRecvDisable, kCdspP2p);
+        wr(gIpcc, kIpccRecvDisable, kCdspGlink);
+        enabled = false;
+    }
+    volatile uint32_t *words(uint16_t id, uint32_t expected) {
+        uint32_t bytes = 0;
+        auto *data = itemIn(part, id, &bytes);
+        if (!data || bytes != expected || (uintptr_t(data) & 3)) return nullptr;
+        return reinterpret_cast<volatile uint32_t *>(data);
+    }
+    volatile uint32_t *inbound() {return words(ERHAI_CDSP_SMP2P_IN, QCOM_SMP2P_ITEM_BYTES);}
+    bool prepare(QcomSmp2p &signals) {
+        QcomSmp2p previous = {};
+        previous.in = inbound();
+        if (previous.in) {
+            if (qcom_smp2p_check_in(previous.in, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID)) return false;
+            int index = qcom_smp2p_find_in(&previous, "slave-kernel");
+            if (index >= 0 && qcom_smp2p_in_value(&previous, index)) return false;
+        }
+        if (allocItemIn(part, ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES)) return false;
+        auto *out = words(ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES);
+        if (!out) return false;
+        qcom_smp2p_init_out(&signals, out, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID);
+        if (qcom_smp2p_add_entry(&signals, "master-kernel") < 0) return false;
+        enabled = true;
+        wr(gIpcc, kIpccRecvEnable, kCdspP2p);
+        wr(gIpcc, kIpccRecvEnable, kCdspGlink);
+        kick();
+        return true;
+    }
+    bool connect(QcomGlink &link) {
+        // qcom_glink_smem.c:280-306, same descriptor layout as startGlink().
+        if (allocItemIn(part, ERHAI_CDSP_GLINK_DESC, 32) || allocItemIn(part, ERHAI_CDSP_GLINK_TX, kGlinkFifo)) return false;
+        auto *d = words(ERHAI_CDSP_GLINK_DESC, 32);
+        uint32_t bytes = 0;
+        auto *tx = itemIn(part, ERHAI_CDSP_GLINK_TX, &bytes);
+        if (!d || !tx || bytes < kGlinkFifo || (bytes & 7) || d[0] >= bytes || (d[0] & 7)) return false;
+        qcom_glink_init(&link, {d+1, d, tx, bytes},
+                        {d+3, d+2, nullptr, 0}, bell, nullptr);
+        return true;
+    }
+    void receive(QcomGlink &link) {
+        uint32_t bytes = 0;
+        auto *rx = itemIn(part, ERHAI_CDSP_GLINK_RX, &bytes);
+        if (rx && bytes && !(bytes & 7)) qcom_glink_set_rx(&link, rx, bytes);
+    }
+};
+struct CdspSession {
+    Sm8750Cdsp edge;
+    CdspOwner owner;
+};
+CdspSession *gCompute;
+void serviceCompute() {
+    if (!gCompute) return;
+    auto &edge = gCompute->edge;
+    auto before = edge.state;
+    edge.service(gCompute->owner);
+    if (before != edge.state)
+        say("CDSP state %u -> %u handover %u GLINK version agreed %u channel up %u", unsigned(before),
+            unsigned(edge.state), edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
+}
+void startCompute() {
+    unsigned request = 0;
+    if (!PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) || request != 1) return;
+    if (!ERHAI_CDSP_VERIFIED) {
+        say("CDSP blocked: unverified live DT, power ownership and modem");
+        return;
+    }
+    gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
+    if (!gCompute) return;
+    auto &edge = gCompute->edge;
+    auto &owner = gCompute->owner;
+    if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) return;
+    serviceCompute();
+    // qcom_q6v5_pas.c:334, ready timeout. Keep serving ADSP while waiting.
+    if (!waitUntil(5000, [&] {return edge.state != Sm8750Cdsp::Waiting;})) edge.stop(owner, true);
+}
+
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
     const char *source = chosen ? chosen : "modem:";
@@ -1417,6 +1573,7 @@ void adspThread(void *, wait_result_t) {
     const bool dsp = start() && startGlink();
     startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
     if (!dsp) return;
+    startCompute();
     // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
     // control reply carries a bounded deadline.
     for (;;) {
@@ -1586,7 +1743,7 @@ extern "C" void sm8750_adsp_health(Sm8750AdspHealth *out) {
 // Unconditionally wake the ADSP thread on system resume to drain any GLINK FIFO
 // messages whose IPCC doorbell was cleared in s2idle.
 extern "C" void sm8750_adsp_wake_drain(void) {
-    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop);
+    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop | (ERHAI_CDSP_VERIFIED ? kEvCdsp : 0));
 }
 
 extern "C" void sm8750_adsp_start(void) {
