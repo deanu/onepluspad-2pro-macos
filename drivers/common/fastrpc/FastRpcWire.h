@@ -99,7 +99,8 @@ enum {
     FrpcRmidInitCreate        = 6u,
     FrpcRmidInitCreateAttr    = 7u,
     FrpcPdRoot                = 0u,
-    FrpcPdUser                = 2u,
+    FrpcPdUser                = 1u,
+    FrpcPdSensors             = 2u,
 };
 #define FRPC_SCALARS(method, in, out) \
     (((uint32_t)(method) << 24) | ((uint32_t)(in) << 16) | ((uint32_t)(out) << 8))
