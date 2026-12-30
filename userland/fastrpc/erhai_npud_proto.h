@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "erhai_llm_abi.h"
+#include "erhai_mil_graph.h"
 #include "erhai_ml_abi.h"
 
 #ifdef __cplusplus
@@ -26,14 +27,17 @@ extern "C" {
 #define ERHAI_NPUD_MAX_PAYLOAD   (128u * 1024u * 1024u)
 
 enum {
-    ERHAI_NPUD_OP_PING              = 1u,
-    ERHAI_NPUD_OP_STATUS            = 2u,
-    ERHAI_NPUD_OP_VISION_OP         = 3u,
-    ERHAI_NPUD_OP_LLM_GEMV          = 4u,
-    ERHAI_NPUD_OP_LLM_PREFILL_DECODE = 5u,
-    ERHAI_NPUD_OP_IOSURFACE_OP      = 6u,
-    ERHAI_NPUD_OP_LLM_LOAD_MODEL    = 7u,
-    ERHAI_NPUD_OP_LLM_UNLOAD_MODEL  = 8u,
+    ERHAI_NPUD_OP_PING                 = 1u,
+    ERHAI_NPUD_OP_STATUS               = 2u,
+    ERHAI_NPUD_OP_VISION_OP            = 3u,
+    ERHAI_NPUD_OP_LLM_GEMV             = 4u,
+    ERHAI_NPUD_OP_LLM_PREFILL_DECODE   = 5u,
+    ERHAI_NPUD_OP_IOSURFACE_OP         = 6u,
+    ERHAI_NPUD_OP_LLM_LOAD_MODEL       = 7u,
+    ERHAI_NPUD_OP_LLM_UNLOAD_MODEL     = 8u,
+    ERHAI_NPUD_OP_GRAPH_COMPILE        = 9u,
+    ERHAI_NPUD_OP_GRAPH_EVAL_IOSURFACE = 10u,
+    ERHAI_NPUD_OP_GRAPH_UNLOAD         = 11u,
 };
 
 typedef struct {
@@ -73,6 +77,7 @@ typedef struct {
     uint32_t perf_level;
     uint32_t active_clients;
     uint32_t active_mappings;
+    uint32_t active_graphs;
     uint32_t vtcm_bytes;
     uint64_t userpd_boot_us;
     uint64_t uptime_ms;
@@ -198,6 +203,54 @@ typedef struct {
     uint32_t         out_surf_bytes;
     uint32_t         reserved;
 } erhai_npud_iosurface_resp_t;
+
+/*
+ * GRAPH_COMPILE request header (followed by ir_len bytes, then weights_len bytes).
+ */
+typedef struct {
+    uint32_t             ir_format;   /* ERHAI_MIL_FMT_* */
+    uint32_t             ir_len;
+    uint32_t             weights_len;
+    uint32_t             flags;
+    erhai_mil_gate_cfg_t gate;
+} erhai_npud_graph_compile_req_t;
+
+typedef struct {
+    uint32_t                   graph_id;
+    uint32_t                   mapped_buffers;
+    uint64_t                   mapped_bytes;
+    erhai_mil_compile_report_t report;
+} erhai_npud_graph_compile_resp_t;
+
+/*
+ * GRAPH_EVAL_IOSURFACE request header:
+ * - Non-zero in_surface_ids[i] / out_surface_ids[i] are looked up via macOS
+ *   IOSurfaceLookup() and mapped zero-copy into CDSP SMMU.
+ * - Zero surface IDs use inline IPC payload bytes (for --mock host tests or
+ *   non-IOSurface callers): payload carries concatenated inline input bytes.
+ */
+typedef struct {
+    uint32_t graph_id;
+    uint32_t flags; /* ERHAI_MIL_EVAL_FLAG_* */
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+    uint32_t in_surface_ids[ERHAI_MIL_MAX_IO];
+    uint32_t out_surface_ids[ERHAI_MIL_MAX_IO];
+    uint32_t in_lens[ERHAI_MIL_MAX_IO];
+    uint32_t out_lens[ERHAI_MIL_MAX_IO];
+} erhai_npud_graph_eval_req_t;
+
+/* GRAPH_EVAL_IOSURFACE response header (followed by inline output bytes if any). */
+typedef struct {
+    erhai_mil_eval_stats_t stats;
+    uint32_t               zero_copy_surfaces;
+    uint32_t               inline_out_bytes;
+} erhai_npud_graph_eval_resp_t;
+
+typedef struct {
+    uint32_t graph_id;
+    uint32_t reserved;
+} erhai_npud_graph_unload_req_t;
 
 static inline int erhai_npud_read_full(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;

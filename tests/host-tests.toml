@@ -2298,10 +2298,20 @@ cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_LLM_MOCK_BUILD=1 -Wall -Wextra
 name = "fastrpc-npud"
 paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
 run = '''
-cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_NPUD_MOCK_BUILD=1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_llm_skel.c userland/fastrpc/erhai_ml_skel.c userland/fastrpc/erhai-npud.c -lm -o "$OUT/erhai-npud"
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_NPUD_MOCK_BUILD=1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_llm_skel.c userland/fastrpc/erhai_ml_skel.c userland/fastrpc/erhai_mil_graph.c userland/fastrpc/erhai-npud.c -lm -o "$OUT/erhai-npud"
 cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/erhai-npu-ctl.c -lm -o "$OUT/erhai-npu-ctl"
 cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/tests/erhai_npud_host.c -o "$OUT/erhai_npud_host"
 "$OUT/erhai_npud_host" "$OUT/erhai-npud" "$OUT/erhai-npu-ctl" "$OUT/npud.sock"
+'''
+
+[[test]]
+name = "fastrpc-mil-graph"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_NPUD_MOCK_BUILD=1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_llm_skel.c userland/fastrpc/erhai_ml_skel.c userland/fastrpc/erhai_mil_graph.c userland/fastrpc/erhai-npud.c -lm -o "$OUT/erhai-npud"
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/erhai_mil_graph.c userland/fastrpc/erhai-npu-mil-bench.c -lm -o "$OUT/erhai-npu-mil-bench"
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/erhai_mil_graph.c userland/fastrpc/tests/erhai_mil_host.c -lm -o "$OUT/erhai_mil_host"
+"$OUT/erhai_mil_host" "$OUT/erhai-npud" "$OUT/erhai-npu-mil-bench" "$OUT/mil.sock"
 '''
 
 [[test]]
