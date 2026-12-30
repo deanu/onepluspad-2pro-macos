@@ -207,10 +207,13 @@ int cdsprpc_async_cancel(cdsprpc_session_t *sess, uint64_t ticket, uint64_t job_
 int cdsprpc_control(cdsprpc_session_t *sess, const struct Sm8750FastRpcControlIn *in,
                     struct Sm8750FastRpcControlOut *out)
 {
-    if (!sess || !sess->open || !in || !out || in->reserved != 0u ||
-        in->perfLevel > Sm8750FastRpcPerfTurbo ||
-        (in->request != Sm8750FastRpcControlSetPerf &&
-         in->request != Sm8750FastRpcControlQueryPerf)) return EINVAL;
+    if (!sess || !sess->open || !in || !out || in->reserved != 0u) return EINVAL;
+    if (in->request < Sm8750FastRpcControlSetPerf ||
+        in->request > Sm8750FastRpcControlTriggerSsr) return EINVAL;
+    if ((in->request == Sm8750FastRpcControlSetPerf ||
+         in->request == Sm8750FastRpcControlQueryPerf ||
+         in->request == Sm8750FastRpcControlPowerSelfTest) &&
+        in->perfLevel > Sm8750FastRpcPerfTurbo) return EINVAL;
     size_t out_len = sizeof(*out);
     int rc = sess->transport.call(sess->transport.ctx, Sm8750FastRpcMethodControl,
                                   in, sizeof(*in), out, &out_len);

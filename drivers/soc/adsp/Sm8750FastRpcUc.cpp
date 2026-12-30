@@ -1399,6 +1399,33 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         return kIOReturnSuccess;
     }
 
+    IOReturn handleControlLocked(const Sm8750FastRpcControlIn &in, Sm8750FastRpcControlOut &out) {
+        bzero(&out, sizeof(out));
+        if (in.reserved != 0u) return kIOReturnBadArgument;
+        if (in.request == Sm8750FastRpcControlReserveVtcm ||
+            in.request == Sm8750FastRpcControlReleaseVtcm ||
+            in.request == Sm8750FastRpcControlQueryVtcm) {
+            if (!gArbiter || !gArbiterLock || !fSessionId) return kIOReturnNotReady;
+            IOLockLock(gArbiterLock);
+            int rc = 0;
+            if (in.request == Sm8750FastRpcControlReserveVtcm) {
+                rc = gArbiter->reserveVtcm(fSessionId, in.latencyUs);
+            } else if (in.request == Sm8750FastRpcControlReleaseVtcm) {
+                rc = gArbiter->releaseVtcm(fSessionId, in.latencyUs);
+            }
+            out.activePerfLevel = gArbiter->sessionVtcmBytes(fSessionId);
+            out.dvfsVoteCount = gArbiter->vtcmUsedBytes();
+            out.idleSuspended = gArbiter->vtcmFreeBytes();
+            out.reserved = gArbiter->activeSessionCount();
+            IOLockUnlock(gArbiterLock);
+            if (rc == ENOSPC) return kIOReturnNoResources;
+            if (rc == EINVAL) return kIOReturnBadArgument;
+            if (rc == ENOENT) return kIOReturnNotFound;
+            return rc ? kIOReturnError : kIOReturnSuccess;
+        }
+        return kIOReturnNotReady;
+    }
+
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
@@ -1424,10 +1451,13 @@ public:
             IOLockLock(gArbiterLock);
             const uint32_t sid = gNextSessionId++;
             uint32_t cb = 0;
-            if (gArbiter->allocateSession(sid, gen, 2u, 1u, cb) == 0 ||
-                gArbiter->allocateSession(sid, gen, 0u, 1u, cb) == 0) {
-                fSessionId = sid;
-                fComputeCb = cb;
+            static constexpr uint32_t kPreferredUserPdCbs[] = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 12u, 14u, 0u};
+            for (uint32_t pref : kPreferredUserPdCbs) {
+                if (gArbiter->allocateSession(sid, gen, pref, 1u, cb) == 0) {
+                    fSessionId = sid;
+                    fComputeCb = cb;
+                    break;
+                }
             }
             IOLockUnlock(gArbiterLock);
         }
@@ -1607,14 +1637,18 @@ public:
             if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
         }
-        case Sm8750FastRpcMethodControl:
+        case Sm8750FastRpcMethodControl: {
             if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcControlIn) ||
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcControlOut)) {
                 kr = kIOReturnBadArgument;
-            } else {
-                kr = kIOReturnNotReady;
+                break;
             }
+            auto *in = static_cast<const Sm8750FastRpcControlIn *>(args->structureInput);
+            auto *out = static_cast<Sm8750FastRpcControlOut *>(args->structureOutput);
+            kr = handleControlLocked(*in, *out);
+            if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
+        }
         default:
             kr = kIOReturnBadArgument;
             break;

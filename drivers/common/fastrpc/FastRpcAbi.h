@@ -179,8 +179,13 @@ enum Sm8750FastRpcPerfLevel {
 };
 
 enum Sm8750FastRpcControlReq {
-    Sm8750FastRpcControlSetPerf   = 1u,
-    Sm8750FastRpcControlQueryPerf = 2u,
+    Sm8750FastRpcControlSetPerf       = 1u,
+    Sm8750FastRpcControlQueryPerf     = 2u,
+    Sm8750FastRpcControlReserveVtcm   = 3u,
+    Sm8750FastRpcControlReleaseVtcm   = 4u,
+    Sm8750FastRpcControlQueryVtcm     = 5u,
+    Sm8750FastRpcControlPowerSelfTest = 6u,
+    Sm8750FastRpcControlTriggerSsr    = 7u,
 };
 
 struct Sm8750FastRpcControlIn {
