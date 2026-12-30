@@ -117,8 +117,8 @@ int cdsprpc_remotectl_open(cdsprpc_session_t *sess, const char *uri,
 int cdsprpc_remotectl_close(cdsprpc_session_t *sess, uint32_t handle);
 
 /* Reverse RPC (adsp_default_listener + adsp_listener_next2 + apps_std) service. */
-#define CDSPRPC_LISTENER_IN_CAP  (60u * 1024u)
-#define CDSPRPC_LISTENER_OUT_CAP (60u * 1024u)
+#define CDSPRPC_LISTENER_IN_CAP  (64u * 1024u)
+#define CDSPRPC_LISTENER_OUT_CAP (1024u * 1024u)
 
 typedef struct {
     cdsprpc_apps_std_t std;

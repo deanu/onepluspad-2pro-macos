@@ -929,12 +929,12 @@ struct cdsprpc_listener {
     volatile int stop_flag;
 };
 
-/* Arena layout (128 KiB): primIn@0 (64B), primOut@64 (64B), outBlob@4096 (60KiB), inBlob@65536 (60KiB). */
-#define LISTENER_ARENA_BYTES  (128u * 1024u)
+/* Arena layout (1280 KiB): primIn@0 (64B), primOut@64 (64B), inBlob@4096 (64KiB), outBlob@131072 (1MiB). */
+#define LISTENER_ARENA_BYTES  (1280u * 1024u)
 #define LISTENER_OFF_PRIM_IN  0u
 #define LISTENER_OFF_PRIM_OUT 64u
-#define LISTENER_OFF_OUT_BLOB 4096u
-#define LISTENER_OFF_IN_BLOB  65536u
+#define LISTENER_OFF_IN_BLOB  4096u
+#define LISTENER_OFF_OUT_BLOB 131072u
 
 static void *listener_thread_main(void *arg)
 {
