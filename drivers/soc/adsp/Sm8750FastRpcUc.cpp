@@ -18,6 +18,7 @@ extern "C" bool sm8750_cdsp_request_on_demand(void);
 extern "C" uint64_t sm8750_adsp_now_ms(void);
 extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes);
 extern "C" void sm8750_cdsp_glink_register_rx(void (*cb)(uint64_t generation, const uint8_t *data, uint32_t bytes));
+extern "C" boolean_t pmap_valid_address(uint64_t);
 
 namespace {
 
@@ -66,19 +67,30 @@ void ensureGlobalsInit() {
 void cdspFastRpcRxDispatch(uint64_t generation, const uint8_t *data, uint32_t bytes) {
     uint64_t ctx = 0;
     int32_t retval = 0;
-    if (!frpc_response(data, bytes, &ctx, &retval)) return;
-    if (ctx == FRPC_DSP_PD_NOTIFY_CTX) return;
+    if (!frpc_response(data, bytes, &ctx, &retval)) {
+        IOLog("Sm8750FastRpc: rx short packet len=%u\n", bytes);
+        return;
+    }
+    if (ctx == FRPC_DSP_PD_NOTIFY_CTX) {
+        IOLog("Sm8750FastRpc: rx PD notify len=%u ret=%d\n", bytes, retval);
+        return;
+    }
     if (!gRpcLock) return;
+    bool matched = false;
     IOLockLock(gRpcLock);
     for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
         if (gWaiters[i].active && gWaiters[i].ctx == ctx && gWaiters[i].generation == generation) {
             gWaiters[i].done = true;
             gWaiters[i].dspRet = retval;
             IOLockWakeup(gRpcLock, &gWaiters[i], false);
+            matched = true;
             break;
         }
     }
     IOLockUnlock(gRpcLock);
+    if (!matched) {
+        IOLog("Sm8750FastRpc: rx unmatched len=%u ctx=%#llx ret=%d\n", bytes, (unsigned long long)ctx, retval);
+    }
 }
 
 void metaZero(uint8_t *p, uint32_t n) { bzero(p, n); }
@@ -336,7 +348,8 @@ struct CdspSmmuBackend {
     }
 
     bool pin(uint64_t pa) {
-        if ((pa & (kPageBytes - 1u)) || pa < (1ull << 32) || pa >= (1ull << 36)) return false;
+        if ((pa & (kPageBytes - 1u)) || pa < 0x80000000ull || pa >= (1ull << 36) ||
+            !pmap_valid_address(pa)) return false;
         for (uint32_t i = 0; i < pinCap; ++i) {
             if (pins[i].refs && pins[i].pa == pa) {
                 ++pins[i].refs;
@@ -574,20 +587,31 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             return false;
         }
         bool ok = true;
-        for (uint32_t p = 0; p < pageCount; ++p) {
+        uint64_t badPa = 0;
+        uint32_t badPage = 0;
+        for (uint32_t p = 0; ok && p < pageCount;) {
             IOByteCount segLen = 0;
             const uint64_t pa = desc->getPhysicalSegment(static_cast<IOByteCount>(p) * kPageBytes,
                                                          &segLen, kIOMemoryMapperNone);
             if (!pa || segLen < kPageBytes || (pa & (kPageBytes - 1u))) {
                 ok = false;
+                badPa = pa;
+                badPage = p;
                 break;
             }
-            pages[p] = pa;
+            uint32_t run = static_cast<uint32_t>(segLen / kPageBytes);
+            if (run > pageCount - p) run = pageCount - p;
+            for (uint32_t k = 0; k < run; ++k) {
+                pages[p + k] = pa + static_cast<uint64_t>(k) * kPageBytes;
+            }
+            p += run;
         }
         cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping mapping{};
-        ok = ok && fStage1->map(pages, pageCount, mapping);
+        const bool mapped = ok && fStage1->map(pages, pageCount, mapping, 1u << 20);
         IOFreeData(pages, pageCount * sizeof(uint64_t));
-        if (!ok) {
+        if (!mapped) {
+            IOLog("Sm8750FastRpc: allocInitMem failed bytes=%u pages=%u ok=%u badPage=%u badPa=%#llx\n",
+                  bytes, pageCount, ok ? 1u : 0u, badPage, (unsigned long long)badPa);
             desc->complete();
             desc->release();
             return false;
@@ -777,21 +801,33 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         }
 
         bool pagesOk = true;
-        for (uint32_t p = 0; p < pageCount; ++p) {
+        uint64_t badPa = 0;
+        uint32_t badPage = 0;
+        for (uint32_t p = 0; pagesOk && p < pageCount;) {
             IOByteCount segLen = 0;
             const uint64_t pa = desc->getPhysicalSegment(static_cast<IOByteCount>(p) * kPageBytes,
                                                          &segLen, kIOMemoryMapperNone);
             if (!pa || segLen < kPageBytes || (pa & (kPageBytes - 1u))) {
                 pagesOk = false;
+                badPa = pa;
+                badPage = p;
                 break;
             }
-            pages[p] = pa;
+            uint32_t run = static_cast<uint32_t>(segLen / kPageBytes);
+            if (run > pageCount - p) run = pageCount - p;
+            for (uint32_t k = 0; k < run; ++k) {
+                pages[p + k] = pa + static_cast<uint64_t>(k) * kPageBytes;
+            }
+            p += run;
         }
 
         cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping mapping{};
         const bool mapped = pagesOk && fStage1->map(pages, pageCount, mapping);
         IOFreeData(pages, pageCount * sizeof(uint64_t));
         if (!mapped) {
+            IOLog("Sm8750FastRpc: handleMemMap failed len=%llu pages=%u pagesOk=%u badPage=%u badPa=%#llx\n",
+                  (unsigned long long)in.length, pageCount, pagesOk ? 1u : 0u,
+                  badPage, (unsigned long long)badPa);
             desc->complete();
             desc->release();
             return kIOReturnNoMemory;

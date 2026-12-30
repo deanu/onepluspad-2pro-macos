@@ -479,9 +479,32 @@ static int run_calc_and_hvx(cdsprpc_session_t *sess, uint32_t iters)
     return fail;
 }
 
+static int run_probe_invoke(cdsprpc_session_t *sess)
+{
+    struct Sm8750FastRpcInvokeIn inv;
+    struct Sm8750FastRpcInvokeOut out;
+    memset(&inv, 0, sizeof(inv));
+    memset(&out, 0, sizeof(out));
+    /* Handle 0 (remotectl) with 0 args (method 0) probes live UserPD INVOKE roundtrip.
+     * 2 s per-invoke probe bound, matching FastRpcSession.h / Linux fastrpc.c invoke wait. */
+    inv.handle = 0u;
+    inv.sc = 0x00000000u;
+    inv.argCount = 0u;
+    inv.timeoutMs = 2000u;
+    uint64_t t0 = now_us();
+    int rc = cdsprpc_invoke(sess, &inv, &out);
+    uint64_t dt = now_us() - t0;
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: PROBE_INVOKE rc=%d dsp_ret=%d (elapsed=%" PRIu64 " us)\n", rc, out.dspRet, dt);
+        return 1;
+    }
+    printf("PASS: PROBE_INVOKE handle=0 sc=0x0 rc=0 dsp_ret=%d (elapsed=%" PRIu64 " us)\n", out.dspRet, dt);
+    return 0;
+}
+
 static void usage(const char *prog)
 {
-    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--map-iters N] [--calc-iters N]\n", prog);
+    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--probe-invoke] [--map-iters N] [--calc-iters N]\n", prog);
 }
 
 static int parse_u32(const char *s, uint32_t *out)
@@ -497,7 +520,7 @@ static int parse_u32(const char *s, uint32_t *out)
 int main(int argc, char **argv)
 {
     int use_mock = 0;
-    int do_info = 0, do_attach = 0, do_unsigned = 0, do_map = 0, do_calc = 0;
+    int do_info = 0, do_attach = 0, do_unsigned = 0, do_probe_invoke = 0, do_map = 0, do_calc = 0;
     const char *shell_path = NULL;
     uint32_t map_iters = 10000u;
     uint32_t calc_iters = 1000u;
@@ -516,6 +539,8 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--shell") == 0 && i + 1 < argc) {
             shell_path = argv[++i];
             do_unsigned = 1;
+        } else if (strcmp(argv[i], "--probe-invoke") == 0) {
+            do_probe_invoke = 1;
         } else if (strcmp(argv[i], "--map-iters") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &map_iters) != 0) {
                 fprintf(stderr, "Invalid --map-iters value\n");
@@ -573,6 +598,7 @@ int main(int argc, char **argv)
     if (!failed && (do_unsigned || do_calc)) {
         failed |= run_unsigned_attach(&sess, shell_path, &shell_map_id, &shell_alloc);
     }
+    if (!failed && do_probe_invoke) failed |= run_probe_invoke(&sess);
     if (!failed && do_map) failed |= run_map_stress(&sess, map_iters);
     if (!failed && do_calc) failed |= run_calc_and_hvx(&sess, calc_iters);
 

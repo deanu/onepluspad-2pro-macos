@@ -12,6 +12,22 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 
+static int iokit_ior_to_errno(kern_return_t kr)
+{
+    switch (kr) {
+    case KERN_SUCCESS:           return 0;
+    case kIOReturnBadArgument:   return EINVAL;
+    case kIOReturnNoMemory:      return ENOMEM;
+    case kIOReturnNoResources:   return ENOSPC;
+    case kIOReturnNotFound:      return ENOENT;
+    case kIOReturnBusy:          return EBUSY;
+    case kIOReturnTimeout:       return ETIMEDOUT;
+    case kIOReturnNotPrivileged: return EPERM;
+    case kIOReturnNotReady:      return EAGAIN;
+    default:                     return EIO;
+    }
+}
+
 static int iokit_call_struct(void *ctx, uint32_t selector,
                              const void *in_buf, size_t in_len,
                              void *out_buf, size_t *out_len)
@@ -21,7 +37,7 @@ static int iokit_call_struct(void *ctx, uint32_t selector,
     kern_return_t kr = IOConnectCallStructMethod(conn, selector, in_buf, in_len,
                                                  out_buf, out_len ? &sz : NULL);
     if (out_len) *out_len = sz;
-    return (kr == KERN_SUCCESS) ? 0 : EIO;
+    return iokit_ior_to_errno(kr);
 }
 
 static void iokit_close_conn(void *ctx)

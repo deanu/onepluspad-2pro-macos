@@ -32,7 +32,7 @@ constexpr bool s2crRestorable(uint32_t s2cr, uint32_t banks) {
 template<class Backend, unsigned Capacity>
 class Stage1 {
     static_assert(Capacity > 0, "need mapping records");
-    static constexpr uint64_t page = 4096, limit = 1ull<<32;
+    static constexpr uint64_t page = 4096, limit = 1ull<<32, dramBase = 0x80000000ull;
     static constexpr uint64_t wordMask = sm8750wifi::iova::kOutMask;
     struct Region {uint64_t first, end, generation;};
     Region active[Capacity]{};
@@ -71,7 +71,7 @@ public:
         using namespace sm8750wifi::iova;
         if (tables || !selectable(cb) || !memory || !first || first >= limit || !bytes ||
             bytes > limit-first || ((pa|first|bytes|uintptr_t(memory)) & (page-1)) ||
-            !(idr2 & kIdr2Ptfs4k) || idr2Oas(idr2) != 1 || pa < limit) return false;
+            !(idr2 & kIdr2Ptfs4k) || idr2Oas(idr2) != 1 || pa < dramBase) return false;
         uint64_t last = first+bytes-1;
         unsigned mids = (last>>30)-(first>>30)+1;
         unsigned needed = 1+mids+((last>>21)-(first>>21)+1);
@@ -90,23 +90,26 @@ public:
             tables[512+((first>>21)&511)+i] = (pa+(1+mids+i)*page) | kDescTable;
         return sync({base,end,0});
     }
-    bool map(const uint64_t *pages, unsigned count, Mapping &out) {
+    bool map(const uint64_t *pages, unsigned count, Mapping &out, uint64_t align = page) {
         using namespace sm8750wifi::iova;
-        if (!tables || isolated || !pages || !count || count > (end-base)/page || serial == UINT64_MAX) return false;
+        if (!tables || isolated || !pages || !count || count > (end-base)/page || serial == UINT64_MAX ||
+            align < page || (align & (align-1)) != 0 || align > (end-base)) return false;
         unsigned slot = 0;
         while (slot < Capacity && active[slot].generation) ++slot;
         if (slot == Capacity) return false;
-        uint64_t bytes = count*page, at = base;
+        uint64_t bytes = count*page, at = (base + align - 1) & ~(align - 1);
         for (;;) {
-            if (bytes > end-at) return false;
+            if (at < base || bytes > end-at) return false;
             uint64_t next = at;
             for (auto &r : active) if (at < r.end && at+bytes > r.first && r.end > next) next = r.end;
             if (next == at) break;
-            at = next;
+            const uint64_t alignedNext = (next + align - 1) & ~(align - 1);
+            if (alignedNext < next) return false;
+            at = alignedNext;
         }
         for (unsigned i=0; i<count; ++i) {
             uint64_t pa = pages[i];
-            if ((pa & (page-1)) || pa < limit || pa >= (1ull<<36) ||
+            if ((pa & (page-1)) || pa < dramBase || pa >= (1ull<<36) ||
                 (pa >= pool && pa < poolEnd) || !io.pin(pa)) {
                 while (i) io.unpin(pages[--i]);
                 return false;

@@ -11,7 +11,7 @@ struct Backend {
     bool verify(unsigned cb, const cdsp::Stream *streams, uint64_t base, unsigned n) {
         return trusted && cb == 1 && streams == cdsp::streams && base == pool && n <= 5;
     }
-    bool pin(uint64_t pa) {return pa != 0x9fff00000ull && pins.insert(pa).second;}
+    bool pin(uint64_t pa) {return pa != 0x9d200000ull && pa != 0x9fff00000ull && pins.insert(pa).second;}
     void unpin(uint64_t pa) {assert(pins.erase(pa)==1);}
     bool sync(unsigned cb, uint64_t start, uint64_t length) {
         assert(cb==1 && start && length && start+length <= (1ull<<32));
@@ -59,7 +59,7 @@ int main() {
     io.trusted = true;
     assert(!init(0) && !init(1) && !init(0xfffff000) && !init(4096,2) && !init(4096,5,0x511));
     assert(init(0x3ffff000)); // cross both the L2 and L1 boundaries
-    const uint64_t bad[] = {0,0x9d200000,0x9fff00000ull,pool,pa[0]+1,1ull<<36};
+    const uint64_t bad[] = {0,0x15000000,0x7ffff000,0x9d200000,0x9fff00000ull,pool,pa[0]+1,1ull<<36};
     for (auto p : bad) assert(!d.map(&p,1,m));
     uint64_t dup[] = {pa[0],pa[0]};
     assert(!d.map(dup,2,m) && io.pins.empty());
@@ -93,7 +93,11 @@ int main() {
         bool verify(unsigned cb, const cdsp::Stream *s, uint64_t base, unsigned n) {
             return cb == 2 && s == cdsp::streams && base == pool && n == 34;
         }
-        bool pin(uint64_t p) { if (p < (1ull<<32) || p >= (1ull<<36)) return false; ++totalPins; return true; }
+        bool pin(uint64_t p) {
+            if (p < 0x80000000ull || p >= (1ull<<36) || p == 0x9d200000ull) return false;
+            ++totalPins;
+            return true;
+        }
         void unpin(uint64_t) { assert(totalPins > 0); --totalPins; }
         bool sync(unsigned cb, uint64_t start, uint64_t len) { return cb == 2 && start >= 0x20000000u && len > 0; }
         bool detached(unsigned cb) { return cb == 2; }
@@ -102,8 +106,21 @@ int main() {
     cdsp::Stage1<RefBackend, 64> live(refIo);
     assert(live.prepare(2, 0x5111, 0x20000000u, 64u << 20, bigTables, pool, 34));
     const uint64_t livePa[] = {pool + 0x40000};
-    cdsp::Stage1<RefBackend, 64>::Mapping m1{}, m2{};
+    cdsp::Stage1<RefBackend, 64>::Mapping m1{}, m2{}, mShell{}, mInit{};
     assert(live.map(livePa, 1, m1) && live.map(livePa, 1, m2) && m1.iova != m2.iova && refIo.totalPins == 2);
+    // 1.33 MiB (1334884 B -> 326 4 KiB pages) shell buffer mixing low-DRAM (<4 GiB
+    // darwinboot-memory-outside) and high-DRAM (>=34 GiB) pages, plus 1 MiB-aligned init_mem.
+    constexpr unsigned kShellPages = (1334884u + 4095u) / 4096u;
+    uint64_t shellPages[kShellPages];
+    for (unsigned i = 0; i < kShellPages; ++i) {
+        shellPages[i] = (i & 1u) ? (0x82800000ull + i * 4096ull) : (pool + 0x100000ull + i * 4096ull);
+    }
+    assert(live.map(shellPages, kShellPages, mShell) && mShell.bytes == kShellPages * 4096ull);
+    assert(refIo.totalPins == 2u + kShellPages);
+    assert(live.map(shellPages, 512u > kShellPages ? kShellPages : 512u, mInit, 1u << 20));
+    assert((mInit.iova & ((1u << 20) - 1u)) == 0u);
+    assert(!live.map(livePa, 1, m2, 2048u) && !live.map(livePa, 1, m2, 12288u));
+    assert(live.unmap(mInit) && live.unmap(mShell) && refIo.totalPins == 2);
     assert(live.unmap(m1) && refIo.totalPins == 1 && live.unmap(m2) && refIo.totalPins == 0);
     assert(live.detach() && refIo.totalPins == 0);
 
