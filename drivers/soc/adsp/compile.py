@@ -24,4 +24,5 @@ sources = ['Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c', 'QcomQmp.c',
            'Sm8750Qrtr.c', 'QcomQrtr.c', 'QrtrPorts.c']
 drivers['compile_driver']('ErhaiAdsp', [here / 'ErhaiAdsp.cpp', here / 'Sm8750FastRpcUc.cpp', *(adsp / n for n in sources),
                                         common / 'fat/FatVolume.c', common / 'mdt/QcomMdt.c', common / 'scm/Sm8750Scm.c'],
-                          [adsp, work, common / 'fastrpc', drivers['INCLUDE']], descriptor=here / 'ErhaiAdsp.json')
+                          [adsp, work, common / 'fastrpc', common / 'smmu', common / 'smmu/Sm8750Dsp',
+                           drivers['INCLUDE']], descriptor=here / 'ErhaiAdsp.json')

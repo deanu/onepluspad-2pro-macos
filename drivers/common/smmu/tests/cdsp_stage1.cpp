@@ -85,4 +85,25 @@ int main() {
     io.responds = false;
     assert(!d.map(pa,1,m) && d.quarantined() && io.pins.size()==1);
     assert(d.detach() && io.pins.empty());
+
+    // Live UserClient geometry: 64 MiB window at 0x20000000 uses 1 L1 + 1 L2 + 32 L3 = 34 pages
+    // and refcounted pins allow two unaligned user buffers on the same 4 KiB page.
+    struct RefBackend {
+        uint64_t totalPins = 0;
+        bool verify(unsigned cb, const cdsp::Stream *s, uint64_t base, unsigned n) {
+            return cb == 2 && s == cdsp::streams && base == pool && n == 34;
+        }
+        bool pin(uint64_t p) { if (p < (1ull<<32) || p >= (1ull<<36)) return false; ++totalPins; return true; }
+        void unpin(uint64_t) { assert(totalPins > 0); --totalPins; }
+        bool sync(unsigned cb, uint64_t start, uint64_t len) { return cb == 2 && start >= 0x20000000u && len > 0; }
+        bool detached(unsigned cb) { return cb == 2; }
+    } refIo;
+    alignas(4096) static uint64_t bigTables[34 * 512];
+    cdsp::Stage1<RefBackend, 64> live(refIo);
+    assert(live.prepare(2, 0x5111, 0x20000000u, 64u << 20, bigTables, pool, 34));
+    const uint64_t livePa[] = {pool + 0x40000};
+    cdsp::Stage1<RefBackend, 64>::Mapping m1{}, m2{};
+    assert(live.map(livePa, 1, m1) && live.map(livePa, 1, m2) && m1.iova != m2.iova && refIo.totalPins == 2);
+    assert(live.unmap(m1) && refIo.totalPins == 1 && live.unmap(m2) && refIo.totalPins == 0);
+    assert(live.detach() && refIo.totalPins == 0);
 }
