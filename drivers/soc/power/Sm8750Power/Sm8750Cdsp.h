@@ -53,6 +53,7 @@ struct Sm8750Cdsp {
     static constexpr uint32_t kVmidHlos = 0x3u;
     static constexpr uint32_t kVmidCdsp = 0x1eu;
     static constexpr uint32_t kPermRw = 0x6u;
+    static constexpr uint32_t kPermRwx = 0x7u;
     enum BringupMode : uint32_t { BringupDisabled = 0, BringupBootTime = 1, BringupOnDemand = 2 };
     static constexpr bool shouldStart(BringupMode mode, bool hasClientRequest, bool verified) {
         if (!verified) return false;

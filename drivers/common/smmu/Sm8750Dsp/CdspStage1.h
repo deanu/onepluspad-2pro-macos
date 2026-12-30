@@ -90,7 +90,8 @@ public:
             tables[512+((first>>21)&511)+i] = (pa+(1+mids+i)*page) | kDescTable;
         return sync({base,end,0});
     }
-    bool map(const uint64_t *pages, unsigned count, Mapping &out, uint64_t align = page) {
+    bool map(const uint64_t *pages, unsigned count, Mapping &out, uint64_t align = page,
+             bool executable = false) {
         using namespace sm8750wifi::iova;
         if (!tables || isolated || !pages || !count || count > (end-base)/page || serial == UINT64_MAX ||
             align < page || (align & (align-1)) != 0 || align > (end-base)) return false;
@@ -117,7 +118,8 @@ public:
         }
         Region &r = active[slot];
         r = {at, at+bytes, ++serial};
-        for (unsigned i=0; i<count; ++i) leaf(at+i*page) = pages[i] | kLeafRwCoherent | 3;
+        const uint64_t leafAttrs = executable ? (kLeafRwCoherent & ~(kXn | kPxn)) : kLeafRwCoherent;
+        for (unsigned i=0; i<count; ++i) leaf(at+i*page) = pages[i] | leafAttrs | 3;
         if (!sync(r)) return false;
         out = {this, uint32_t(at), bytes, serial};
         return true;

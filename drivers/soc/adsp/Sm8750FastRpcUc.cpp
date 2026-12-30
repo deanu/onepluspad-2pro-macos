@@ -10,12 +10,14 @@
 #include "ErhaiCdspBoard.h"
 #include "FastRpcAbi.h"
 #include "FastRpcArbiter.h"
+#include "FastRpcInitMem.h"
 #include "FastRpcWire.h"
 
 extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool *handed,
                                      bool *versionAgreed, bool *channelUp);
 extern "C" bool sm8750_cdsp_request_on_demand(void);
 extern "C" uint64_t sm8750_adsp_now_ms(void);
+extern "C" int sm8750_cdsp_assign_mem(uint64_t phys, uint64_t size, bool toCdsp);
 extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes);
 extern "C" void sm8750_cdsp_glink_register_rx(void (*cb)(uint64_t generation, const uint8_t *data, uint32_t bytes));
 extern "C" boolean_t pmap_valid_address(uint64_t);
@@ -35,8 +37,6 @@ constexpr uint32_t kPageBytes = 4096u;
 constexpr uint32_t kMaxRpcWaiters = 32u;
 constexpr uint32_t kDefaultRpcTimeoutMs = 5000u;
 constexpr uint32_t kMaxRpcTimeoutMs = 10000u;
-constexpr uint32_t kMinInitMemBytes = 2u * 1024u * 1024u;
-constexpr uint32_t kMaxInitMemBytes = 8u * 1024u * 1024u;
 
 IOLock *gArbiterLock = nullptr;
 fastrpc::MultiSessionArbiter *gArbiter = nullptr;
@@ -106,6 +106,18 @@ void cleanCacheRange(const void *ptr, size_t bytes) {
     const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
     for (uintptr_t at = start; at < end; at += line) {
         asm volatile("dc cvac, %0" :: "r"(at) : "memory");
+    }
+    asm volatile("dsb sy" ::: "memory");
+}
+
+void cleanInvalidateCacheRange(const void *ptr, size_t bytes) {
+    uint64_t ctr = 0;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(line - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    for (uintptr_t at = start; at < end; at += line) {
+        asm volatile("dc civac, %0" :: "r"(at) : "memory");
     }
     asm volatile("dsb sy" ::: "memory");
 }
@@ -490,7 +502,9 @@ class Sm8750FastRpcUserClient : public IOUserClient {
     cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping fCtrlMap{};
     IOBufferMemoryDescriptor *fInitMemDesc = nullptr;
     cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping fInitMemMap{};
+    uint64_t fInitMemPa = 0;
     uint32_t fInitMemBytes = 0;
+    bool fInitMemAssigned = false;
     LiveMapping fMaps[kMaxMappings]{};
 
     bool ensureSmmuLocked() {
@@ -567,17 +581,28 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         return true;
     }
 
-    bool allocInitMemLocked(uint32_t requestedBytes) {
+    bool allocInitMemLocked(uint32_t shellBytes, uint32_t requestedBytes, uint32_t attrs) {
         if (fInitMemDesc) return true;
         if (!ensureSmmuLocked()) return false;
-        uint32_t bytes = requestedBytes < kMinInitMemBytes ? kMinInitMemBytes : requestedBytes;
-        if (bytes > kMaxInitMemBytes) bytes = kMaxInitMemBytes;
-        bytes = (bytes + (1024u * 1024u - 1u)) & ~(1024u * 1024u - 1u);
+        const uint32_t bytes = fastrpc::calcInitMemBytes(shellBytes, requestedBytes, attrs);
         const uint32_t pageCount = bytes / kPageBytes;
+        // 1 MiB-aligned physically contiguous DMA buffer (36-bit PA) for CDSP UserPD init_mem.
         auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, 0x0000000ffffff000ULL);
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            bytes, 0x0000000ffff00000ULL);
         if (!desc || desc->prepare() != kIOReturnSuccess) {
+            IOLog("Sm8750FastRpc: allocInitMem contiguous alloc failed bytes=%u\n", bytes);
             if (desc) desc->release();
+            return false;
+        }
+        IOByteCount segLen = 0;
+        const uint64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        if (!fastrpc::isContiguousInitMemValid(pa, static_cast<uint64_t>(segLen), bytes)) {
+            IOLog("Sm8750FastRpc: allocInitMem invalid contiguous range pa=%#llx segLen=%llu bytes=%u\n",
+                  (unsigned long long)pa, (unsigned long long)segLen, bytes);
+            desc->complete();
+            desc->release();
             return false;
         }
         auto *pages = static_cast<uint64_t *>(IOMallocData(pageCount * sizeof(uint64_t)));
@@ -586,42 +611,67 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             desc->release();
             return false;
         }
-        bool ok = true;
-        uint64_t badPa = 0;
-        uint32_t badPage = 0;
-        for (uint32_t p = 0; ok && p < pageCount;) {
-            IOByteCount segLen = 0;
-            const uint64_t pa = desc->getPhysicalSegment(static_cast<IOByteCount>(p) * kPageBytes,
-                                                         &segLen, kIOMemoryMapperNone);
-            if (!pa || segLen < kPageBytes || (pa & (kPageBytes - 1u))) {
-                ok = false;
-                badPa = pa;
-                badPage = p;
-                break;
-            }
-            uint32_t run = static_cast<uint32_t>(segLen / kPageBytes);
-            if (run > pageCount - p) run = pageCount - p;
-            for (uint32_t k = 0; k < run; ++k) {
-                pages[p + k] = pa + static_cast<uint64_t>(k) * kPageBytes;
-            }
-            p += run;
+        for (uint32_t p = 0; p < pageCount; ++p) {
+            pages[p] = pa + static_cast<uint64_t>(p) * kPageBytes;
         }
         cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping mapping{};
-        const bool mapped = ok && fStage1->map(pages, pageCount, mapping, 1u << 20);
+        const bool mapped = fStage1->map(pages, pageCount, mapping, fastrpc::kInitMemAlignBytes, /*executable=*/true);
         IOFreeData(pages, pageCount * sizeof(uint64_t));
         if (!mapped) {
-            IOLog("Sm8750FastRpc: allocInitMem failed bytes=%u pages=%u ok=%u badPage=%u badPa=%#llx\n",
-                  bytes, pageCount, ok ? 1u : 0u, badPage, (unsigned long long)badPa);
+            IOLog("Sm8750FastRpc: allocInitMem Stage1 map failed bytes=%u pa=%#llx\n",
+                  bytes, (unsigned long long)pa);
             desc->complete();
             desc->release();
             return false;
         }
-        bzero(desc->getBytesNoCopy(), bytes);
-        cleanCacheRange(desc->getBytesNoCopy(), bytes);
+        // Zero and clean+invalidate CPU caches before transferring ownership away from HLOS.
+        void *va = desc->getBytesNoCopy();
+        bzero(va, bytes);
+        cleanInvalidateCacheRange(va, bytes);
+        if (sm8750_cdsp_assign_mem(pa, bytes, /*toCdsp=*/true) != 0) {
+            IOLog("Sm8750FastRpc: allocInitMem MP_ASSIGN(HLOS->CDSP RWX) failed pa=%#llx bytes=%u\n",
+                  (unsigned long long)pa, bytes);
+            (void)fStage1->unmap(mapping);
+            desc->complete();
+            desc->release();
+            return false;
+        }
+        IOLog("Sm8750FastRpc: allocInitMem ready pa=%#llx iova=%#x bytes=%u (MP_ASSIGN CDSP RWX)\n",
+              (unsigned long long)pa, mapping.iova, bytes);
         fInitMemDesc = desc;
         fInitMemMap = mapping;
+        fInitMemPa = pa;
         fInitMemBytes = bytes;
+        fInitMemAssigned = true;
         return true;
+    }
+
+    void releaseInitMemLocked(bool smmuDetached) {
+        if (!fInitMemDesc) return;
+        if (!smmuDetached && fStage1 && fInitMemMap.generation) {
+            (void)fStage1->unmap(fInitMemMap);
+        }
+        fInitMemMap = {};
+        if (fInitMemAssigned) {
+            const int rc = sm8750_cdsp_assign_mem(fInitMemPa, fInitMemBytes, /*toCdsp=*/false);
+            if (rc != 0) {
+                // Hypervisor refused to return pages to HLOS: leak descriptor intentionally
+                // so XNU VM never reclaims CDSP-owned physical pages (prevents EL2 SError).
+                IOLog("Sm8750FastRpc: CRITICAL MP_ASSIGN(CDSP->HLOS) failed rc=%d pa=%#llx bytes=%u; quarantining init_mem\n",
+                      rc, (unsigned long long)fInitMemPa, fInitMemBytes);
+                fInitMemDesc = nullptr;
+                fInitMemPa = 0;
+                fInitMemBytes = 0;
+                fInitMemAssigned = false;
+                return;
+            }
+            fInitMemAssigned = false;
+        }
+        fInitMemDesc->complete();
+        fInitMemDesc->release();
+        fInitMemDesc = nullptr;
+        fInitMemPa = 0;
+        fInitMemBytes = 0;
     }
 
     IOReturn sendAndWaitRpcLocked(uint32_t pid, uint32_t tid, uint32_t pd, uint32_t handle, uint32_t sc,
@@ -721,13 +771,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         fActiveMappings = 0;
         fMappedBytes = 0;
         if (detached) {
-            if (fInitMemDesc) {
-                fInitMemDesc->complete();
-                fInitMemDesc->release();
-                fInitMemDesc = nullptr;
-                fInitMemMap = {};
-                fInitMemBytes = 0;
-            }
+            releaseInitMemLocked(/*smmuDetached=*/true);
             if (fCtrlDesc) {
                 fCtrlDesc->complete();
                 fCtrlDesc->release();
@@ -822,7 +866,8 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         }
 
         cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping mapping{};
-        const bool mapped = pagesOk && fStage1->map(pages, pageCount, mapping);
+        const bool execMap = (in.flags & SM8750_FASTRPC_MAP_EXEC_SHELL) != 0u;
+        const bool mapped = pagesOk && fStage1->map(pages, pageCount, mapping, kPageBytes, execMap);
         IOFreeData(pages, pageCount * sizeof(uint64_t));
         if (!mapped) {
             IOLog("Sm8750FastRpc: handleMemMap failed len=%llu pages=%u pagesOk=%u badPage=%u badPa=%#llx\n",
@@ -924,17 +969,15 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             }
         }
         if (shellIdx < 0 || in.shellBytes > fMaps[shellIdx].length) return kIOReturnNotFound;
-        if (!ensureCtrlPageLocked()) return kIOReturnNoMemory;
-        const uint32_t wantInit = in.initMemBytes > in.shellBytes * 4u ? in.initMemBytes : in.shellBytes * 4u;
-        if (!allocInitMemLocked(wantInit)) return kIOReturnNoMemory;
-
         uint64_t gen = 0;
         if (!sm8750_cdsp_snapshot(nullptr, &gen, nullptr, nullptr, nullptr) || !gen) return kIOReturnNotReady;
+        if (!ensureCtrlPageLocked()) return kIOReturnNoMemory;
+        const uint32_t attrs = in.attrs ? in.attrs : SM8750_FASTRPC_ATTR_UNSIGNED_MODULE;
+        if (!allocInitMemLocked(in.shellBytes, in.initMemBytes, attrs)) return kIOReturnNoMemory;
 
         const uint32_t clientId = (fSessionId << 8) | 2u;
         const char kProcName[] = "erhai-npu";
         const uint32_t nameLen = static_cast<uint32_t>(sizeof(kProcName));
-        const uint32_t attrs = in.attrs ? in.attrs : SM8750_FASTRPC_ATTR_UNSIGNED_MODULE;
 
         // Inline payload offsets in fCtrlPage (metadata uses [0 .. 4*40+384 = 544 bytes]):
         constexpr uint32_t kOffInbuf = 0x400u;
@@ -948,6 +991,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             {fCtrlMap.iova + kOffPages, 16u},
         };
         if (!frpc_metadata_scattered(fCtrlPage, kOffInbuf, &kMetaWriter, fComputeCb, sargs, 4u)) {
+            releaseInitMemLocked(/*smmuDetached=*/false);
             return kIOReturnBadArgument;
         }
         // Linux fastrpc_init_create_process inbuf: { client_id, namelen, filelen, pageslen, attrs, siglen }
@@ -978,6 +1022,9 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             fClientId = clientId;
             fPd = FrpcPdUser;
             fAttachGen = gen;
+        } else {
+            // CDSP explicitly rejected PD creation and does not own init_mem: return to HLOS now.
+            releaseInitMemLocked(/*smmuDetached=*/false);
         }
         bzero(&out, sizeof(out));
         out.clientId = clientId;

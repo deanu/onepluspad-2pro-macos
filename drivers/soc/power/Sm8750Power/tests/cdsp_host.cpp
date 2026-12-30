@@ -293,5 +293,17 @@ int main()
         const uint64_t badArgs[4] = {1, 2, 3, 0};
         assert(Sm8750ScmCallExt(&scm, SM8750_SCM_MP_ASSIGN, SM8750_SCM_MP_ASSIGN_ARGINFO, badArgs, &res) == Sm8750ScmArgument);
         assert(Sm8750ScmCallExt(&scm, SM8750_SCM_MP_ASSIGN, SM8750_SCM_ARGS(4, 0, 0, 0, 0), badArgs, &res) == Sm8750ScmArgument);
+
+        // N1-6d single-target MP_ASSIGN for UserPD init_mem (HLOS -> CDSP RWX and symmetric return).
+        assert(Edge::kPermRwx == 0x7u);
+        Sm8750DspAssignMemBuf single{};
+        sm8750_dsp_prepare_assign_single(&single, kPhys, 0x8a0000000ull, 8u << 20,
+                                         Edge::kVmidHlos, Edge::kVmidCdsp, Edge::kPermRwx);
+        assert(single.region.mem_addr == 0x8a0000000ull && single.region.mem_size == (8u << 20));
+        assert(single.src_vm == 0x3u && single.dest[0].vmid == 0x1eu && single.dest[0].perm == 0x7u);
+        assert(single.dest[1].vmid == 0u && single.dest[1].perm == 0u);
+        assert(single.extra[0] == 4u && single.extra[2] == 24u && single.extra[3] == 0u);
+        ctx.x1 = 0;
+        assert(sm8750_dsp_assign_shared(&scm, kPhys, &res) == Sm8750ScmOk && ctx.calls == 3);
     }
 }

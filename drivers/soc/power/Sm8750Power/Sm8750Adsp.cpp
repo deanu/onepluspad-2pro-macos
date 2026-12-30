@@ -1970,6 +1970,34 @@ extern "C" void sm8750_cdsp_glink_register_rx(CdspRxCallback cb) {
     __atomic_store_n(&gCdspRxCb, cb, __ATOMIC_RELEASE);
 }
 
+extern "C" int sm8750_cdsp_assign_mem(uint64_t phys, uint64_t size, bool toCdsp) {
+    if (!gStarted || !phys || !size || (phys & 0xfffu) || (size & 0xfffu)) return -22;
+    auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        4096, 0xfffffffffffff000ull);
+    if (!desc || desc->prepare() != kIOReturnSuccess) {
+        if (desc) desc->release();
+        return -12;
+    }
+    auto *buf = static_cast<Sm8750DspAssignMemBuf *>(desc->getBytesNoCopy());
+    bzero(buf, 4096);
+    const uint64_t bufPhys = desc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    bool ok = false;
+    if (bufPhys && !(bufPhys & 0xfffu)) {
+        const uint32_t src = toCdsp ? Sm8750Cdsp::kVmidHlos : Sm8750Cdsp::kVmidCdsp;
+        const uint32_t dst = toCdsp ? Sm8750Cdsp::kVmidCdsp : Sm8750Cdsp::kVmidHlos;
+        sm8750_dsp_prepare_assign_single(buf, bufPhys, phys, size, src, dst, Sm8750Cdsp::kPermRwx);
+        cleanToPoc(buf, sizeof(*buf));
+        sm8750_scm_kernel_take(&gScmShared);
+        ok = secure(toCdsp ? "MP assign (CDSP init_mem)" : "MP unassign (CDSP init_mem)",
+                    [&](Sm8750SmcResult *out) { return sm8750_dsp_assign_shared(&gScm, bufPhys, out); });
+        sm8750_scm_kernel_give(&gScmShared);
+    }
+    desc->complete();
+    desc->release();
+    return ok ? 0 : -5;
+}
+
 extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
     if (!data || !bytes || bytes > kCdspTxMaxBytes) return QcomGlinkArgument;
     if (!gCompute || gCompute->edge.state != Sm8750Cdsp::Online) return QcomGlinkNotOpen;

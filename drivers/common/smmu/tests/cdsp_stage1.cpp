@@ -117,8 +117,13 @@ int main() {
     }
     assert(live.map(shellPages, kShellPages, mShell) && mShell.bytes == kShellPages * 4096ull);
     assert(refIo.totalPins == 2u + kShellPages);
-    assert(live.map(shellPages, 512u > kShellPages ? kShellPages : 512u, mInit, 1u << 20));
+    assert(live.map(shellPages, 512u > kShellPages ? kShellPages : 512u, mInit, 1u << 20, /*executable=*/true));
     assert((mInit.iova & ((1u << 20) - 1u)) == 0u);
+    const uint64_t initLeaf = bigTables[2 * 512 + ((mInit.iova - 0x20000000u) >> 12)];
+    assert((initLeaf & (sm8750wifi::iova::kXn | sm8750wifi::iova::kPxn)) == 0ull);
+    const uint64_t dataLeaf = bigTables[2 * 512 + ((m1.iova - 0x20000000u) >> 12)];
+    assert((dataLeaf & (sm8750wifi::iova::kXn | sm8750wifi::iova::kPxn)) ==
+           (sm8750wifi::iova::kXn | sm8750wifi::iova::kPxn));
     assert(!live.map(livePa, 1, m2, 2048u) && !live.map(livePa, 1, m2, 12288u));
     assert(live.unmap(mInit) && live.unmap(mShell) && refIo.totalPins == 2);
     assert(live.unmap(m1) && refIo.totalPins == 1 && live.unmap(m2) && refIo.totalPins == 0);

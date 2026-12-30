@@ -59,6 +59,21 @@ static inline void sm8750_dsp_prepare_assign_shared(Sm8750DspAssignMemBuf *buf, 
     buf->extra[3] = 0;
 }
 
+static inline void sm8750_dsp_prepare_assign_single(Sm8750DspAssignMemBuf *buf, uint64_t buf_phys,
+                                                    uint64_t base, uint64_t size,
+                                                    uint32_t src_vmid, uint32_t dst_vmid, uint32_t perm)
+{
+    buf->region.mem_addr = base;
+    buf->region.mem_size = size;
+    buf->src_vm = src_vmid;
+    buf->dest[0] = (Sm8750ScmPermInfo){dst_vmid, perm, 0, 0, 0};
+    buf->dest[1] = (Sm8750ScmPermInfo){0, 0, 0, 0, 0};
+    buf->extra[0] = sizeof(buf->src_vm);
+    buf->extra[1] = buf_phys + __builtin_offsetof(Sm8750DspAssignMemBuf, dest);
+    buf->extra[2] = sizeof(Sm8750ScmPermInfo);
+    buf->extra[3] = 0;
+}
+
 static inline Sm8750ScmStatus sm8750_dsp_assign_shared(Sm8750Scm *scm, uint64_t buf_phys, Sm8750SmcResult *out)
 {
     const uint64_t reg_args[4] = {

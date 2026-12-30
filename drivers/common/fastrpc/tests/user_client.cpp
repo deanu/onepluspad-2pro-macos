@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstring>
 #include <set>
+#include "../FastRpcInitMem.h"
 #include "../Sm8750FastRpcUserClient.h"
 
 namespace {
@@ -160,5 +161,51 @@ int main() {
     assert(smmu.pins.size() == 2);
     smmu.stopped = true;
     assert(uc.remoteStopped(2) && uc.isFullyReclaimed() && smmu.pins.empty());
+
+    // N1-6d: UserPD init_mem sizing (Linux FASTRPC_INITLEN_MIN + FASTRPC_UNSIGNED_EXTRA_LEN),
+    // 1 MiB contiguous PA validation, MP_ASSIGN pairing, and quarantine on return failure.
+    assert(fastrpc::calcInitMemBytes(1334884u, 2u << 20, SM8750_FASTRPC_ATTR_UNSIGNED_MODULE) == (8u << 20));
+    assert(fastrpc::calcInitMemBytes(4096u, 0u, SM8750_FASTRPC_ATTR_UNSIGNED_MODULE) == (5u << 20));
+    assert(fastrpc::calcInitMemBytes(4096u, 0u, 0u) == (3u << 20));
+    assert(fastrpc::calcInitMemBytes(4u << 20, 0u, SM8750_FASTRPC_ATTR_UNSIGNED_MODULE) == (12u << 20));
+
+    assert(fastrpc::isContiguousInitMemValid(0x8a0000000ull, 8u << 20, 8u << 20));
+    assert(fastrpc::isContiguousInitMemValid(0x84000000ull, 8u << 20, 8u << 20));
+    assert(!fastrpc::isContiguousInitMemValid(0x8a0001000ull, 8u << 20, 8u << 20));
+    assert(!fastrpc::isContiguousInitMemValid(0x8a0000000ull, 4u << 20, 8u << 20));
+    assert(!fastrpc::isContiguousInitMemValid(0x7ff00000ull, 8u << 20, 8u << 20));
+
+    struct MockInitOps {
+        uint64_t nextPa = 0x8a0000000ull;
+        uint64_t nextSeg = 8u << 20;
+        bool allocOk = true, mapOk = true, toCdspOk = true, toHlosOk = true;
+        int allocs = 0, frees = 0, maps = 0, unmaps = 0, flushes = 0, toCdsp = 0, toHlos = 0;
+        bool allocContiguous(uint32_t, uint64_t &pa, uint64_t &seg) {
+            if (!allocOk) return false;
+            ++allocs; pa = nextPa; seg = nextSeg; return true;
+        }
+        bool mapSmmu(uint64_t, uint32_t) { if (!mapOk) return false; ++maps; return true; }
+        bool unmapSmmu() { ++unmaps; return true; }
+        void zeroAndFlush() { ++flushes; }
+        bool assignToCdsp(uint64_t, uint32_t) { ++toCdsp; return toCdspOk; }
+        bool assignToHlos(uint64_t, uint32_t) { ++toHlos; return toHlosOk; }
+        void freeBuffer() { ++frees; }
+    } imOps;
+    fastrpc::InitMemGuard<MockInitOps> guard(imOps);
+    // 1) Normal acquire + release pairs MP_ASSIGN and frees cleanly.
+    assert(guard.acquire(8u << 20) && guard.active() && imOps.flushes == 1 && imOps.toCdsp == 1);
+    assert(guard.release(false) && guard.currentState() == fastrpc::InitMemState::Empty);
+    assert(imOps.toHlos == 1 && imOps.unmaps == 1 && imOps.frees == 1);
+    // 2) MP_ASSIGN(HLOS->CDSP) failure rolls back cleanly without leaking.
+    imOps.toCdspOk = false;
+    assert(!guard.acquire(8u << 20) && guard.currentState() == fastrpc::InitMemState::Empty);
+    assert(imOps.unmaps == 2 && imOps.frees == 2);
+    // 3) MP_ASSIGN(CDSP->HLOS) failure MUST quarantine and NEVER call freeBuffer().
+    imOps.toCdspOk = true;
+    imOps.toHlosOk = false;
+    assert(guard.acquire(8u << 20) && guard.active());
+    assert(!guard.release(true) && guard.currentState() == fastrpc::InitMemState::Quarantined);
+    assert(imOps.frees == 2);
+    assert(!guard.release(true) && imOps.frees == 2);
     return 0;
 }
