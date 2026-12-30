@@ -20,6 +20,7 @@ enum {
     ERHAI_LLM_METHOD_POWER_CTRL       = 2u,
     ERHAI_LLM_METHOD_GEMV_BENCH       = 3u,
     ERHAI_LLM_METHOD_TRANSFORMER_STEP = 4u,
+    ERHAI_LLM_METHOD_HMX_BENCH        = 5u,
 };
 
 /* GGML-compatible quantization type IDs */
@@ -54,10 +55,11 @@ enum {
 };
 
 /* Execution phase bitmask for TRANSFORMER_STEP */
-#define ERHAI_LLM_PHASE_ATTN     (1u << 0)
-#define ERHAI_LLM_PHASE_FFN_UP   (1u << 1)
-#define ERHAI_LLM_PHASE_FFN_DOWN (1u << 2)
-#define ERHAI_LLM_PHASE_ALL      (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
+#define ERHAI_LLM_PHASE_ATTN        (1u << 0)
+#define ERHAI_LLM_PHASE_FFN_UP      (1u << 1)
+#define ERHAI_LLM_PHASE_FFN_DOWN    (1u << 2)
+#define ERHAI_LLM_PHASE_DISABLE_HMX (1u << 3) /* Force HVX-only path for A/B testing */
+#define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
 
 /* GGML Q4_0 block: 32 weights in 18 bytes (2B fp16 scale + 16B nibbles). */
 #define ERHAI_QK4_0 32u
@@ -160,7 +162,7 @@ typedef struct {
     uint32_t off_wup;
     uint32_t off_wdown;
     uint32_t ffn_layer_stride;     /* 0 if shared_layer_weights=1 */
-    uint32_t reserved1;
+    uint32_t decode_steps;         /* 0 or 1 = single step; >1 (with n_tokens==1) = multi-step autoregressive decode */
 } erhai_llm_step_cfg_t;
 
 typedef struct {
@@ -175,6 +177,24 @@ typedef struct {
     int32_t  status;
     uint64_t prof_ticks[ERHAI_PROF_COUNT];
 } erhai_llm_step_stats_t;
+
+/* Turbo HMX 32x32 FP16 peak MAC probe (ERHAI_LLM_METHOD_HMX_BENCH) */
+typedef struct {
+    uint32_t iters;   /* sustained MAC loop count (e.g. 10000) */
+    uint32_t mode;    /* 0 = sustained MAC loop, 1 = end-to-end tile loop */
+    uint32_t reserved[2];
+} erhai_llm_hmx_bench_in_t;
+
+typedef struct {
+    int32_t  status;
+    uint32_t hmx_ready;
+    int32_t  rc_hmx_power;
+    uint32_t cr_ctx_id;
+    uint32_t vtcm_bytes;
+    uint32_t bit_mismatches;
+    uint64_t hmx_ticks;      /* 19.2 MHz XO ticks for iters */
+    uint64_t hmx_upcycles;   /* CDSP core cycles for iters */
+} erhai_llm_hmx_bench_out_t;
 
 /* Pure-C IEEE-754 half-precision <-> single-precision helpers (no libm). */
 static inline float erhai_fp16_to_fp32(uint16_t h) {
