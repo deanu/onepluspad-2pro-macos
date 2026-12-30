@@ -1272,6 +1272,9 @@ struct CdspOwner {
         auto *data = itemIn(part, ERHAI_CDSP_SMP2P_IN, &bytes);
         if (!data || bytes < 20u || (uintptr_t(data) & 3)) return nullptr;
         auto *w = reinterpret_cast<volatile uint32_t *>(data);
+        // After SSR PAS shutdown, ERHAI_CDSP_SMP2P_IN is zeroed until the rebuilt
+        // CDSP firmware writes QCOM_SMP2P_MAGIC; treat a cleared item as absent.
+        if (w[0] == 0u) return nullptr;
         const uint32_t total = w[3] & 0xffffu;
         if (total > QCOM_SMP2P_MAX_ENTRIES || 20u + 20u * total > bytes) return nullptr;
         return w;
@@ -1280,15 +1283,30 @@ struct CdspOwner {
         QcomSmp2p previous = {};
         previous.in = inbound();
         if (previous.in) {
-            if (qcom_smp2p_check_in(previous.in, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID)) return false;
+            if (qcom_smp2p_check_in(previous.in, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID)) {
+                say("CDSP prepare failed: stale/corrupt SMP2P inbound header (magic=%#x)", previous.in[0]);
+                return false;
+            }
             int index = qcom_smp2p_find_in(&previous, "slave-kernel");
-            if (index >= 0 && qcom_smp2p_in_value(&previous, index)) return false;
+            if (index >= 0 && qcom_smp2p_in_value(&previous, index)) {
+                say("CDSP prepare failed: slave-kernel still non-zero (%#x)", qcom_smp2p_in_value(&previous, index));
+                return false;
+            }
         }
-        if (allocItemIn(part, ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES)) return false;
+        if (allocItemIn(part, ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES)) {
+            say("CDSP prepare failed: alloc SMP2P_OUT");
+            return false;
+        }
         auto *out = words(ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES);
-        if (!out) return false;
+        if (!out) {
+            say("CDSP prepare failed: map SMP2P_OUT");
+            return false;
+        }
         qcom_smp2p_init_out(&signals, out, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID);
-        if (qcom_smp2p_add_entry(&signals, "master-kernel") < 0) return false;
+        if (qcom_smp2p_add_entry(&signals, "master-kernel") < 0) {
+            say("CDSP prepare failed: add master-kernel entry");
+            return false;
+        }
         enabled = true;
         wr(gIpcc, kIpccRecvEnable, kCdspP2p);
         wr(gIpcc, kIpccRecvEnable, kCdspGlink);
@@ -1614,8 +1632,9 @@ void runComputeSsr(Sm8750CdspSsr::Reason reason) {
                 uint32_t descBytes = 0;
                 if (auto *descData = itemIn(part, ERHAI_CDSP_GLINK_DESC, &descBytes); descData && descBytes >= 16u) {
                     auto *d = reinterpret_cast<volatile uint32_t *>(descData);
-                    for (uint32_t i = 0; i < 4u; ++i) d[i] = 0u;
+                    for (uint32_t i = 0; i < descBytes / 4u; ++i) d[i] = 0u;
                 }
+                __asm__ volatile("dmb oshst" ::: "memory");
             }
             bzero(&sess->owner, sizeof(sess->owner));
             return true;
@@ -1626,6 +1645,12 @@ void runComputeSsr(Sm8750CdspSsr::Reason reason) {
     } clients{gCompute, rebuiltCb};
 
     const bool rebuilt = ssr.step(edge, owner, clients, nowMs(), ERHAI_CDSP_VERIFIED);
+    if (!rebuilt) {
+        say("CDSP SSR rebuild detail: state=%u avail=%u ownDtb=%u ownImg=%u proxy=%u aux=%u handed=%u v1=%u chUp=%u",
+            unsigned(edge.state), owner.available(), edge.ownDtb, edge.ownImage,
+            edge.proxy, edge.auxHeld, edge.handed, edge.link.version_agreed,
+            edge.channel && edge.channel->up);
+    }
     if (gCdspPolicyLock) {
         IOLockLock(gCdspPolicyLock);
         (void)gCompute->policy.onSsrComplete(gCompute->voteOps, rebuilt, nowMs());

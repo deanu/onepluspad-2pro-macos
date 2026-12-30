@@ -322,10 +322,66 @@ void testFuseAndShutdownFailureQuarantine() {
         assert(ssr.isQuarantined() && !clients.remoteStoppedCalled && edge.state == Sm8750Cdsp::Quarantined);
     }
 }
+
+void testZeroedSmemSsrRebuild() {
+    // Regression test for live OPD2413 SSR: after PAS 18->37 shutdown zeros
+    // ERHAI_CDSP_SMP2P_IN, inbound() must treat magic==0 as absent so prepare()
+    // succeeds instead of failing qcom_smp2p_check_in(), and rearmForSsr() must
+    // clear stale signals/link before generation-2 handshake.
+    Sm8750Cdsp edge{};
+    struct ZeroSmemOwner : SsrEdgeOwner {
+        bool zeroedAfterStop = false;
+        explicit ZeroSmemOwner(Sm8750Cdsp &e) : SsrEdgeOwner(e) {}
+        volatile uint32_t *inbound() {
+            if (in[0] == 0u) return nullptr;
+            return in;
+        }
+        bool prepare(QcomSmp2p &s) {
+            QcomSmp2p prev{};
+            prev.in = inbound();
+            if (prev.in) {
+                if (qcom_smp2p_check_in(prev.in, 0, 5)) return false;
+                int idx = qcom_smp2p_find_in(&prev, "slave-kernel");
+                if (idx >= 0 && qcom_smp2p_in_value(&prev, idx)) return false;
+            }
+            return SsrEdgeOwner::prepare(s);
+        }
+        void zeroSmem() {
+            std::memset(in, 0, sizeof(in));
+            zeroedAfterStop = true;
+        }
+    } owner(edge);
+
+    Sm8750CdspSsr ssr{};
+    assert(edge.boot(owner, true));
+    edge.handshake(owner);
+    assert(edge.state == Sm8750Cdsp::Online && edge.generation == 1);
+    ssr.markOnline(edge.generation);
+
+    struct ZeroClients {
+        ZeroSmemOwner &o;
+        uint64_t rebuiltGen = 0;
+        bool readyForPasShutdown(uint64_t) { return true; }
+        bool onRemoteStopped(uint64_t) {
+            o.zeroSmem();
+            return true;
+        }
+        void onRebuilt(uint64_t g) { rebuiltGen = g; }
+    } clients{owner};
+
+    owner.stops = 0;
+    assert(ssr.trip(Sm8750CdspSsr::ReasonWatchdog, 2000, [](uint64_t) {}));
+    assert(ssr.step(edge, owner, clients, 2100, true));
+    assert(owner.zeroedAfterStop);
+    assert(owner.stops == 2 && owner.order[0] == 18u && owner.order[1] == 37u);
+    assert(owner.mxcZeroed == 0);
+    assert(edge.state == Sm8750Cdsp::Online && edge.generation == 2 && clients.rebuiltGen == 2);
+}
 } // namespace
 
 int main() {
     testBlockDrainRebuildAndStaleGen();
     testFuseAndShutdownFailureQuarantine();
+    testZeroedSmemSsrRebuild();
     return 0;
 }
