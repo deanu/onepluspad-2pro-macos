@@ -24,10 +24,11 @@ enum {
 
 /* GGML-compatible quantization type IDs */
 enum {
-    ERHAI_QUANT_F32  = 0u,
-    ERHAI_QUANT_Q4_0 = 2u,
-    ERHAI_QUANT_Q8_0 = 8u,
-    ERHAI_QUANT_I8   = 100u, /* raw int8 for direct N2-2 16 MiB comparison */
+    ERHAI_QUANT_F32    = 0u,
+    ERHAI_QUANT_Q4_0   = 2u,
+    ERHAI_QUANT_Q8_0   = 8u,
+    ERHAI_QUANT_Q4_128 = 12u, /* 128-elem HVX super-block (4.125 bpw planar / 2176B V128 chunk) */
+    ERHAI_QUANT_I8     = 100u, /* raw int8 for direct N2-2 16 MiB comparison */
 };
 
 /* Weight memory layout IDs */
@@ -72,6 +73,15 @@ typedef struct __attribute__((packed)) {
     int8_t   qs[ERHAI_QK8_0];
 } erhai_block_q8_0_t;
 
+/* N5-1 Q4_128 super-block: 128 weights in 66 bytes (2B fp16 scale + 64B nibbles = 4.125 bpw).
+ * Nibbles are stored as 4 consecutive 32-elem sub-blocks (16B each: lo=0..15, hi=16..31)
+ * sharing a single fp16 scale d, enabling direct reuse of Q8_0 32-elem activation quant. */
+#define ERHAI_QK4_128 128u
+typedef struct __attribute__((packed)) {
+    uint16_t d;
+    uint8_t  qs[ERHAI_QK4_128 / 2u];
+} erhai_block_q4_128_t;
+
 /* Power control & capability probe */
 typedef struct {
     uint32_t enable_boost; /* 1 = request Turbo+DDR BW+HVX, 0 = release vote */
@@ -91,7 +101,7 @@ typedef struct {
     uint32_t pool_hvx_locked;
     uint32_t vtcm_bytes;
     uint32_t hw_ticks_avail;
-    uint32_t reserved;
+    uint32_t udma_status; /* bit16=ok, low16=probe_rc/dmwait_status */
     uint64_t upcycle_delta;
     uint64_t ticks_delta;
 } erhai_llm_power_out_t;
@@ -228,6 +238,9 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
     if (quant_type == ERHAI_QUANT_Q4_0) {
         return (size_t)(K / ERHAI_QK4_0) * sizeof(erhai_block_q4_0_t);
     }
+    if (quant_type == ERHAI_QUANT_Q4_128) {
+        return (size_t)(K / ERHAI_QK4_128) * sizeof(erhai_block_q4_128_t);
+    }
     if (quant_type == ERHAI_QUANT_Q8_0) {
         return (size_t)(K / ERHAI_QK8_0) * sizeof(erhai_block_q8_0_t);
     }
@@ -239,6 +252,20 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
 
 static inline int erhai_llm_can_v128_4row(uint32_t N, uint32_t K) {
     return ((N & 3u) == 0u) && ((K & 1023u) == 0u) && (N > 0u) && (K > 0u);
+}
+
+/* Total byte size for an N x K weight matrix in either PLANAR or V128_4ROW layout. */
+static inline size_t erhai_llm_matrix_bytes(uint32_t N, uint32_t K,
+                                            uint32_t quant_type,
+                                            uint32_t weight_layout) {
+    if (weight_layout == ERHAI_LAYOUT_V128_4ROW && erhai_llm_can_v128_4row(N, K)) {
+        size_t groups = (size_t)(N >> 2);
+        size_t chunks = (size_t)(K >> 10);
+        if (quant_type == ERHAI_QUANT_Q4_0)   return groups * chunks * 2304u;
+        if (quant_type == ERHAI_QUANT_Q4_128) return groups * chunks * 2176u;
+        if (quant_type == ERHAI_QUANT_Q8_0)   return groups * chunks * 4352u;
+    }
+    return (size_t)N * erhai_llm_row_bytes(K, quant_type);
 }
 
 #ifdef __cplusplus

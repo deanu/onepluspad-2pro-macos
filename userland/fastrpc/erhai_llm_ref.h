@@ -203,6 +203,100 @@ static inline void erhai_llm_repack_q8_0_planar_to_v128(const uint8_t *src_plana
     }
 }
 
+/*
+ * Q4_128 (128-elem super-block) Planar -> V128_4ROW repacking:
+ *   Planar row (nb128 = K/128): [qs: nb128*64 B][d: nb128*2 B] (66 B / 128 elem = 4.125 bpw)
+ *   V128_4ROW super-chunk (4 rows x 1024 elem = 2176 B = 17 * 128B HVX vectors):
+ *     [0..63]     : fp16 d[4][8] (r0: 16B, r1: 16B, r2: 16B, r3: 16B)
+ *     [64..127]   : zero padding (aligns qs to 128B HVX boundary; 1x fp16->f32 decode!)
+ *     [128..2175] : 4 groups g=0..3 of 4x128B qs (identical nibble layout to Q4_0 V128)
+ */
+static inline void erhai_llm_quantize_q4_128_planar(const float *src,
+                                                    uint8_t *dst_row, uint32_t K) {
+    uint32_t nb128 = K / ERHAI_QK4_128;
+    size_t qs_bytes = (size_t)nb128 * 64u;
+    uint16_t *row_d = (uint16_t *)(dst_row + qs_bytes);
+    for (uint32_t sb = 0; sb < nb128; ++sb) {
+        const float *x = src + (size_t)sb * ERHAI_QK4_128;
+        float amax = 0.0f, max_v = 0.0f;
+        for (uint32_t i = 0; i < ERHAI_QK4_128; ++i) {
+            float a = fabsf(x[i]);
+            if (a > amax) { amax = a; max_v = x[i]; }
+        }
+        float d = max_v / -8.0f;
+        float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        row_d[sb] = erhai_fp32_to_fp16(d);
+        uint8_t *qs = dst_row + (size_t)sb * 64u;
+        for (uint32_t sub = 0; sub < 4u; ++sub) {
+            const float *xs = x + (size_t)sub * 32u;
+            uint8_t *q = qs + (size_t)sub * 16u;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                int32_t q0 = (int32_t)(xs[i] * id + 8.5f);
+                int32_t q1 = (int32_t)(xs[i + 16u] * id + 8.5f);
+                if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                q[i] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            }
+        }
+    }
+}
+
+static inline void erhai_llm_repack_q4_128_planar_to_v128(const uint8_t *src_planar,
+                                                          uint8_t *dst_v128,
+                                                          uint32_t N, uint32_t K) {
+    uint32_t nb128 = K / ERHAI_QK4_128;
+    size_t qs_bytes = (size_t)nb128 * 64u;
+    size_t row_bytes = qs_bytes + (size_t)nb128 * sizeof(uint16_t);
+    uint8_t *out = dst_v128;
+    for (uint32_t r = 0; r < N; r += 4u) {
+        for (uint32_t sb = 0; sb < nb128; sb += 8u) {
+            /* 4 rows x 8 fp16 scales = 64 B + 64 B zero pad = 128 B */
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                const uint16_t *row_d = (const uint16_t *)(row_qs + qs_bytes);
+                memcpy(out, row_d + sb, 16u);
+                out += 16u;
+            }
+            memset(out, 0, 64u);
+            out += 64u;
+            /* 4 groups x 4 rows x 128 B qs = 2048 B */
+            for (uint32_t g = 0; g < 4u; ++g) {
+                size_t boff = (size_t)(sb + g * 2u) * 64u;
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                    memcpy(out, row_qs + boff, 128u);
+                    out += 128u;
+                }
+            }
+        }
+    }
+}
+
+static inline void erhai_llm_fill_q4_128_matrix(uint8_t *dst, uint32_t N, uint32_t K,
+                                                uint32_t *seed, float scale) {
+    uint32_t nb128 = K / ERHAI_QK4_128;
+    size_t qs_bytes = (size_t)nb128 * 64u;
+    size_t row_bytes = qs_bytes + (size_t)nb128 * sizeof(uint16_t);
+    uint16_t d_base = erhai_fp32_to_fp16(scale);
+    for (uint32_t r = 0; r < N; ++r) {
+        uint8_t *row_qs = dst + (size_t)r * row_bytes;
+        uint16_t *row_d = (uint16_t *)(row_qs + qs_bytes);
+        for (uint32_t sb = 0; sb < nb128; ++sb) {
+            uint32_t h = erhai_llm_xorshift32(seed);
+            float sf = scale * (0.75f + 0.5f * (float)(h & 0xFFu) * (1.0f / 255.0f));
+            row_d[sb] = (r == 0 && sb == 0) ? d_base : erhai_fp32_to_fp16(sf);
+            uint8_t *q = row_qs + (size_t)sb * 64u;
+            for (uint32_t i = 0; i < 64u; i += 4u) {
+                uint32_t w = erhai_llm_xorshift32(seed);
+                q[i + 0u] = (uint8_t)(w & 0xFFu);
+                q[i + 1u] = (uint8_t)((w >> 8) & 0xFFu);
+                q[i + 2u] = (uint8_t)((w >> 16) & 0xFFu);
+                q[i + 3u] = (uint8_t)((w >> 24) & 0xFFu);
+            }
+        }
+    }
+}
+
 static inline void erhai_llm_fill_q4_0_matrix(uint8_t *dst, uint32_t N, uint32_t K,
                                               uint32_t *seed, float scale) {
     uint32_t nb = K / ERHAI_QK4_0;
@@ -377,10 +471,62 @@ static inline void erhai_llm_ref_gemv_i8(const int8_t *W, const int8_t *x,
     }
 }
 
+/* CPU GEMV: Planar Q4_128 x fp32 (NEON/+dotprod accelerated when available) */
+static inline void erhai_llm_ref_gemv_q4_128(const void *W_raw, const float *x,
+                                             float *y, uint32_t N, uint32_t K) {
+    uint32_t nb32 = K / ERHAI_QK4_0;
+    uint32_t nb128 = K / ERHAI_QK4_128;
+    size_t qs_bytes = (size_t)nb128 * 64u;
+    size_t row_bytes = qs_bytes + (size_t)nb128 * sizeof(uint16_t);
+    const uint8_t *W = (const uint8_t *)W_raw;
+    erhai_block_q8_0_t *xq = (erhai_block_q8_0_t *)malloc((size_t)nb32 * sizeof(erhai_block_q8_0_t));
+    if (!xq) return;
+    erhai_llm_quantize_q8_0(x, xq, K);
+
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    const int8x16_t v8 = vdupq_n_s8(8);
+    const uint8x16_t vmask = vdupq_n_u8(0x0Fu);
+#endif
+    for (uint32_t r = 0; r < N; ++r) {
+        const uint8_t *row_qs = W + (size_t)r * row_bytes;
+        const uint16_t *row_d = (const uint16_t *)(row_qs + qs_bytes);
+        float sum = 0.0f;
+        for (uint32_t b = 0; b < nb32; ++b) {
+            float dw = erhai_fp16_to_fp32(row_d[b >> 2]);
+            float dx = erhai_fp16_to_fp32(xq[b].d);
+            const uint8_t *q = row_qs + (size_t)b * 16u;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            uint8x16_t packed = vld1q_u8(q);
+            int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, vmask)), v8);
+            int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), v8);
+            int8x16_t x0 = vld1q_s8(xq[b].qs);
+            int8x16_t x1 = vld1q_s8(xq[b].qs + 16);
+            int32x4_t acc = vdotq_s32(vdupq_n_s32(0), lo, x0);
+            acc = vdotq_s32(acc, hi, x1);
+            int32_t isum = vaddvq_s32(acc);
+            sum += (float)isum * (dw * dx);
+#else
+            int32_t isum = 0;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                uint8_t byte = q[i];
+                int32_t q0 = (int32_t)(byte & 0x0Fu) - 8;
+                int32_t q1 = (int32_t)(byte >> 4) - 8;
+                isum += q0 * (int32_t)xq[b].qs[i] + q1 * (int32_t)xq[b].qs[i + 16u];
+            }
+            sum += (float)isum * (dw * dx);
+#endif
+        }
+        y[r] = sum;
+    }
+    free(xq);
+}
+
 static inline void erhai_llm_ref_gemv(const void *W, const float *x, float *y,
                                       uint32_t N, uint32_t K, uint32_t quant_type) {
     if (quant_type == ERHAI_QUANT_Q4_0) {
         erhai_llm_ref_gemv_q4_0(W, x, y, N, K);
+    } else if (quant_type == ERHAI_QUANT_Q4_128) {
+        erhai_llm_ref_gemv_q4_128(W, x, y, N, K);
     } else {
         erhai_llm_ref_gemv_q8_0(W, x, y, N, K);
     }
