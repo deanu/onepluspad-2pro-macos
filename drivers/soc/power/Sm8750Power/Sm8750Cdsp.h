@@ -42,6 +42,17 @@ struct Sm8750Cdsp {
         {"nsp.lvl", false},
     };
     static_assert(kProxyRails[1].preserveOnDrop, "mxc.lvl must be preserved on drop");
+    // Linux drivers/interconnect/qcom/sm8750.c (qxm_nsp -> CO0, enable_mask=0x1),
+    // sm8750.dtsi (clocks = <&rpmhcc RPMH_CXO_CLK>), and qcom_q6v5_pas.c
+    // sm8650_cdsp_resource (crash_reason_smem=601, region_assign_shared=true, VMID_CDSP=0x1e).
+    static constexpr const char *kAuxClockName = "xo.lvl";
+    static constexpr const char *kAuxBcmName = "CO0";
+    static constexpr uint32_t kAuxBcmOn = 0x60000001u;   // COMMIT | VALID | enable_mask(1)
+    static constexpr uint32_t kAuxBcmOff = 0x40000000u;  // COMMIT only (VALID=0)
+    static constexpr uint16_t kCrashReasonSmemItem = 601u;
+    static constexpr uint32_t kVmidHlos = 0x3u;
+    static constexpr uint32_t kVmidCdsp = 0x1eu;
+    static constexpr uint32_t kPermRw = 0x6u;
     enum BringupMode : uint32_t { BringupDisabled = 0, BringupBootTime = 1, BringupOnDemand = 2 };
     static constexpr bool shouldStart(BringupMode mode, bool hasClientRequest, bool verified) {
         if (!verified) return false;

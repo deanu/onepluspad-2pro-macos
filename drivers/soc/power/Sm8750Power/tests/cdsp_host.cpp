@@ -247,4 +247,51 @@ int main()
         assert(Edge::shouldStart(Edge::BringupOnDemand, true, true));
         assert(!Edge::shouldStart(Edge::BringupOnDemand, true, false));
     }
+    // N0-7 aux XO/CO0 BCM constants & global-sync MP_ASSIGN extended SCM call.
+    {
+        assert(std::strcmp(Edge::kAuxClockName, "xo.lvl") == 0);
+        assert(std::strcmp(Edge::kAuxBcmName, "CO0") == 0);
+        assert(Edge::kAuxBcmOn == 0x60000001u && Edge::kAuxBcmOff == 0x40000000u);
+        assert(Edge::kCrashReasonSmemItem == 601u);
+        assert(Edge::kVmidHlos == 0x3u && Edge::kVmidCdsp == 0x1eu && Edge::kPermRw == 0x6u);
+
+        Sm8750DspAssignMemBuf buf{};
+        constexpr uint64_t kPhys = 0x12340000ull;
+        sm8750_dsp_prepare_assign_shared(&buf, kPhys, ERHAI_CDSP_SHARED_BASE, ERHAI_CDSP_SHARED_SIZE,
+                                         Edge::kVmidHlos, Edge::kVmidCdsp, Edge::kPermRw);
+        assert(buf.region.mem_addr == ERHAI_CDSP_SHARED_BASE && buf.region.mem_size == ERHAI_CDSP_SHARED_SIZE);
+        assert(buf.src_vm == 0x3u);
+        assert(buf.dest[0].vmid == 0x3u && buf.dest[0].perm == 0x6u && buf.dest[0].ctx == 0 && buf.dest[0].ctx_size == 0);
+        assert(buf.dest[1].vmid == 0x1eu && buf.dest[1].perm == 0x6u && buf.dest[1].ctx == 0 && buf.dest[1].ctx_size == 0);
+        assert(buf.extra[0] == 4u && buf.extra[1] == kPhys + __builtin_offsetof(Sm8750DspAssignMemBuf, dest));
+        assert(buf.extra[2] == 48u && buf.extra[3] == 0u);
+
+        struct AssignCtx { uint64_t x1; unsigned calls; } ctx{0, 0};
+        Sm8750ScmOps ops{};
+        ops.cookie = &ctx;
+        ops.smc = [](void *cookie, uint64_t *regs) {
+            auto *c = static_cast<AssignCtx *>(cookie);
+            ++c->calls;
+            assert(regs[0] == 0x42000c16u);
+            assert(regs[1] == 0x00001117u);
+            assert(regs[2] == kPhys + __builtin_offsetof(Sm8750DspAssignMemBuf, region));
+            assert(regs[3] == 16u);
+            assert(regs[4] == kPhys + __builtin_offsetof(Sm8750DspAssignMemBuf, src_vm));
+            assert(regs[5] == kPhys + __builtin_offsetof(Sm8750DspAssignMemBuf, extra));
+            regs[0] = 0;
+            regs[1] = c->x1;
+            return 0;
+        };
+        ops.now_us = [](void *) -> uint64_t { return 0; };
+        ops.sleep_us = [](void *, uint32_t) {};
+        Sm8750Scm scm{};
+        Sm8750ScmInit(&scm, &ops);
+        Sm8750SmcResult res{};
+        assert(sm8750_dsp_assign_shared(&scm, kPhys, &res) == Sm8750ScmOk && ctx.calls == 1);
+        ctx.x1 = 1;
+        assert(sm8750_dsp_assign_shared(&scm, kPhys, &res) == Sm8750ScmResultError && ctx.calls == 2);
+        const uint64_t badArgs[4] = {1, 2, 3, 0};
+        assert(Sm8750ScmCallExt(&scm, SM8750_SCM_MP_ASSIGN, SM8750_SCM_MP_ASSIGN_ARGINFO, badArgs, &res) == Sm8750ScmArgument);
+        assert(Sm8750ScmCallExt(&scm, SM8750_SCM_MP_ASSIGN, SM8750_SCM_ARGS(4, 0, 0, 0, 0), badArgs, &res) == Sm8750ScmArgument);
+    }
 }

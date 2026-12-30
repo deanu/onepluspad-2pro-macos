@@ -542,16 +542,19 @@ volatile uint8_t *itemIn(const QcomSmemPartition &part, uint16_t id, uint32_t *s
 int allocItem(uint16_t item, uint32_t size) {return allocItemIn(gPart, item, size);}
 volatile uint8_t *item(uint16_t id, uint32_t *size) {return gHavePart ? itemIn(gPart, id, size) : nullptr;}
 
-void readCrashReason(char *out, size_t capacity) {
+void readCrashReasonItem(uint16_t itemId, char *out, size_t capacity) {
     QcomSmemPartition global;
     uint32_t at = 0, size = 0;
     out[0] = 0;
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
-        qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size) || !size)
+        qcom_smem_find(&gSmem, &global, itemId, &at, &size) || !size)
         return;
     size_t n = 0;
     for (; n < capacity - 1 && n < size; ++n) {const char c = (char)gSmemW.va[at + n]; if (!c) break; out[n] = c >= 32 && c < 127 ? c : '.';}
     out[n] = 0;
+}
+void readCrashReason(char *out, size_t capacity) {
+    readCrashReasonItem(kItemCrash, out, capacity);
 }
 void noteCrash() {
     char text[80];
@@ -1104,10 +1107,11 @@ int openPair(Image &dtb, Image &main, const char *stem, const char *source, char
 struct CdspOwner {
     Image dtb, main;
     QcomSmemPartition part;
-    bool enabled, loadState, auxActive;
+    bool enabled, loadState, auxActive, xoVoted, co0Voted;
     uint32_t votes[3];
     bool preserve[3];
     unsigned held;
+    uint32_t xoAddr, co0Addr;
     template<class Done> void wait(uint32_t ms, Done done) {waitUntil(ms, done);}
     bool sleeping() {return __atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) == ComputeStopping;}
     bool available() {
@@ -1155,15 +1159,80 @@ struct CdspOwner {
         IOFreeData(db, kCmdDbSize);
         return ok;
     }
+    void assignGlobalSync() {
+        // Linux qcom_q6v5_pas.c sm8650_cdsp_resource: region_assign_shared=true on
+        // memory-region[2] (global-sync@82600000 + 0x100000) to HLOS | VMID_CDSP (0x1e).
+        auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            4096, 0xfffffffffffff000ull);
+        if (!desc || desc->prepare() != kIOReturnSuccess) {
+            if (desc) desc->release();
+            say("CDSP global-sync assign skipped: DMA alloc failed");
+            return;
+        }
+        auto *buf = static_cast<Sm8750DspAssignMemBuf *>(desc->getBytesNoCopy());
+        bzero(buf, 4096);
+        const uint64_t phys = desc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        if (phys && !(phys & 0xfff)) {
+            sm8750_dsp_prepare_assign_shared(buf, phys, ERHAI_CDSP_SHARED_BASE, ERHAI_CDSP_SHARED_SIZE,
+                                             Sm8750Cdsp::kVmidHlos, Sm8750Cdsp::kVmidCdsp, Sm8750Cdsp::kPermRw);
+            cleanToPoc(buf, sizeof(*buf));
+            sm8750_scm_kernel_take(&gScmShared);
+            (void)secure("MP assign (CDSP global-sync)", [&](Sm8750SmcResult *out) {
+                return sm8750_dsp_assign_shared(&gScm, phys, out);
+            });
+            sm8750_scm_kernel_give(&gScmShared);
+        }
+        desc->release();
+    }
     bool acquireAux() {
-        // Hook for live-DT-verified XO clock and CDSP interconnect proxy votes.
-        // Remains a no-op until board verification confirms exact XO/BCM resources.
-        auxActive = true;
-        return true;
+        // DT clocks=["xo"] (xo.lvl) + interconnects=[nsp_noc MASTER_CDSP_PROC -> mc_virt SLAVE_EBI1] (BCM CO0)
+        // + global-sync shared VMID assignment.
+        auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        if (!db) return false;
+        bool ok = readCmdDb(db);
+        QcomRpmhResource xo = {}, co0 = {};
+        uint32_t xoLevel = 0;
+        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, Sm8750Cdsp::kAuxClockName, &xo) && xo.address &&
+            !qcom_rpmh_level_index(&xo, UINT32_MAX, &xoLevel) && xoLevel) {
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, xo.address, xoLevel)) ok = false;
+            else { xoAddr = xo.address; xoVoted = true; }
+        } else {
+            ok = false;
+        }
+        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, Sm8750Cdsp::kAuxBcmName, &co0) && co0.address &&
+            (co0.address >> 16) == 5u) {
+            const uint32_t bcmOn = Sm8750Cdsp::kAuxBcmOn;
+            if (writeBatch(&co0.address, &bcmOn, 1u, "CDSP CO0 on")) ok = false;
+            else { co0Addr = co0.address; co0Voted = true; }
+        } else {
+            ok = false;
+        }
+        IOFreeData(db, kCmdDbSize);
+        if (ok) {
+            say("CDSP aux acquired: xo.lvl %#x level %u, CO0 %#x word %#x",
+                xoAddr, xoLevel, co0Addr, Sm8750Cdsp::kAuxBcmOn);
+            assignGlobalSync();
+            auxActive = true;
+        } else {
+            say("CDSP aux acquire failed (xo=%#x voted=%u co0=%#x voted=%u)", xoAddr, xoVoted, co0Addr, co0Voted);
+        }
+        return ok;
     }
     bool dropAux() {
-        auxActive = false;
-        return true;
+        bool ok = true;
+        if (co0Voted && co0Addr) {
+            const uint32_t bcmOff = Sm8750Cdsp::kAuxBcmOff;
+            if (writeBatch(&co0Addr, &bcmOff, 1u, "CDSP CO0 off")) ok = false;
+            else co0Voted = false;
+        }
+        if (xoVoted && xoAddr) {
+            // Releases only voter ERHAI_CDSP_PAS; XNU's own xo.lvl=3 stays active.
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, xoAddr, 0)) ok = false;
+            else xoVoted = false;
+        }
+        if (ok) auxActive = false;
+        return ok;
     }
     bool drop() {
         bool ok = true;
@@ -1307,10 +1376,12 @@ void startCompute() {
     const uint32_t inMagic = (rawIn && inBytes >= 4u) ? *reinterpret_cast<volatile uint32_t *>(rawIn) : 0u;
     const int slaveIdx = edge.signals.in ? qcom_smp2p_find_in(&edge.signals, "slave-kernel") : -1;
     const uint32_t slaveVal = slaveIdx >= 0 ? qcom_smp2p_in_value(&edge.signals, slaveIdx) : 0u;
-    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u (smp2pIn=%u magic=%#x slave=%#x glinkRx=%u)",
+    char cdspCrash[80] = {};
+    if (edge.state != Sm8750Cdsp::Online) readCrashReasonItem(Sm8750Cdsp::kCrashReasonSmemItem, cdspCrash, sizeof cdspCrash);
+    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u (smp2pIn=%u magic=%#x slave=%#x glinkRx=%u crash=\"%s\")",
         unsigned(edge.state), (unsigned long long)edge.generation, edge.handed,
         edge.link.version_agreed, edge.channel && edge.channel->up,
-        inBytes, inMagic, slaveVal, rxBytes);
+        inBytes, inMagic, slaveVal, rxBytes, cdspCrash);
 }
 
 // Only the outer worker loop transitions power. Nested waitUntil calls still
