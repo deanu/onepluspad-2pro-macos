@@ -51,6 +51,7 @@ struct Sm8750Cdsp {
     }
     enum State { Off, Starting, Waiting, Negotiating, Online, Stopping, Stopped, Fault, Quarantined };
     State state;
+    uint64_t generation;
     bool ownDtb, ownImage, proxy, auxHeld, handed;
     bool ack, crashed;
     static constexpr uint32_t stopBit = 1u << ERHAI_CDSP_STOP_BIT;
@@ -78,6 +79,16 @@ struct Sm8750Cdsp {
     // A new handshake must not inherit the old channel, ACK or handover.
     bool rearm() {
         if (state != Stopped || ownDtb || ownImage || proxy || auxHeld) return false;
+        state = Off;
+        handed = ack = crashed = false;
+        channel = nullptr;
+        return true;
+    }
+
+    // Rearm strictly after an SSR fault whose PAS 18/37 shutdown and proxy drops completed.
+    // Preserves generation so the next Online transition strictly increments it.
+    bool rearmForSsr() {
+        if (state != Fault || ownDtb || ownImage || proxy || auxHeld) return false;
         state = Off;
         handed = ack = crashed = false;
         channel = nullptr;
@@ -178,7 +189,10 @@ struct Sm8750Cdsp {
         if (*link.tx.tail >= link.tx.length || (*link.tx.tail & 7) ||
             (link.rx.data && (*link.rx.head >= link.rx.length || (*link.rx.head & 7)))) return stop(owner, true);
         if (qcom_glink_poll(&link) < 0 || (state == Online && !channel->up)) return stop(owner, true);
-        if (handed && link.version_agreed && channel->up) state = Online;
+        if (state != Online && handed && link.version_agreed && channel->up) {
+            state = Online;
+            ++generation;
+        }
     }
 
     int send(const void *data, uint32_t bytes) {

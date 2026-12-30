@@ -410,6 +410,17 @@ public:
         return true;
     }
 
+    int onSsrFault(uint64_t endpointGen, uint64_t nowUs = 0u) {
+        if (endpointGen != generation) return EINVAL;
+        cdspOnline = false;
+        dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncSsrAborted);
+        if (state == Open || state == Attached) {
+            state = Dying;
+        }
+        return 0;
+    }
+
+    uint64_t endpointGeneration() const { return generation; }
     uint32_t asyncPendingCount() const { return dspQueue.pendingCount(); }
     uint32_t asyncReadyCount() const { return dspQueue.readyCount(); }
     bool isQuarantined() const { return state == Quarantined || stage1.quarantined(); }

@@ -76,6 +76,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "ErhaiAdspBoard.h"
 }
 #include "Sm8750Cdsp.h"
+#include "Sm8750CdspSsr.h"
 
 namespace {
 // IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
@@ -1234,6 +1235,7 @@ struct CdspOwner {
 };
 struct CdspSession {
     Sm8750Cdsp edge;
+    Sm8750CdspSsr ssr;
     CdspOwner owner;
 };
 CdspSession *gCompute;
@@ -1241,11 +1243,18 @@ uint32_t gComputeDemand;
 void serviceCompute() {
     if (!gCompute) return;
     auto &edge = gCompute->edge;
+    auto &ssr = gCompute->ssr;
     auto before = edge.state;
     edge.service(gCompute->owner);
-    if (before != edge.state)
-        say("CDSP state %u -> %u handover %u GLINK version agreed %u channel up %u", unsigned(before),
-            unsigned(edge.state), edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
+    if (before != edge.state) {
+        if (edge.state == Sm8750Cdsp::Online) ssr.markOnline(edge.generation);
+        else if (before == Sm8750Cdsp::Online && (edge.state == Sm8750Cdsp::Fault || edge.state == Sm8750Cdsp::Quarantined)) {
+            ssr.trip(Sm8750CdspSsr::ReasonSmp2pFatal, nowMs(), [](uint64_t) {});
+        }
+        say("CDSP state %u -> %u gen %llu ssr %u handover %u GLINK version agreed %u channel up %u",
+            unsigned(before), unsigned(edge.state), (unsigned long long)edge.generation, unsigned(ssr.phase),
+            edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
+    }
 }
 void startCompute() {
     unsigned request = 0;

@@ -2198,6 +2198,20 @@ c++ -std=c++17 $flags -I"$OUT" -I"$p" -Idrivers/common/mdt -Idrivers/common/scm 
 '''
 
 [[test]]
+name = "cdsp-ssr"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h", "drivers/common/mdt/", "drivers/common/scm/"]
+run = '''
+p=drivers/soc/power/Sm8750Power
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+for src in "$p/QcomGlink.c" "$p/QcomSmp2p.c" drivers/common/mdt/QcomMdt.c drivers/common/scm/Sm8750Scm.c; do
+    cc -std=c11 $flags -c "$src" -o "$OUT/$(basename "$src").o"
+done
+c++ -std=c++17 $flags -I"$OUT" -I"$p" -Idrivers/common/mdt -Idrivers/common/scm "$p/tests/cdsp_ssr_host.cpp" "$OUT"/*.o -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "fastrpc-session"
 paths = ["drivers/common/fastrpc/", "drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c"]
 run = '''
