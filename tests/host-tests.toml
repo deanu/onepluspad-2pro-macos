@@ -2247,6 +2247,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "fastrpc-arbiter"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/fastrpc/tests/arbiter.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "fastrpc-userland"
 paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
 run = '''

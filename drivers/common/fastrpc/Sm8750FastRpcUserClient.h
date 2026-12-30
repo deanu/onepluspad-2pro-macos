@@ -54,6 +54,7 @@ class UserClientCore {
     uint32_t clientId = 0;
     uint32_t shellSlot = UINT32_MAX;
     uint32_t nextMapId = 1;
+    uint32_t vtcmReserved = 0;
     uint64_t mappedBytes = 0;
     uint64_t generation = 0;
     uint64_t maxMapBytes = 256ull * 1024ull * 1024ull;
@@ -371,6 +372,7 @@ public:
                    uint64_t nowUs = 0u) {
         if (state == Closed || state == Quarantined) return 0;
         if (state == Dying) return EALREADY;
+        vtcmReserved = 0;
         dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncDisconnected);
         if (state == Open) {
             state = Dying;
@@ -395,6 +397,7 @@ public:
 
     bool remoteStopped(uint64_t endpointGen, uint64_t nowUs = 0u) {
         if (endpointGen != generation) return false;
+        vtcmReserved = 0;
         dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncSsrAborted);
         session.remoteStopped(endpointGen);
         for (auto &rec : inflight) if (rec.inUse) releaseInflightRefs(rec);
@@ -413,12 +416,16 @@ public:
     int onSsrFault(uint64_t endpointGen, uint64_t nowUs = 0u) {
         if (endpointGen != generation) return EINVAL;
         cdspOnline = false;
+        vtcmReserved = 0;
         dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncSsrAborted);
         if (state == Open || state == Attached) {
             state = Dying;
         }
         return 0;
     }
+
+    void setVtcmReserved(uint32_t bytes) { vtcmReserved = bytes; }
+    uint32_t vtcmReservedBytes() const { return vtcmReserved; }
 
     uint64_t endpointGeneration() const { return generation; }
     uint32_t asyncPendingCount() const { return dspQueue.pendingCount(); }
