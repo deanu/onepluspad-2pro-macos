@@ -22,6 +22,6 @@ values = {'soccp_sdam_offset': 0, **config['adsp'], 'sdam_ppid': config['boot'][
 (work / 'ErhaiCdspBoard.h').write_text(runpy.run_path(str(here / 'cdsp-board.py'))['header'](drivers['BOARD']['CONFIG']))
 sources = ['Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomRpmh.c', 'QcomSmem.c', 'QcomSmp2p.c',
            'Sm8750Qrtr.c', 'QcomQrtr.c', 'QrtrPorts.c']
-drivers['compile_driver']('ErhaiAdsp', [here / 'ErhaiAdsp.cpp', *(adsp / n for n in sources), common / 'fat/FatVolume.c',
-                                        common / 'mdt/QcomMdt.c', common / 'scm/Sm8750Scm.c'],
-                          [adsp, work, drivers['INCLUDE']], descriptor=here / 'ErhaiAdsp.json')
+drivers['compile_driver']('ErhaiAdsp', [here / 'ErhaiAdsp.cpp', here / 'Sm8750FastRpcUc.cpp', *(adsp / n for n in sources),
+                                        common / 'fat/FatVolume.c', common / 'mdt/QcomMdt.c', common / 'scm/Sm8750Scm.c'],
+                          [adsp, work, common / 'fastrpc', drivers['INCLUDE']], descriptor=here / 'ErhaiAdsp.json')

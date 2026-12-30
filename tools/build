@@ -327,7 +327,8 @@ def power_version():
 
 def adsp_version():
     return driver_key('adsp', [board()['adsp'], board()['cdsp'], board()['sensors']['reserved']],
-                       REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power')
+                       REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power',
+                       REPO / 'drivers/common/fastrpc/FastRpcAbi.h')
 
 
 def audio_tools():
