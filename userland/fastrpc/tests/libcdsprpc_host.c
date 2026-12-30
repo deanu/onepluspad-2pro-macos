@@ -118,6 +118,22 @@ int main(void)
     ctl_in.perfLevel = 99u;
     assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == EINVAL);
 
+    /* N3-2 / N3-3 / N3-1 extended control opcodes */
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlReserveVtcm, 0u, 4u * 1024u * 1024u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0);
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlQueryVtcm, 0u, 0u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0);
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlReleaseVtcm, 0u, 4u * 1024u * 1024u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0);
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlPowerSelfTest, 1u, 0u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0);
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlPowerSelfTest, 99u, 0u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == EINVAL);
+    ctl_in = (struct Sm8750FastRpcControlIn){ Sm8750FastRpcControlTriggerSsr, 0u, 0u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == 0);
+    ctl_in = (struct Sm8750FastRpcControlIn){ 99u, 0u, 0u, 0u };
+    assert(cdsprpc_control(&sess, &ctl_in, &ctl_out) == EINVAL);
+
     assert(cdsprpc_mem_unmap(&sess, map_out.mapId) == 0);
     cdsprpc_close(&sess);
     assert(ctx.closed == 1);

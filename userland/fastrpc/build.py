@@ -50,6 +50,8 @@ def main():
                ('libcdsprpc.c', 'erhai-npu-bench.c'), sdk, cc, ld, signer)
     build_tool(work, out_dir, 'erhai-npu-llm', 'org.erhai.npu-llm',
                ('libcdsprpc.c', 'erhai-npu-llm.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npu-n3-verify', 'org.erhai.npu-n3-verify',
+               ('libcdsprpc.c', 'erhai-npu-n3-verify.c'), sdk, cc, ld, signer)
 
 
 if __name__ == '__main__':
