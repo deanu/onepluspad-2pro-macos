@@ -2305,6 +2305,14 @@ cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -fsanit
 '''
 
 [[test]]
+name = "fastrpc-hmx-probe"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/fastrpc userland/fastrpc/tests/erhai_hmx_host.c -o "$OUT/erhai_hmx_host"
+"$OUT/erhai_hmx_host"
+'''
+
+[[test]]
 name = "cdsp-fw-verify"
 paths = ["boards/erhai/board.toml", "drivers/soc/adsp/cdsp-fw-verify.py", "drivers/soc/adsp/tests/cdsp_fw_verify.py"]
 run = "python3 drivers/soc/adsp/tests/cdsp_fw_verify.py"

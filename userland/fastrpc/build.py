@@ -63,6 +63,8 @@ def main():
     build_tool(work, out_dir, 'erhai-npu-ctl', 'org.erhai.npu-ctl',
                ('erhai-npu-ctl.c',), sdk, cc, ld, signer,
                extra_frameworks=('IOSurface',))
+    build_tool(work, out_dir, 'erhai-npu-hmx-probe', 'org.erhai.npu-hmx-probe',
+               ('libcdsprpc.c', 'erhai-npu-hmx-probe.c'), sdk, cc, ld, signer)
 
 
 if __name__ == '__main__':
