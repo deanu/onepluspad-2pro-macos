@@ -110,4 +110,49 @@ public:
     }
 };
 
+// Per-invoke 4 KiB metadata page pool for concurrent INVOKEs (e.g. main thread
+// remotectl_open + background adsp_default_listener next2). Slot 0 is reserved
+// for serialized INIT_ATTACH / INIT_CREATE_UNSIGNED / INIT_RELEASE; slots 1..15
+// are leased to concurrent INVOKE calls.
+constexpr uint32_t kCtrlMetaPages = 16u;
+
+class MetaSlotPool {
+    uint16_t busyMask = 0u;
+
+public:
+    uint32_t acquire() {
+        for (uint32_t s = 1u; s < kCtrlMetaPages; ++s) {
+            const uint16_t bit = static_cast<uint16_t>(1u << s);
+            if ((busyMask & bit) == 0u) {
+                busyMask |= bit;
+                return s;
+            }
+        }
+        return 0u;
+    }
+
+    void release(uint32_t slot) {
+        if (slot >= 1u && slot < kCtrlMetaPages) {
+            busyMask &= static_cast<uint16_t>(~(1u << slot));
+        }
+    }
+
+    uint32_t activeCount() const {
+        uint32_t c = 0u;
+        for (uint32_t s = 1u; s < kCtrlMetaPages; ++s) {
+            if (busyMask & (1u << s)) ++c;
+        }
+        return c;
+    }
+
+    void reset() { busyMask = 0u; }
+};
+
+// Derive a distinct non-zero FastRPC thread ID per concurrent invoke slot so
+// CDSP does not serialize or deadlock concurrent listener + main-thread RPCs.
+constexpr uint32_t deriveInvokeTid(uint32_t clientId, uint32_t slot) {
+    const uint32_t tid = clientId ^ (slot << 16);
+    return tid ? tid : (slot << 16) | 1u;
+}
+
 } // namespace fastrpc

@@ -500,6 +500,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
     IOBufferMemoryDescriptor *fCtrlDesc = nullptr;
     uint8_t *fCtrlPage = nullptr;
     cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping fCtrlMap{};
+    fastrpc::MetaSlotPool fMetaSlots{};
     IOBufferMemoryDescriptor *fInitMemDesc = nullptr;
     cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping fInitMemMap{};
     uint64_t fInitMemPa = 0;
@@ -557,10 +558,11 @@ class Sm8750FastRpcUserClient : public IOUserClient {
     bool ensureCtrlPageLocked() {
         if (fCtrlDesc && fCtrlPage) return true;
         if (!ensureSmmuLocked()) return false;
+        const uint32_t totalBytes = fastrpc::kCtrlMetaPages * kPageBytes;
         auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            kPageBytes, 0x0000000ffffff000ULL);
+            totalBytes, 0x0000000ffffff000ULL);
         if (!desc || desc->prepare() != kIOReturnSuccess) {
             if (desc) desc->release();
             return false;
@@ -568,16 +570,21 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         IOByteCount segLen = 0;
         const uint64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
         auto *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        uint64_t pages[fastrpc::kCtrlMetaPages]{};
+        for (uint32_t p = 0; p < fastrpc::kCtrlMetaPages; ++p) {
+            pages[p] = pa + static_cast<uint64_t>(p) * kPageBytes;
+        }
         cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping mapping{};
-        if (!va || !pa || segLen < kPageBytes || !fStage1->map(&pa, 1u, mapping)) {
+        if (!va || !pa || segLen < totalBytes || !fStage1->map(pages, fastrpc::kCtrlMetaPages, mapping)) {
             desc->complete();
             desc->release();
             return false;
         }
-        bzero(va, kPageBytes);
+        bzero(va, totalBytes);
         fCtrlDesc = desc;
         fCtrlPage = va;
         fCtrlMap = mapping;
+        fMetaSlots.reset();
         return true;
     }
 
@@ -754,6 +761,22 @@ class Sm8750FastRpcUserClient : public IOUserClient {
 
     void teardownAllLocked() {
         if (fAttached) sendInitReleaseLocked();
+        if (fStage1 && fActiveInvokes == 0u) {
+            for (uint32_t i = 0; i < kMaxMappings; ++i) {
+                if (fMaps[i].active && fMaps[i].smmu.generation) {
+                    (void)fStage1->unmap(fMaps[i].smmu);
+                    fMaps[i].smmu = {};
+                }
+            }
+            if (fInitMemMap.generation) {
+                (void)fStage1->unmap(fInitMemMap);
+                fInitMemMap = {};
+            }
+            if (fCtrlMap.generation) {
+                (void)fStage1->unmap(fCtrlMap);
+                fCtrlMap = {};
+            }
+        }
         const bool detached = !fStage1 || fStage1->detach();
         for (uint32_t i = 0; i < kMaxMappings; ++i) {
             if (!fMaps[i].active) continue;
@@ -773,6 +796,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
                 fCtrlDesc = nullptr;
                 fCtrlPage = nullptr;
                 fCtrlMap = {};
+                fMetaSlots.reset();
             }
             delete fStage1;
             fStage1 = nullptr;
@@ -1057,18 +1081,25 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             argSlots[i] = found;
             sargs[i] = {fMaps[found].smmu.iova + fMaps[found].pageOffset + a.offset, a.length};
         }
-        if (!frpc_metadata_scattered(fCtrlPage, kPageBytes, &kMetaWriter, fComputeCb, sargs, in.argCount)) {
+        const uint32_t metaSlot = fMetaSlots.acquire();
+        if (!metaSlot) return kIOReturnNoResources;
+        uint8_t *metaVa = fCtrlPage + static_cast<size_t>(metaSlot) * kPageBytes;
+        const uint32_t metaIova = fCtrlMap.iova + metaSlot * kPageBytes;
+        if (!frpc_metadata_scattered(metaVa, kPageBytes, &kMetaWriter, fComputeCb, sargs, in.argCount)) {
+            fMetaSlots.release(metaSlot);
             return kIOReturnBadArgument;
         }
-        cleanCacheRange(fCtrlPage, kPageBytes);
+        cleanCacheRange(metaVa, kPageBytes);
 
         for (uint32_t i = 0; i < in.argCount; ++i) {
             if (argSlots[i] >= 0) ++fMaps[argSlots[i]].busyCount;
         }
         int32_t dspRet = 0;
         const uint32_t timeoutMs = in.timeoutMs ? in.timeoutMs : kDefaultRpcTimeoutMs;
-        const IOReturn kr = sendAndWaitRpcLocked(fClientId, fClientId, fPd, in.handle, in.sc,
-                                                 fCtrlMap.iova, kPageBytes, timeoutMs, dspRet);
+        const uint32_t invokeTid = fastrpc::deriveInvokeTid(fClientId, metaSlot);
+        const IOReturn kr = sendAndWaitRpcLocked(fClientId, invokeTid, fPd, in.handle, in.sc,
+                                                 metaIova, kPageBytes, timeoutMs, dspRet);
+        fMetaSlots.release(metaSlot);
         for (uint32_t i = 0; i < in.argCount; ++i) {
             if (argSlots[i] >= 0 && fMaps[argSlots[i]].busyCount) --fMaps[argSlots[i]].busyCount;
         }

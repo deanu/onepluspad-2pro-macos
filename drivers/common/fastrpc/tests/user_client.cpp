@@ -207,5 +207,29 @@ int main() {
     assert(!guard.release(true) && guard.currentState() == fastrpc::InitMemState::Quarantined);
     assert(imOps.frees == 2);
     assert(!guard.release(true) && imOps.frees == 2);
+
+    // Concurrent INVOKE metadata slot pool + unique non-zero TID derivation.
+    fastrpc::MetaSlotPool pool;
+    assert(pool.activeCount() == 0u);
+    uint32_t slots[fastrpc::kCtrlMetaPages]{};
+    uint32_t tids[fastrpc::kCtrlMetaPages]{};
+    for (uint32_t i = 0; i < fastrpc::kCtrlMetaPages - 1u; ++i) {
+        slots[i] = pool.acquire();
+        assert(slots[i] >= 1u && slots[i] < fastrpc::kCtrlMetaPages);
+        tids[i] = fastrpc::deriveInvokeTid(0x102u, slots[i]);
+        assert(tids[i] != 0u);
+        for (uint32_t j = 0; j < i; ++j) {
+            assert(slots[i] != slots[j]);
+            assert(tids[i] != tids[j]);
+        }
+    }
+    assert(pool.activeCount() == fastrpc::kCtrlMetaPages - 1u);
+    assert(pool.acquire() == 0u);
+    pool.release(slots[3]);
+    assert(pool.activeCount() == fastrpc::kCtrlMetaPages - 2u);
+    assert(pool.acquire() == slots[3]);
+    pool.reset();
+    assert(pool.activeCount() == 0u);
+    assert(fastrpc::deriveInvokeTid(0x00010000u, 1u) != 0u);
     return 0;
 }
