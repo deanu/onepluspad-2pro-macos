@@ -13,8 +13,8 @@ hangs off the audio DSP's sensor hub (the SSC in `msm/adsp/sensor_pd`), so this 
   curve and the rotation (`SensorsPolicy.c`), the streams' off/on lifecycle (Sm8750Rotate's `AutoStream.c`, `SensorsStream.c`).
 
 **Status: levels 1-4 built and linked into the KC, not run.** `sm8750-sensors=1` a read-only survey (Sm8750Power's health through the
-guard, the FastRPC channel, the SNS service, the pack on the ESP, the SMMU entries, the arena address), `=2` the file service serving the
-pack (its arena by default the CDSP carveout's sensors slice, `package/include/Sm8750DspMemory.h`), `=3` the SNS sensor list, `=4` the
+guard, the FastRPC channel, the SNS service, the pack on the ESP, the stage-1 bank plan), `=2` the file service serving the
+pack (its arena backed by XNU pages through a stage-1 SMMU window), `=3` the SNS sensor list, `=4` the
 streams: the ambient light on change and the accelerometer at 10 Hz, each on a QMI client of its own and only while a consumer needs it,
 published as `sm8750-sensors-lux`, `-light-target`, `-edge`, `-seq`; without `sm8750-sensors` the driver declines in probe(). Design,
 facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors.md` (level 4: section 5c).
@@ -32,7 +32,7 @@ facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors
 | `SensorsStream.c/.h` | new: level 4's streams, each on its own QRTR port: the requests (514 / 513 / 10), the reports (1025, 768, 130), Sm8750Rotate's AutoStream rules, the outputs, the sleep teardown, a rate-limited log |
 | `SensorsColour.h` | new: the XYZ of light known by its lux and colour temperature, for the HID event True Tone reads |
 | `SensorsLoad.c/.h`, `FatVolume.c/.h` | new: the pack read whole from the ESP and checked; Sm8750Power's FAT reader (copy) |
-| `SmmuStream.h` | Sm8750Dwc3's bypass-bank planner (copy) for the sensors PD's four stream ids |
+| `Sm8750DspDomain.h` | shared stage-1 bank planner for all four sensor stream IDs |
 | `SensorsPolicy.c/.h` | new: piano's facts, the light curve with smoothing and hysteresis, panel edge and rotation with the cover lock |
 | `tests/` | `run-host-tests.py`: PaganiSensors' wire/fixed/orient/rpc tests, `bringup.c` (the file service's first messages), `erhai_board.c` (guard, policy, cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc), `streams.c` (level 4 against a simulated hub sending the service's message shapes), `load.c` (the pack on the ESP) |
 

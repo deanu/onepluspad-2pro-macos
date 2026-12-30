@@ -2172,3 +2172,8 @@ PY
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "dsp-stage1"
+paths = ["drivers/common/smmu/", "drivers/common/include/Sm8750DspMemory.h", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include drivers/common/smmu/tests/dsp_domain_host.cpp -o $OUT/t && $OUT/t"
