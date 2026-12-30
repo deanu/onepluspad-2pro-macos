@@ -2335,3 +2335,12 @@ python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-bo
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/mdt -Idrivers/common/scm drivers/soc/power/Sm8750Power/tests/cdsp_power_policy_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "virtual-ane-state"
+paths = ["drivers/common/ane/", "drivers/soc/adsp/ErhaiVirtualAneUc.cpp", "drivers/soc/adsp/ErhaiAdsp.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/ane drivers/common/ane/tests/virtual_ane_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+

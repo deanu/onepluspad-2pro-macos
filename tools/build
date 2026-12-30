@@ -329,6 +329,7 @@ def adsp_version():
     return driver_key('adsp', [board()['adsp'], board()['cdsp'], board()['sensors']['reserved']],
                        REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power',
                        REPO / 'drivers/common/fastrpc',
+                       REPO / 'drivers/common/ane',
                        REPO / 'drivers/common/smmu/Sm8750Dsp/CdspStage1.h',
                        REPO / 'drivers/common/smmu/Sm8750SmmuLock.h',
                        REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h')
