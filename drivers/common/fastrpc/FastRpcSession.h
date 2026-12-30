@@ -22,7 +22,7 @@ class FastRpcSession {
     struct Pending {uint64_t ctx; FastRpcLease *lease;};
     State state = Detached;
     Pending pending[Capacity+1]{};
-    uint64_t serial = 0, epoch = 0;
+    uint64_t serial = 0, epoch = 0, lastCtx = 0;
     uint32_t client = 0, pd = 0, cb = 0;
     bool released = false;
 
@@ -47,7 +47,10 @@ class FastRpcSession {
         buf.busy = true;
         // send(false) guarantees no publication. An ambiguous submission
         // must instead report success and be drained or isolated.
-        if (tx.send(wire, sizeof wire)) return true;
+        if (tx.send(wire, sizeof wire)) {
+            lastCtx = ctx;
+            return true;
+        }
         retire(pending[i]);
         return false;
     }
@@ -130,6 +133,7 @@ public:
         if (deliver) result = value;
         return deliver;
     }
+    uint64_t lastIssuedCtx() const {return lastCtx;}
     bool drained() const {return state == Detached;}
     void timeout() {if (!drained()) state = Isolated;}
     // A timeout alone says nothing about DMA completion. Only the owner

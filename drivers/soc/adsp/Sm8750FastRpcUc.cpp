@@ -110,6 +110,21 @@ public:
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcInvokeOut))
                 return kIOReturnBadArgument;
             return kIOReturnNotReady;
+        case Sm8750FastRpcMethodAsyncSubmit:
+            if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncSubmitIn) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncSubmitOut))
+                return kIOReturnBadArgument;
+            return kIOReturnNotReady;
+        case Sm8750FastRpcMethodAsyncPoll:
+            if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncPollIn) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncPollOut))
+                return kIOReturnBadArgument;
+            return kIOReturnNotReady;
+        case Sm8750FastRpcMethodAsyncCancel:
+            if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncCancelIn) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncCancelOut))
+                return kIOReturnBadArgument;
+            return kIOReturnNotReady;
         default:
             return kIOReturnBadArgument;
         }

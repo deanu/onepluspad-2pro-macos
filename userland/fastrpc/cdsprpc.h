@@ -38,10 +38,48 @@ int cdsprpc_mem_map(cdsprpc_session_t *sess, uint64_t user_va, uint64_t length, 
 int cdsprpc_mem_unmap(cdsprpc_session_t *sess, uint32_t map_id);
 int cdsprpc_invoke(cdsprpc_session_t *sess, const struct Sm8750FastRpcInvokeIn *in,
                    struct Sm8750FastRpcInvokeOut *out);
+int cdsprpc_async_submit(cdsprpc_session_t *sess, const struct Sm8750FastRpcAsyncSubmitIn *in,
+                         struct Sm8750FastRpcAsyncSubmitOut *out);
+int cdsprpc_async_poll(cdsprpc_session_t *sess, uint32_t max_events, uint32_t timeout_ms,
+                       struct Sm8750FastRpcAsyncPollOut *out);
+int cdsprpc_async_cancel(cdsprpc_session_t *sess, uint64_t ticket, uint64_t job_id,
+                         struct Sm8750FastRpcAsyncCancelOut *out);
 
 #ifdef __APPLE__
 int cdsprpc_open_iokit(cdsprpc_session_t *sess);
 #endif
+
+/* Userspace dspqueue async completion wrapper with exact-once callback dispatch. */
+#define CDSPRPC_DSPQUEUE_MAX_INFLIGHT 64u
+
+typedef void (*cdsprpc_async_cb_t)(void *user, const struct Sm8750FastRpcAsyncEvent *ev);
+
+typedef struct {
+    int active;
+    uint64_t ticket;
+    uint64_t job_id;
+    cdsprpc_async_cb_t cb;
+    void *user;
+} cdsprpc_dspqueue_slot_t;
+
+typedef struct {
+    cdsprpc_session_t *sess;
+    uint32_t max_inflight;
+    uint32_t inflight_count;
+    int disconnected;
+    uint64_t submitted;
+    uint64_t completed;
+    cdsprpc_dspqueue_slot_t slots[CDSPRPC_DSPQUEUE_MAX_INFLIGHT];
+} cdsprpc_dspqueue_t;
+
+int cdsprpc_dspqueue_init(cdsprpc_dspqueue_t *q, cdsprpc_session_t *sess, uint32_t max_inflight);
+int cdsprpc_dspqueue_submit(cdsprpc_dspqueue_t *q, uint64_t job_id,
+                            const struct Sm8750FastRpcInvokeIn *inv,
+                            cdsprpc_async_cb_t cb, void *user, uint64_t *out_ticket);
+int cdsprpc_dspqueue_drain(cdsprpc_dspqueue_t *q, uint32_t timeout_ms, uint32_t *out_dispatched);
+int cdsprpc_dspqueue_cancel(cdsprpc_dspqueue_t *q, uint64_t ticket);
+uint32_t cdsprpc_dspqueue_disconnect(cdsprpc_dspqueue_t *q, uint32_t status);
+void cdsprpc_dspqueue_destroy(cdsprpc_dspqueue_t *q);
 
 /* Whitelisted read-only apps_std reverse file service skeleton. */
 #define CDSPRPC_APPS_STD_MAX_FDS  32u

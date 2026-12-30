@@ -149,5 +149,132 @@ int main(void)
     cdsprpc_apps_std_destroy(&svc);
     unlink(skel_path);
     rmdir(dir);
+
+    /* 3. Userspace dspqueue backpressure, cancel, duplicate-dedup & disconnect checks */
+    extern void test_dspqueue_userspace(void);
+    test_dspqueue_userspace();
     return 0;
+}
+
+typedef struct {
+    uint64_t next_ticket;
+    struct Sm8750FastRpcAsyncEvent ready[8];
+    uint32_t ready_count;
+} async_mock_ctx_t;
+
+typedef struct {
+    uint32_t calls;
+    uint32_t ok_calls;
+    uint32_t cancel_calls;
+    uint32_t disc_calls;
+    uint64_t last_job;
+} cb_stats_t;
+
+static void on_async_done(void *user, const struct Sm8750FastRpcAsyncEvent *ev)
+{
+    cb_stats_t *st = (cb_stats_t *)user;
+    ++st->calls;
+    st->last_job = ev->jobId;
+    if (ev->status == Sm8750FastRpcAsyncOk) ++st->ok_calls;
+    else if (ev->status == Sm8750FastRpcAsyncCancelled) ++st->cancel_calls;
+    else if (ev->status == Sm8750FastRpcAsyncDisconnected) ++st->disc_calls;
+}
+
+static int async_mock_call(void *vctx, uint32_t selector,
+                           const void *in_buf, size_t in_len,
+                           void *out_buf, size_t *out_len)
+{
+    async_mock_ctx_t *m = (async_mock_ctx_t *)vctx;
+    switch (selector) {
+    case Sm8750FastRpcMethodGetDspInfo: {
+        struct Sm8750FastRpcDspInfo info = {0};
+        info.abiVersion = SM8750_FASTRPC_ABI_VERSION;
+        info.cdspOnline = 1u;
+        info.computeCb = 2u;
+        info.dspArch = SM8750_FASTRPC_DSP_ARCH_V79;
+        memcpy(out_buf, &info, sizeof(info));
+        *out_len = sizeof(info);
+        return 0;
+    }
+    case Sm8750FastRpcMethodAsyncSubmit: {
+        assert(in_len == sizeof(struct Sm8750FastRpcAsyncSubmitIn));
+        struct Sm8750FastRpcAsyncSubmitOut out = { ++m->next_ticket, 1u, 0u };
+        memcpy(out_buf, &out, sizeof(out));
+        *out_len = sizeof(out);
+        return 0;
+    }
+    case Sm8750FastRpcMethodAsyncCancel: {
+        assert(in_len == sizeof(struct Sm8750FastRpcAsyncCancelIn));
+        const struct Sm8750FastRpcAsyncCancelIn *in = (const struct Sm8750FastRpcAsyncCancelIn *)in_buf;
+        struct Sm8750FastRpcAsyncCancelOut out = { 1u, 0u };
+        if (m->ready_count < 8u) {
+            struct Sm8750FastRpcAsyncEvent ev = { in->jobId, in->ticket, -ECANCELED, Sm8750FastRpcAsyncCancelled, 10u };
+            m->ready[m->ready_count++] = ev;
+        }
+        memcpy(out_buf, &out, sizeof(out));
+        *out_len = sizeof(out);
+        return 0;
+    }
+    case Sm8750FastRpcMethodAsyncPoll: {
+        assert(in_len == sizeof(struct Sm8750FastRpcAsyncPollIn));
+        struct Sm8750FastRpcAsyncPollOut out;
+        memset(&out, 0, sizeof(out));
+        out.count = m->ready_count;
+        for (uint32_t i = 0u; i < m->ready_count; ++i) out.events[i] = m->ready[i];
+        m->ready_count = 0u;
+        memcpy(out_buf, &out, sizeof(out));
+        *out_len = sizeof(out);
+        return 0;
+    }
+    default:
+        return EINVAL;
+    }
+}
+
+void test_dspqueue_userspace(void)
+{
+    async_mock_ctx_t m = {0};
+    cdsprpc_transport_t tr = { &m, async_mock_call, NULL };
+    cdsprpc_session_t sess;
+    assert(cdsprpc_open_with_transport(&sess, &tr) == 0);
+
+    cdsprpc_dspqueue_t q;
+    assert(cdsprpc_dspqueue_init(&q, &sess, 0u) == EINVAL);
+    assert(cdsprpc_dspqueue_init(&q, &sess, 2u) == 0);
+
+    struct Sm8750FastRpcInvokeIn inv = {0};
+    inv.handle = 7u;
+    inv.ctrlMapId = 1u;
+
+    cb_stats_t st = {0};
+    uint64_t t1 = 0u, t2 = 0u, t3 = 0u;
+    assert(cdsprpc_dspqueue_submit(&q, 11u, &inv, on_async_done, &st, &t1) == 0 && t1 == 1u);
+    assert(cdsprpc_dspqueue_submit(&q, 11u, &inv, on_async_done, &st, &t2) == EEXIST);
+    assert(cdsprpc_dspqueue_submit(&q, 12u, &inv, on_async_done, &st, &t2) == 0 && t2 == 2u);
+    /* Backpressure at max_inflight == 2 */
+    assert(cdsprpc_dspqueue_submit(&q, 13u, &inv, on_async_done, &st, &t3) == EAGAIN);
+
+    /* Inject DUPLICATE completion for ticket 1 into mock poll ring: callback must fire ONCE. */
+    struct Sm8750FastRpcAsyncEvent dup_ev = { 11u, t1, 0, Sm8750FastRpcAsyncOk, 120u };
+    m.ready[m.ready_count++] = dup_ev;
+    m.ready[m.ready_count++] = dup_ev;
+    uint32_t dispatched = 0u;
+    assert(cdsprpc_dspqueue_drain(&q, 0u, &dispatched) == 0);
+    assert(dispatched == 1u && st.calls == 1u && st.ok_calls == 1u);
+
+    /* Cancel ticket 2 and drain -> exactly 1 cancel callback; second cancel returns ENOENT. */
+    assert(cdsprpc_dspqueue_cancel(&q, t2) == 0);
+    assert(cdsprpc_dspqueue_drain(&q, 0u, &dispatched) == 0);
+    assert(dispatched == 1u && st.calls == 2u && st.cancel_calls == 1u);
+    assert(cdsprpc_dspqueue_cancel(&q, t2) == ENOENT);
+
+    /* Submit ticket 3, then disconnect -> exactly 1 disconnect callback, no double flush. */
+    assert(cdsprpc_dspqueue_submit(&q, 13u, &inv, on_async_done, &st, &t3) == 0 && t3 == 3u);
+    assert(cdsprpc_dspqueue_disconnect(&q, Sm8750FastRpcAsyncDisconnected) == 1u);
+    assert(cdsprpc_dspqueue_disconnect(&q, Sm8750FastRpcAsyncDisconnected) == 0u);
+    assert(st.calls == 3u && st.disc_calls == 1u);
+    assert(cdsprpc_dspqueue_submit(&q, 14u, &inv, on_async_done, &st, &t3) == ENOTCONN);
+
+    cdsprpc_dspqueue_destroy(&q);
+    cdsprpc_close(&sess);
 }

@@ -14,7 +14,10 @@ enum {
     Sm8750FastRpcMethodMemMap             = 3u,
     Sm8750FastRpcMethodMemUnmap           = 4u,
     Sm8750FastRpcMethodInvoke             = 5u,
-    Sm8750FastRpcMethodCount              = 6u,
+    Sm8750FastRpcMethodAsyncSubmit        = 6u,
+    Sm8750FastRpcMethodAsyncPoll          = 7u,
+    Sm8750FastRpcMethodAsyncCancel        = 8u,
+    Sm8750FastRpcMethodCount              = 9u,
 };
 
 enum {
@@ -22,6 +25,15 @@ enum {
 };
 
 #define SM8750_FASTRPC_ATTR_UNSIGNED_MODULE (1u << 3)
+#define SM8750_FASTRPC_ASYNC_MAX_BATCH      16u
+
+enum Sm8750FastRpcAsyncStatus {
+    Sm8750FastRpcAsyncOk           = 0u,
+    Sm8750FastRpcAsyncTimeout      = 1u,
+    Sm8750FastRpcAsyncDisconnected = 2u,
+    Sm8750FastRpcAsyncCancelled    = 3u,
+    Sm8750FastRpcAsyncSsrAborted   = 4u,
+};
 
 #define SM8750_FASTRPC_MAP_READ       (1u << 0)
 #define SM8750_FASTRPC_MAP_WRITE      (1u << 1)
@@ -116,10 +128,54 @@ struct Sm8750FastRpcInvokeOut {
     uint32_t reserved;
 };
 
+struct Sm8750FastRpcAsyncSubmitIn {
+    uint64_t jobId;
+    struct Sm8750FastRpcInvokeIn invoke;
+};
+
+struct Sm8750FastRpcAsyncSubmitOut {
+    uint64_t ticket;
+    uint32_t queuedDepth;
+    uint32_t reserved;
+};
+
+struct Sm8750FastRpcAsyncEvent {
+    uint64_t jobId;
+    uint64_t ticket;
+    int32_t  dspRet;
+    uint32_t status;
+    uint64_t latencyUs;
+};
+
+struct Sm8750FastRpcAsyncPollIn {
+    uint32_t maxEvents;
+    uint32_t timeoutMs;
+};
+
+struct Sm8750FastRpcAsyncPollOut {
+    uint32_t count;
+    uint32_t pendingRemaining;
+    struct Sm8750FastRpcAsyncEvent events[SM8750_FASTRPC_ASYNC_MAX_BATCH];
+};
+
+struct Sm8750FastRpcAsyncCancelIn {
+    uint64_t ticket;
+    uint64_t jobId;
+};
+
+struct Sm8750FastRpcAsyncCancelOut {
+    uint32_t cancelled;
+    uint32_t reserved;
+};
+
 #if defined(__cplusplus)
 static_assert(sizeof(struct Sm8750FastRpcDspInfo) <= 4096u, "DspInfo exceeds inline IOKit limit");
 static_assert(sizeof(struct Sm8750FastRpcInvokeIn) <= 4096u, "InvokeIn exceeds inline IOKit limit");
+static_assert(sizeof(struct Sm8750FastRpcAsyncSubmitIn) <= 4096u, "AsyncSubmitIn exceeds inline IOKit limit");
+static_assert(sizeof(struct Sm8750FastRpcAsyncPollOut) <= 4096u, "AsyncPollOut exceeds inline IOKit limit");
 #else
 _Static_assert(sizeof(struct Sm8750FastRpcDspInfo) <= 4096u, "DspInfo exceeds inline IOKit limit");
 _Static_assert(sizeof(struct Sm8750FastRpcInvokeIn) <= 4096u, "InvokeIn exceeds inline IOKit limit");
+_Static_assert(sizeof(struct Sm8750FastRpcAsyncSubmitIn) <= 4096u, "AsyncSubmitIn exceeds inline IOKit limit");
+_Static_assert(sizeof(struct Sm8750FastRpcAsyncPollOut) <= 4096u, "AsyncPollOut exceeds inline IOKit limit");
 #endif

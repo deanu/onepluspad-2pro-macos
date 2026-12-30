@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "../smmu/Sm8750Dsp/CdspStage1.h"
 #include "FastRpcAbi.h"
+#include "FastRpcDspQueue.h"
 #include "FastRpcSession.h"
 
 namespace fastrpc {
@@ -59,6 +60,7 @@ class UserClientCore {
 
     Domain &stage1;
     FastRpcSession<MaxPending> session{};
+    DspQueue<MaxPending, MaxPending * 2> dspQueue{};
     MapRecord maps[MaxMappings]{};
     InflightRecord inflight[MaxPending]{};
     FastRpcLease releaseLease{};
@@ -139,6 +141,7 @@ public:
         if (state != Closed) return EBUSY;
         if (!isEntitled) return EPERM;
         if (!cdsp::selectable(cb) || !endpointGen) return EINVAL;
+        if (!dspQueue.reset(endpointGen)) return EINVAL;
         entitled = true;
         computeCb = cb;
         generation = endpointGen;
@@ -308,8 +311,51 @@ public:
         return 0;
     }
 
-    bool complete(uint64_t endpointGen, const uint8_t *reply, unsigned bytes, int32_t &dspRet) {
+    int asyncSubmit(Transport &tx, const Sm8750FastRpcAsyncSubmitIn &in, uint64_t nowUs,
+                    Sm8750FastRpcAsyncSubmitOut &out) {
+        if (!entitled) return EPERM;
+        if (state != Attached) return (state == Open) ? ENOTCONN : ENXIO;
+        if (!cdspOnline) return ENODEV;
+        if (!in.jobId) return EINVAL;
+        if (!dspQueue.hasRoom()) return dspQueue.isDisconnected() ? ENOTCONN : EAGAIN;
+        const int rc = invoke(tx, in.invoke);
+        if (rc != 0) return rc;
+        uint64_t ticket = 0;
+        const int qrc = dspQueue.submit(in.jobId, session.lastIssuedCtx(), nowUs, in.invoke.timeoutMs, ticket);
+        if (qrc != 0) return qrc;
+        out = {ticket, dspQueue.pendingCount(), 0u};
+        return 0;
+    }
+
+    int asyncPoll(const Sm8750FastRpcAsyncPollIn &in, Sm8750FastRpcAsyncPollOut &out) {
+        if (state == Closed && dspQueue.readyCount() == 0u) return ENXIO;
+        out = {};
+        const uint32_t want = in.maxEvents ? in.maxEvents : SM8750_FASTRPC_ASYNC_MAX_BATCH;
+        dspQueue.poll(out.events, want, out.count, out.pendingRemaining);
+        return 0;
+    }
+
+    int asyncCancel(const Sm8750FastRpcAsyncCancelIn &in, uint64_t nowUs,
+                    Sm8750FastRpcAsyncCancelOut &out) {
+        if (!entitled) return EPERM;
+        if (!in.ticket) return EINVAL;
+        out = {dspQueue.cancel(in.ticket, nowUs) ? 1u : 0u, 0u};
+        return 0;
+    }
+
+    uint32_t asyncTick(uint64_t nowUs) {
+        return dspQueue.tickTimeouts(nowUs);
+    }
+
+    bool complete(uint64_t endpointGen, const uint8_t *reply, unsigned bytes, int32_t &dspRet,
+                  uint64_t nowUs = 0u) {
+        uint64_t wireCtx = 0;
+        int32_t wireVal = 0;
+        const bool decoded = (bytes == 12u) && frpc_response(reply, bytes, &wireCtx, &wireVal);
         const bool delivered = session.complete(endpointGen, reply, bytes, dspRet);
+        if (delivered && decoded) {
+            dspQueue.completeWire(endpointGen, wireCtx, dspRet, nowUs);
+        }
         for (auto &rec : inflight) {
             if (rec.inUse && !rec.lease.busy) {
                 releaseInflightRefs(rec);
@@ -321,9 +367,11 @@ public:
         return delivered;
     }
 
-    int clientDied(Transport &tx, uint32_t releaseCtrlIova, uint32_t releaseCtrlBytes, uint8_t *releaseCtrlPage) {
+    int clientDied(Transport &tx, uint32_t releaseCtrlIova, uint32_t releaseCtrlBytes, uint8_t *releaseCtrlPage,
+                   uint64_t nowUs = 0u) {
         if (state == Closed || state == Quarantined) return 0;
         if (state == Dying) return EALREADY;
+        dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncDisconnected);
         if (state == Open) {
             state = Dying;
             reclaimDrainedMappings();
@@ -338,14 +386,16 @@ public:
         return 0;
     }
 
-    void timeout() {
+    void timeout(uint64_t nowUs = 0u) {
         if (state == Closed) return;
+        dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncTimeout);
         session.timeout();
         if (!session.drained()) state = Quarantined;
     }
 
-    bool remoteStopped(uint64_t endpointGen) {
+    bool remoteStopped(uint64_t endpointGen, uint64_t nowUs = 0u) {
         if (endpointGen != generation) return false;
+        dspQueue.disconnect(nowUs, Sm8750FastRpcAsyncSsrAborted);
         session.remoteStopped(endpointGen);
         for (auto &rec : inflight) if (rec.inUse) releaseInflightRefs(rec);
         if (shellSlot < MaxMappings && maps[shellSlot].activeRefs) {
@@ -360,6 +410,8 @@ public:
         return true;
     }
 
+    uint32_t asyncPendingCount() const { return dspQueue.pendingCount(); }
+    uint32_t asyncReadyCount() const { return dspQueue.readyCount(); }
     bool isQuarantined() const { return state == Quarantined || stage1.quarantined(); }
     bool isFullyReclaimed() const { return state == Closed && countActiveMappings() == 0u && countActiveInvokes() == 0u; }
 };

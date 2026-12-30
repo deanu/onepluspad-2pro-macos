@@ -147,6 +147,183 @@ int cdsprpc_invoke(cdsprpc_session_t *sess, const struct Sm8750FastRpcInvokeIn *
     return (out_len == sizeof(*out)) ? 0 : EPROTO;
 }
 
+int cdsprpc_async_submit(cdsprpc_session_t *sess, const struct Sm8750FastRpcAsyncSubmitIn *in,
+                         struct Sm8750FastRpcAsyncSubmitOut *out)
+{
+    if (!sess || !sess->open || !in || !out || !in->jobId ||
+        in->invoke.argCount > SM8750_FASTRPC_MAX_ARGS) return EINVAL;
+    size_t out_len = sizeof(*out);
+    int rc = sess->transport.call(sess->transport.ctx, Sm8750FastRpcMethodAsyncSubmit,
+                                  in, sizeof(*in), out, &out_len);
+    if (rc != 0) return rc;
+    return (out_len == sizeof(*out)) ? 0 : EPROTO;
+}
+
+int cdsprpc_async_poll(cdsprpc_session_t *sess, uint32_t max_events, uint32_t timeout_ms,
+                       struct Sm8750FastRpcAsyncPollOut *out)
+{
+    if (!sess || !sess->open || !out) return EINVAL;
+    uint32_t want = max_events ? max_events : SM8750_FASTRPC_ASYNC_MAX_BATCH;
+    if (want > SM8750_FASTRPC_ASYNC_MAX_BATCH) want = SM8750_FASTRPC_ASYNC_MAX_BATCH;
+    struct Sm8750FastRpcAsyncPollIn in = { want, timeout_ms };
+    size_t out_len = sizeof(*out);
+    int rc = sess->transport.call(sess->transport.ctx, Sm8750FastRpcMethodAsyncPoll,
+                                  &in, sizeof(in), out, &out_len);
+    if (rc != 0) return rc;
+    if (out_len != sizeof(*out) || out->count > want) return EPROTO;
+    return 0;
+}
+
+int cdsprpc_async_cancel(cdsprpc_session_t *sess, uint64_t ticket, uint64_t job_id,
+                         struct Sm8750FastRpcAsyncCancelOut *out)
+{
+    if (!sess || !sess->open || !ticket || !out) return EINVAL;
+    struct Sm8750FastRpcAsyncCancelIn in = { ticket, job_id };
+    size_t out_len = sizeof(*out);
+    int rc = sess->transport.call(sess->transport.ctx, Sm8750FastRpcMethodAsyncCancel,
+                                  &in, sizeof(in), out, &out_len);
+    if (rc != 0) return rc;
+    return (out_len == sizeof(*out)) ? 0 : EPROTO;
+}
+
+/* ==================== Userspace dspqueue Wrapper ==================== */
+
+int cdsprpc_dspqueue_init(cdsprpc_dspqueue_t *q, cdsprpc_session_t *sess, uint32_t max_inflight)
+{
+    if (!q || !sess || !sess->open || !max_inflight || max_inflight > CDSPRPC_DSPQUEUE_MAX_INFLIGHT) {
+        return EINVAL;
+    }
+    memset(q, 0, sizeof(*q));
+    q->sess = sess;
+    q->max_inflight = max_inflight;
+    return 0;
+}
+
+int cdsprpc_dspqueue_submit(cdsprpc_dspqueue_t *q, uint64_t job_id,
+                            const struct Sm8750FastRpcInvokeIn *inv,
+                            cdsprpc_async_cb_t cb, void *user, uint64_t *out_ticket)
+{
+    if (!q || !q->sess || !job_id || !inv) return EINVAL;
+    if (q->disconnected || !q->sess->open) return ENOTCONN;
+    if (q->inflight_count >= q->max_inflight) return EAGAIN;
+
+    uint32_t free_idx = q->max_inflight;
+    for (uint32_t i = 0u; i < q->max_inflight; ++i) {
+        if (q->slots[i].active) {
+            if (q->slots[i].job_id == job_id) return EEXIST;
+        } else if (free_idx == q->max_inflight) {
+            free_idx = i;
+        }
+    }
+    if (free_idx == q->max_inflight) return EAGAIN;
+
+    struct Sm8750FastRpcAsyncSubmitIn sub;
+    sub.jobId = job_id;
+    sub.invoke = *inv;
+    struct Sm8750FastRpcAsyncSubmitOut out;
+    memset(&out, 0, sizeof(out));
+    int rc = cdsprpc_async_submit(q->sess, &sub, &out);
+    if (rc != 0) return rc;
+    if (out.ticket == 0u) return EPROTO;
+
+    /* Reject transport echoing an already-active ticket. */
+    for (uint32_t i = 0u; i < q->max_inflight; ++i) {
+        if (q->slots[i].active && q->slots[i].ticket == out.ticket) return EPROTO;
+    }
+
+    q->slots[free_idx].active = 1;
+    q->slots[free_idx].ticket = out.ticket;
+    q->slots[free_idx].job_id = job_id;
+    q->slots[free_idx].cb = cb;
+    q->slots[free_idx].user = user;
+    ++q->inflight_count;
+    ++q->submitted;
+    if (out_ticket) *out_ticket = out.ticket;
+    return 0;
+}
+
+int cdsprpc_dspqueue_drain(cdsprpc_dspqueue_t *q, uint32_t timeout_ms, uint32_t *out_dispatched)
+{
+    if (!q || !q->sess) return EINVAL;
+    if (out_dispatched) *out_dispatched = 0u;
+    if (q->disconnected || !q->sess->open) return ENOTCONN;
+
+    struct Sm8750FastRpcAsyncPollOut poll_out;
+    memset(&poll_out, 0, sizeof(poll_out));
+    int rc = cdsprpc_async_poll(q->sess, SM8750_FASTRPC_ASYNC_MAX_BATCH, timeout_ms, &poll_out);
+    if (rc != 0) return rc;
+
+    uint32_t dispatched = 0u;
+    for (uint32_t e = 0u; e < poll_out.count; ++e) {
+        const struct Sm8750FastRpcAsyncEvent *ev = &poll_out.events[e];
+        for (uint32_t i = 0u; i < q->max_inflight; ++i) {
+            if (q->slots[i].active && q->slots[i].ticket == ev->ticket &&
+                q->slots[i].job_id == ev->jobId) {
+                cdsprpc_async_cb_t cb = q->slots[i].cb;
+                void *user = q->slots[i].user;
+                memset(&q->slots[i], 0, sizeof(q->slots[i]));
+                if (q->inflight_count > 0u) --q->inflight_count;
+                ++q->completed;
+                ++dispatched;
+                if (cb) cb(user, ev);
+                break;
+            }
+        }
+    }
+    if (out_dispatched) *out_dispatched = dispatched;
+    return 0;
+}
+
+int cdsprpc_dspqueue_cancel(cdsprpc_dspqueue_t *q, uint64_t ticket)
+{
+    if (!q || !q->sess || !ticket) return EINVAL;
+    if (q->disconnected || !q->sess->open) return ENOTCONN;
+    uint32_t found = q->max_inflight;
+    for (uint32_t i = 0u; i < q->max_inflight; ++i) {
+        if (q->slots[i].active && q->slots[i].ticket == ticket) {
+            found = i;
+            break;
+        }
+    }
+    if (found == q->max_inflight) return ENOENT;
+    struct Sm8750FastRpcAsyncCancelOut out = { 0u, 0u };
+    int rc = cdsprpc_async_cancel(q->sess, ticket, q->slots[found].job_id, &out);
+    if (rc != 0) return rc;
+    return out.cancelled ? 0 : ENOENT;
+}
+
+uint32_t cdsprpc_dspqueue_disconnect(cdsprpc_dspqueue_t *q, uint32_t status)
+{
+    if (!q) return 0u;
+    q->disconnected = 1;
+    uint32_t flushed = 0u;
+    int32_t rc = (status == Sm8750FastRpcAsyncSsrAborted) ? -ESHUTDOWN : -ECONNRESET;
+    for (uint32_t i = 0u; i < q->max_inflight; ++i) {
+        if (!q->slots[i].active) continue;
+        struct Sm8750FastRpcAsyncEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.jobId = q->slots[i].job_id;
+        ev.ticket = q->slots[i].ticket;
+        ev.dspRet = rc;
+        ev.status = status;
+        cdsprpc_async_cb_t cb = q->slots[i].cb;
+        void *user = q->slots[i].user;
+        memset(&q->slots[i], 0, sizeof(q->slots[i]));
+        if (q->inflight_count > 0u) --q->inflight_count;
+        ++q->completed;
+        ++flushed;
+        if (cb) cb(user, &ev);
+    }
+    return flushed;
+}
+
+void cdsprpc_dspqueue_destroy(cdsprpc_dspqueue_t *q)
+{
+    if (!q) return;
+    cdsprpc_dspqueue_disconnect(q, Sm8750FastRpcAsyncDisconnected);
+    memset(q, 0, sizeof(*q));
+}
+
 /* ==================== apps_std Whitelisted Read-Only File Service ==================== */
 
 static int has_traversal_or_bad_chars(const char *s)
