@@ -1194,10 +1194,18 @@ struct CdspOwner {
     volatile uint32_t *words(uint16_t id, uint32_t expected) {
         uint32_t bytes = 0;
         auto *data = itemIn(part, id, &bytes);
-        if (!data || bytes != expected || (uintptr_t(data) & 3)) return nullptr;
+        if (!data || bytes < expected || (uintptr_t(data) & 3)) return nullptr;
         return reinterpret_cast<volatile uint32_t *>(data);
     }
-    volatile uint32_t *inbound() {return words(ERHAI_CDSP_SMP2P_IN, QCOM_SMP2P_ITEM_BYTES);}
+    volatile uint32_t *inbound() {
+        uint32_t bytes = 0;
+        auto *data = itemIn(part, ERHAI_CDSP_SMP2P_IN, &bytes);
+        if (!data || bytes < 20u || (uintptr_t(data) & 3)) return nullptr;
+        auto *w = reinterpret_cast<volatile uint32_t *>(data);
+        const uint32_t total = w[3] & 0xffffu;
+        if (total > QCOM_SMP2P_MAX_ENTRIES || 20u + 20u * total > bytes) return nullptr;
+        return w;
+    }
     bool prepare(QcomSmp2p &signals) {
         QcomSmp2p previous = {};
         previous.in = inbound();
@@ -1291,10 +1299,18 @@ void startCompute() {
         return;
     }
     edge.handshake(owner);
+    if (edge.state == Sm8750Cdsp::Online) gCompute->ssr.markOnline(edge.generation);
     publishComputeState(edge);
-    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u",
+    uint32_t inBytes = 0, rxBytes = 0;
+    auto *rawIn = itemIn(owner.part, ERHAI_CDSP_SMP2P_IN, &inBytes);
+    (void)itemIn(owner.part, ERHAI_CDSP_GLINK_RX, &rxBytes);
+    const uint32_t inMagic = (rawIn && inBytes >= 4u) ? *reinterpret_cast<volatile uint32_t *>(rawIn) : 0u;
+    const int slaveIdx = edge.signals.in ? qcom_smp2p_find_in(&edge.signals, "slave-kernel") : -1;
+    const uint32_t slaveVal = slaveIdx >= 0 ? qcom_smp2p_in_value(&edge.signals, slaveIdx) : 0u;
+    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u (smp2pIn=%u magic=%#x slave=%#x glinkRx=%u)",
         unsigned(edge.state), (unsigned long long)edge.generation, edge.handed,
-        edge.link.version_agreed, edge.channel && edge.channel->up);
+        edge.link.version_agreed, edge.channel && edge.channel->up,
+        inBytes, inMagic, slaveVal, rxBytes);
 }
 
 // Only the outer worker loop transitions power. Nested waitUntil calls still
