@@ -33,6 +33,7 @@
 
 #include "../../drivers/common/ane/VirtualAneAbi.h"
 #include "erhai_llm_abi.h"
+#include "erhai_llm_ref.h"
 #include "erhai_mil_graph.h"
 #include "erhai_ml_abi.h"
 
@@ -110,12 +111,11 @@ static int build_transformer_model(char *ir_buf, size_t ir_cap,
                                    float **out_input, uint32_t *out_in_len,
                                    uint32_t *out_out_len) {
     const uint32_t K = 2048u, N = 256u;
-    const uint32_t blocks_per_row = K / 32u;
-    const uint32_t q4_bytes = N * blocks_per_row * 18u;
+    const uint32_t q4_bytes = (uint32_t)erhai_llm_matrix_bytes(N, K, ERHAI_QUANT_Q4_0, ERHAI_LAYOUT_PLANAR);
     uint32_t norm_bytes = K * (uint32_t)sizeof(float);
     uint32_t off_norm = 0u;
-    uint32_t off_w = (off_norm + norm_bytes + 63u) & ~63u;
-    uint32_t total_w = (off_w + q4_bytes + 63u) & ~63u;
+    uint32_t off_w = (off_norm + norm_bytes + 127u) & ~127u;
+    uint32_t total_w = (off_w + q4_bytes + 127u) & ~127u;
 
     int n = snprintf(ir_buf, ir_cap,
         "input %%x : f32[1,%u]\n"
@@ -136,20 +136,7 @@ static int build_transformer_model(char *ir_buf, size_t ir_cap,
         nw[i] = 0.8f + 0.4f * (float)(xorshift32(&rng) & 255u) / 255.0f;
         in[i] = ((float)(int)(xorshift32(&rng) % 201u) - 100.0f) * 0.01f;
     }
-    uint8_t *q4 = w + off_w;
-    for (uint32_t r = 0; r < N; ++r) {
-        for (uint32_t b = 0; b < blocks_per_row; ++b) {
-            uint8_t *blk = q4 + ((size_t)r * blocks_per_row + b) * 18u;
-            /* FP16 0.05 = 0x2a66 */
-            blk[0] = 0x66u;
-            blk[1] = 0x2au;
-            for (uint32_t j = 0; j < 16u; ++j) {
-                uint8_t lo = (uint8_t)(4u + (xorshift32(&rng) % 9u));
-                uint8_t hi = (uint8_t)(4u + (xorshift32(&rng) % 9u));
-                blk[2u + j] = (uint8_t)((hi << 4) | lo);
-            }
-        }
-    }
+    erhai_llm_fill_q4_0_matrix(w + off_w, N, K, &rng, 0.02f);
 
     *out_weights = w;
     *out_weights_len = total_w;
@@ -546,11 +533,9 @@ static int run_stress_and_failclosed_test(void) {
             io_connect_t c = open_ane_client(ERHAI_ANE_SERVICE_VIRTIO);
             if (c != IO_OBJECT_NULL) {
                 const char *simple_mil =
-                    "program(1.3) {\n"
-                    "  func main(tensor<fp32, [1, 64]> x) {\n"
-                    "    tensor<fp32, [1, 64]> y = silu(x=x);\n"
-                    "  } -> (y);\n"
-                    "}\n";
+                    "input %x : f32[1,64]\n"
+                    "%y = silu(%x)\n"
+                    "output %y\n";
                 ErhaiAneCompileIn cin;
                 memset(&cin, 0, sizeof(cin));
                 cin.ir_format = ERHAI_MIL_FMT_MIL_TEXT;

@@ -24,7 +24,10 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService',
             'Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin')
-DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe', 'usr/local/bin/erhai-npu-smoke')
+DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe', 'usr/local/bin/erhai-npu-smoke',
+                'usr/local/bin/erhai-npu-bench', 'usr/local/bin/erhai-npu-llm', 'usr/local/bin/erhai-npu-n3-verify',
+                'usr/local/bin/erhai-npud', 'usr/local/bin/erhai-npu-ctl', 'usr/local/bin/erhai-npu-mil-bench',
+                'usr/local/bin/erhai-npu-hmx-probe', 'usr/local/bin/erhai-npu-ane-verify')
 REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
