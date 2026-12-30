@@ -84,4 +84,25 @@ int main() {
     for (auto b : arena) assert(b==0x5a);
     session.remoteStopped(3);
     assert(buf.reclaimable());
+
+    // Scattered IOVA metadata encoding for INIT_CREATE_UNSIGNED (4 args across distinct mappings).
+    uint8_t meta[FrpcPage]{};
+    const FrpcWriter w = {
+        [](uint8_t *p, uint32_t n) { memset(p, 0, n); },
+        [](uint8_t *p, uint32_t v) { frpc_put(p, v, 4); },
+        [](uint8_t *p, uint64_t v) { frpc_put(p, v, 8); },
+    };
+    const FrpcScatteredArg sargs[4] = {
+        {0x20001400u, 24u},
+        {0x20001440u, 10u},
+        {0x20010000u, 8192u},
+        {0x20001480u, 16u},
+    };
+    assert(frpc_metadata_scattered(meta, 0x400u, &w, 2u, sargs, 4u) == 1);
+    assert(frpc_get(meta + 0, 8) == 0x20001400u && frpc_get(meta + 8, 8) == 24u);
+    assert(frpc_get(meta + 32, 8) == 0x20010000u && frpc_get(meta + 40, 8) == 8192u);
+    // Pages array starts at 4*16 + 4*8 = 96; arg[2] page entry is at 96 + 2*16 = 128.
+    assert(frpc_get(meta + 128, 8) == ((2ull << 32) | 0x20010000u) && frpc_get(meta + 136, 8) == 8192u);
+    const FrpcScatteredArg badArg[1] = {{0u, 16u}};
+    assert(frpc_metadata_scattered(meta, 0x400u, &w, 2u, badArg, 1u) == 0);
 }

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#if defined(KERNEL) || defined(KERNEL_PRIVATE)
+#include <sys/errno.h>
+#else
 #include <errno.h>
+#endif
 #include <stdint.h>
 #include "../smmu/Sm8750Dsp/CdspStage1.h"
 

@@ -1311,16 +1311,64 @@ struct CdspOwner {
         if (rx && bytes && !(bytes & 7)) qcom_glink_set_rx(&link, rx, bytes);
     }
 };
+constexpr uint32_t kCdspRxIntentSize = 256u;
+constexpr uint32_t kCdspRxIntentCount = 16u;
+constexpr uint32_t kCdspTxDepth = 32u;
+constexpr uint32_t kCdspTxMaxBytes = 64u;
+struct CdspTxSlot {
+    uint32_t bytes;
+    uint8_t data[kCdspTxMaxBytes];
+};
+IOLock *gCdspTxLock = nullptr;
+CdspTxSlot gCdspTxQueue[kCdspTxDepth]{};
+uint32_t gCdspTxHead = 0, gCdspTxCount = 0;
+using CdspRxCallback = void (*)(uint64_t generation, const uint8_t *data, uint32_t bytes);
+CdspRxCallback gCdspRxCb = nullptr;
+
 struct CdspSession {
     Sm8750Cdsp edge;
     Sm8750CdspSsr ssr;
     CdspOwner owner;
+    alignas(8) uint8_t rxIntents[kCdspRxIntentCount * kCdspRxIntentSize];
 };
 CdspSession *gCompute;
 uint32_t gComputeDemand;
+
+void cdspGlinkReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    auto *sess = static_cast<CdspSession *>(context);
+    auto cb = __atomic_load_n(&gCdspRxCb, __ATOMIC_ACQUIRE);
+    if (cb && sess && data && length) cb(sess->edge.generation, data, length);
+}
+
 void publishComputeState(const Sm8750Cdsp &edge) {
     erhai_cdsp_publish_status(unsigned(edge.state), edge.generation, edge.handed,
                               edge.link.version_agreed != 0, edge.channel && edge.channel->up);
+}
+void drainComputeTx(Sm8750Cdsp &edge) {
+    if (!gCdspTxLock || edge.state != Sm8750Cdsp::Online) return;
+    for (;;) {
+        CdspTxSlot msg{};
+        IOLockLock(gCdspTxLock);
+        if (!gCdspTxCount) {
+            IOLockUnlock(gCdspTxLock);
+            return;
+        }
+        msg = gCdspTxQueue[gCdspTxHead];
+        IOLockUnlock(gCdspTxLock);
+        const int rc = edge.send(msg.data, msg.bytes);
+        if (rc == QcomGlinkAgain) {
+            (void)qcom_glink_poll(&edge.link);
+            return;
+        }
+        IOLockLock(gCdspTxLock);
+        if (gCdspTxCount) {
+            gCdspTxHead = (gCdspTxHead + 1u) % kCdspTxDepth;
+            --gCdspTxCount;
+        }
+        IOLockUnlock(gCdspTxLock);
+        if (rc != QcomGlinkOk) say("CDSP GLINK send rc=%d (%u bytes)", rc, msg.bytes);
+        (void)qcom_glink_poll(&edge.link);
+    }
 }
 void serviceCompute() {
     if (!gCompute) return;
@@ -1338,6 +1386,7 @@ void serviceCompute() {
             unsigned(before), unsigned(edge.state), (unsigned long long)edge.generation, unsigned(ssr.phase),
             edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
     }
+    drainComputeTx(edge);
 }
 void startCompute() {
     unsigned request = 0;
@@ -1360,6 +1409,12 @@ void startCompute() {
     if (!gCompute) return;
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;
+    if (!gCdspTxLock) gCdspTxLock = IOLockAlloc();
+    edge.rxStorage = gCompute->rxIntents;
+    edge.rxIntentSize = kCdspRxIntentSize;
+    edge.rxIntentCount = kCdspRxIntentCount;
+    edge.rxClient = {nullptr, cdspGlinkReceive};
+    edge.rxContext = gCompute;
     say("CDSP bringup starting (mode %u, PAS %u->%u)", request, ERHAI_CDSP_DTB_PAS, ERHAI_CDSP_PAS);
     if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) {
         publishComputeState(edge);
@@ -1909,6 +1964,28 @@ extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool
     if (versionAgreed) *versionAgreed = edge.link.version_agreed != 0;
     if (channelUp) *channelUp = edge.channel && edge.channel->up;
     return edge.state == Sm8750Cdsp::Online;
+}
+
+extern "C" void sm8750_cdsp_glink_register_rx(CdspRxCallback cb) {
+    __atomic_store_n(&gCdspRxCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
+    if (!data || !bytes || bytes > kCdspTxMaxBytes) return QcomGlinkArgument;
+    if (!gCompute || gCompute->edge.state != Sm8750Cdsp::Online) return QcomGlinkNotOpen;
+    if (!gCdspTxLock) return QcomGlinkNotOpen;
+    IOLockLock(gCdspTxLock);
+    if (gCdspTxCount >= kCdspTxDepth) {
+        IOLockUnlock(gCdspTxLock);
+        return QcomGlinkAgain;
+    }
+    const uint32_t tail = (gCdspTxHead + gCdspTxCount) % kCdspTxDepth;
+    gCdspTxQueue[tail].bytes = bytes;
+    memcpy(gCdspTxQueue[tail].data, data, bytes);
+    ++gCdspTxCount;
+    IOLockUnlock(gCdspTxLock);
+    wake(kEvCdsp);
+    return QcomGlinkOk;
 }
 
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}

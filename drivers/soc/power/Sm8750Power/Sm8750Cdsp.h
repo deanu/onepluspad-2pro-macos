@@ -70,6 +70,10 @@ struct Sm8750Cdsp {
     QcomSmp2p signals;
     QcomGlink link;
     QcomGlinkChannel *channel;
+    uint8_t *rxStorage;
+    uint32_t rxIntentSize, rxIntentCount;
+    QcomGlinkClient rxClient;
+    void *rxContext;
 
     template<class Owner> void stop(Owner &owner, bool fault) {
         if (state == Off || state == Fault || state == Stopped || state == Quarantined) return;
@@ -190,9 +194,8 @@ struct Sm8750Cdsp {
         if (state == Waiting) {
             if (!owner.connect(link)) return stop(owner, true);
             link.require_v1 = 1;
-            // N0 advertises no incoming data intents. Only the channel handshake is public.
-            const QcomGlinkClient client = {};
-            channel = qcom_glink_channel(&link, ERHAI_CDSP_CHANNEL, 0, 0, nullptr, &client, nullptr, 1);
+            channel = qcom_glink_channel(&link, ERHAI_CDSP_CHANNEL, rxIntentSize, rxIntentCount,
+                                         rxStorage, &rxClient, rxContext, 1);
             if (!channel) return stop(owner, true);
             state = Negotiating;
         }

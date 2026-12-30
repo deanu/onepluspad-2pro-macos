@@ -93,6 +93,22 @@ static int mock_transport_call(void *ctx, uint32_t selector,
         *out_len = sizeof(info);
         return 0;
     }
+    case Sm8750FastRpcMethodInitAttach: {
+        if (!in_buf || in_len != sizeof(struct Sm8750FastRpcInitAttachIn) ||
+            !out_buf || !out_len || *out_len < sizeof(struct Sm8750FastRpcInitAttachOut)) {
+            return EINVAL;
+        }
+        m->attached = 1u;
+        m->client_id = 0x7901u;
+        struct Sm8750FastRpcInitAttachOut out;
+        memset(&out, 0, sizeof(out));
+        out.clientId = m->client_id;
+        out.computeCb = m->compute_cb;
+        out.dspRet = 0;
+        memcpy(out_buf, &out, sizeof(out));
+        *out_len = sizeof(out);
+        return 0;
+    }
     case Sm8750FastRpcMethodInitCreateUnsigned: {
         if (!in_buf || in_len != sizeof(struct Sm8750FastRpcInitCreateUnsignedIn) ||
             !out_buf || !out_len || *out_len < sizeof(struct Sm8750FastRpcInitCreateUnsignedOut)) {
@@ -242,27 +258,84 @@ static int run_info(cdsprpc_session_t *sess)
     return 0;
 }
 
-static int run_unsigned_attach(cdsprpc_session_t *sess, uint32_t *out_shell_map_id)
+static int run_init_attach(cdsprpc_session_t *sess)
 {
-    static uint8_t shell_buf[4096];
-    memset(shell_buf, 0xA5, sizeof(shell_buf));
+    struct Sm8750FastRpcInitAttachOut aout;
+    memset(&aout, 0, sizeof(aout));
+    uint64_t t0 = now_us();
+    int rc = cdsprpc_init_attach(sess, Sm8750FastRpcDomainCompute, sess->compute_cb, &aout);
+    uint64_t dt = now_us() - t0;
+    if (rc != 0 || !aout.clientId || aout.dspRet != 0) {
+        fprintf(stderr, "FAIL: INIT_ATTACH rc=%d client_id=0x%x dsp_ret=%d (elapsed=%" PRIu64 " us)\n",
+                rc, aout.clientId, aout.dspRet, dt);
+        return 1;
+    }
+    printf("PASS: INIT_ATTACH client_id=0x%x cb=%u dsp_ret=%d (elapsed=%" PRIu64 " us)\n",
+           aout.clientId, aout.computeCb, aout.dspRet, dt);
+    return 0;
+}
+
+static int run_unsigned_attach(cdsprpc_session_t *sess, const char *shell_path,
+                               uint32_t *out_shell_map_id, uint8_t **out_shell_alloc)
+{
+    static uint8_t default_shell[4096];
+    uint8_t *shell_ptr = default_shell;
+    size_t shell_len = sizeof(default_shell);
+    uint32_t init_mem_bytes = 65536u;
+    *out_shell_alloc = NULL;
+
+    if (shell_path) {
+        FILE *fp = fopen(shell_path, "rb");
+        if (!fp) {
+            fprintf(stderr, "FAIL: cannot open shell %s\n", shell_path);
+            return 1;
+        }
+        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
+        long sz = ftell(fp);
+        if (sz <= 0 || sz > 8L * 1024L * 1024L || fseek(fp, 0, SEEK_SET) != 0) {
+            fprintf(stderr, "FAIL: invalid shell size %ld for %s\n", sz, shell_path);
+            fclose(fp);
+            return 1;
+        }
+        size_t alloc_sz = ((size_t)sz + 4095u) & ~(size_t)4095u;
+        uint8_t *buf = (uint8_t *)calloc(1u, alloc_sz);
+        if (!buf) { fclose(fp); return 1; }
+        if (fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+            free(buf);
+            fclose(fp);
+            fprintf(stderr, "FAIL: short read on %s\n", shell_path);
+            return 1;
+        }
+        fclose(fp);
+        shell_ptr = buf;
+        shell_len = (size_t)sz;
+        init_mem_bytes = 2u * 1024u * 1024u;
+        *out_shell_alloc = buf;
+    } else {
+        memset(default_shell, 0xA5, sizeof(default_shell));
+    }
+
     struct Sm8750FastRpcMemMapOut shell_map;
-    int rc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)shell_buf, sizeof(shell_buf),
+    int rc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)shell_ptr, (uint32_t)shell_len,
                              SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_EXEC_SHELL, &shell_map);
     if (rc != 0 || !shell_map.mapId) {
-        fprintf(stderr, "FAIL: shell MEM_MAP rc=%d\n", rc);
+        fprintf(stderr, "FAIL: shell MEM_MAP rc=%d len=%zu\n", rc, shell_len);
         return 1;
     }
     struct Sm8750FastRpcInitCreateUnsignedOut uout;
+    memset(&uout, 0, sizeof(uout));
+    uint64_t t0 = now_us();
     rc = cdsprpc_init_create_unsigned(sess, Sm8750FastRpcDomainCompute, sess->compute_cb,
-                                      shell_map.mapId, (uint32_t)sizeof(shell_buf), 65536u, &uout);
+                                      shell_map.mapId, (uint32_t)shell_len, init_mem_bytes, &uout);
+    uint64_t dt = now_us() - t0;
     if (rc != 0 || !uout.clientId || uout.dspRet != 0) {
-        fprintf(stderr, "FAIL: INIT_CREATE_UNSIGNED rc=%d dsp_ret=%d\n", rc, uout.dspRet);
+        fprintf(stderr, "FAIL: INIT_CREATE_UNSIGNED rc=%d client_id=0x%x dsp_ret=%d (elapsed=%" PRIu64 " us)\n",
+                rc, uout.clientId, uout.dspRet, dt);
         (void)cdsprpc_mem_unmap(sess, shell_map.mapId);
         return 1;
     }
-    printf("PASS: INIT_CREATE_UNSIGNED client_id=0x%x cb=%u dsp_ret=%d shell_iova=0x%08x\n",
-           uout.clientId, uout.computeCb, uout.dspRet, shell_map.iova32);
+    printf("PASS: INIT_CREATE_UNSIGNED client_id=0x%x cb=%u dsp_ret=%d shell_iova=0x%08x shell_bytes=%zu (elapsed=%" PRIu64 " us)\n",
+           uout.clientId, uout.computeCb, uout.dspRet, shell_map.iova32, shell_len, dt);
     *out_shell_map_id = shell_map.mapId;
     return 0;
 }
@@ -408,7 +481,7 @@ static int run_calc_and_hvx(cdsprpc_session_t *sess, uint32_t iters)
 
 static void usage(const char *prog)
 {
-    printf("Usage: %s [--mock] [--all | --info | --unsigned] [--map-iters N] [--calc-iters N]\n", prog);
+    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--map-iters N] [--calc-iters N]\n", prog);
 }
 
 static int parse_u32(const char *s, uint32_t *out)
@@ -424,7 +497,8 @@ static int parse_u32(const char *s, uint32_t *out)
 int main(int argc, char **argv)
 {
     int use_mock = 0;
-    int do_info = 0, do_unsigned = 0, do_map = 0, do_calc = 0;
+    int do_info = 0, do_attach = 0, do_unsigned = 0, do_map = 0, do_calc = 0;
+    const char *shell_path = NULL;
     uint32_t map_iters = 10000u;
     uint32_t calc_iters = 1000u;
 
@@ -435,7 +509,12 @@ int main(int argc, char **argv)
             do_info = do_unsigned = do_map = do_calc = 1;
         } else if (strcmp(argv[i], "--info") == 0) {
             do_info = 1;
+        } else if (strcmp(argv[i], "--attach") == 0) {
+            do_attach = 1;
         } else if (strcmp(argv[i], "--unsigned") == 0) {
+            do_unsigned = 1;
+        } else if (strcmp(argv[i], "--shell") == 0 && i + 1 < argc) {
+            shell_path = argv[++i];
             do_unsigned = 1;
         } else if (strcmp(argv[i], "--map-iters") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &map_iters) != 0) {
@@ -459,7 +538,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!do_info && !do_unsigned && !do_map && !do_calc) {
+    if (!do_info && !do_attach && !do_unsigned && !do_map && !do_calc) {
         do_info = do_unsigned = do_map = do_calc = 1;
     }
 
@@ -488,12 +567,17 @@ int main(int argc, char **argv)
 
     int failed = 0;
     uint32_t shell_map_id = 0u;
+    uint8_t *shell_alloc = NULL;
     if (do_info) failed |= run_info(&sess);
-    if (!failed && (do_unsigned || do_calc)) failed |= run_unsigned_attach(&sess, &shell_map_id);
+    if (!failed && do_attach) failed |= run_init_attach(&sess);
+    if (!failed && (do_unsigned || do_calc)) {
+        failed |= run_unsigned_attach(&sess, shell_path, &shell_map_id, &shell_alloc);
+    }
     if (!failed && do_map) failed |= run_map_stress(&sess, map_iters);
     if (!failed && do_calc) failed |= run_calc_and_hvx(&sess, calc_iters);
 
     if (shell_map_id) (void)cdsprpc_mem_unmap(&sess, shell_map_id);
+    free(shell_alloc);
     cdsprpc_close(&sess);
 
     if (use_mock && !failed && (mock.active_maps != 0u || mock.mapped_bytes != 0u)) {
