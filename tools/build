@@ -355,6 +355,7 @@ def video_version():
 def sensors_version():
     audio = board()['audio']
     return driver_key('sensors', [board()['sensors'], audio['smmu'], audio['smmu_size']], REPO / 'drivers/soc/sensors',
+                      REPO / 'drivers/common/fastrpc/FastRpcWire.h',
                       REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', REPO / 'drivers/common/smmu/Sm8750Dsp')
 
 
