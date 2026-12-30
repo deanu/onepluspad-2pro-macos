@@ -10,6 +10,7 @@
 #include "ErhaiCdspBoard.h"
 #include "FastRpcAbi.h"
 #include "FastRpcArbiter.h"
+#include "FastRpcDspQueue.h"
 #include "FastRpcInitMem.h"
 #include "FastRpcWire.h"
 
@@ -34,9 +35,11 @@ constexpr uint32_t kMaxMappings = 64u;
 constexpr uint32_t kMaxMapBytes = 32u * 1024u * 1024u;
 constexpr uint32_t kMaxSidsPerCb = 16u;
 constexpr uint32_t kPageBytes = 4096u;
-constexpr uint32_t kMaxRpcWaiters = 32u;
+constexpr uint32_t kMaxRpcWaiters = 64u;
 constexpr uint32_t kDefaultRpcTimeoutMs = 5000u;
 constexpr uint32_t kMaxRpcTimeoutMs = 10000u;
+constexpr uint32_t kAsyncMaxInflight = 14u;
+constexpr uint32_t kAsyncCompletionCap = 32u;
 
 IOLock *gArbiterLock = nullptr;
 fastrpc::MultiSessionArbiter *gArbiter = nullptr;
@@ -45,10 +48,21 @@ uint32_t gNextSessionId = 1u;
 struct RpcWaiter {
     bool active = false;
     bool done = false;
+    bool isAsync = false;
+    bool aborted = false;
+    uint32_t ownerSessionId = 0;
+    void *wakeAddr = nullptr;
     uint64_t ctx = 0;
     uint64_t generation = 0;
     int32_t dspRet = 0;
+    uint64_t doneUs = 0;
 };
+
+uint64_t nowUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ull;
+}
 
 IOLock *gRpcLock = nullptr;
 RpcWaiter gWaiters[kMaxRpcWaiters]{};
@@ -79,10 +93,12 @@ void cdspFastRpcRxDispatch(uint64_t generation, const uint8_t *data, uint32_t by
     bool matched = false;
     IOLockLock(gRpcLock);
     for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
-        if (gWaiters[i].active && gWaiters[i].ctx == ctx && gWaiters[i].generation == generation) {
+        if (gWaiters[i].active && !gWaiters[i].done && gWaiters[i].ctx == ctx && gWaiters[i].generation == generation) {
             gWaiters[i].done = true;
             gWaiters[i].dspRet = retval;
-            IOLockWakeup(gRpcLock, &gWaiters[i], false);
+            gWaiters[i].doneUs = nowUs();
+            void *target = gWaiters[i].isAsync ? gWaiters[i].wakeAddr : static_cast<void *>(&gWaiters[i]);
+            if (target) IOLockWakeup(gRpcLock, target, false);
             matched = true;
             break;
         }
@@ -508,6 +524,20 @@ class Sm8750FastRpcUserClient : public IOUserClient {
     bool fInitMemAssigned = false;
     LiveMapping fMaps[kMaxMappings]{};
 
+    struct AsyncJobRes {
+        bool active = false;
+        uint64_t ticket = 0;
+        uint64_t wireCtx = 0;
+        uint64_t deadlineUs = 0;
+        uint32_t metaSlot = 0;
+        uint32_t argCount = 0;
+        int argSlots[SM8750_FASTRPC_MAX_ARGS]{};
+    };
+    fastrpc::DspQueue<kAsyncMaxInflight, kAsyncCompletionCap> fDspQueue{};
+    AsyncJobRes fAsyncRes[kAsyncMaxInflight]{};
+    bool fAsyncReady = false;
+    uint32_t fAsyncWakeTag = 0;
+
     bool ensureSmmuLocked() {
         if (fStage1) return true;
         if (!fComputeCb) return false;
@@ -695,7 +725,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
                 wIdx = static_cast<int>(i);
                 const uint64_t seq = gRpcSerial++;
                 ctx = (seq << 12) | ((static_cast<uint64_t>(i) + 1u) << 4) | (pd & 0xfu);
-                gWaiters[i] = {true, false, ctx, gen, 0};
+                gWaiters[i] = {true, false, false, false, fSessionId, nullptr, ctx, gen, 0, 0};
                 break;
             }
         }
@@ -759,7 +789,87 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         fClientId = 0;
     }
 
+    void releaseAsyncResLocked(uint32_t idx) {
+        if (idx >= kAsyncMaxInflight || !fAsyncRes[idx].active) return;
+        if (fAsyncRes[idx].metaSlot) fMetaSlots.release(fAsyncRes[idx].metaSlot);
+        for (uint32_t i = 0; i < fAsyncRes[idx].argCount; ++i) {
+            const int slot = fAsyncRes[idx].argSlots[i];
+            if (slot >= 0 && slot < static_cast<int>(kMaxMappings) && fMaps[slot].busyCount) {
+                --fMaps[slot].busyCount;
+            }
+        }
+        if (fActiveInvokes) --fActiveInvokes;
+        fAsyncRes[idx] = {};
+    }
+
+    void clearAsyncWaiterLocked(uint64_t wireCtx) {
+        if (!gRpcLock || !wireCtx) return;
+        IOLockLock(gRpcLock);
+        for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+            if (gWaiters[i].active && gWaiters[i].isAsync && gWaiters[i].ownerSessionId == fSessionId && gWaiters[i].ctx == wireCtx) {
+                gWaiters[i] = {};
+                break;
+            }
+        }
+        IOLockUnlock(gRpcLock);
+    }
+
+    void drainAllAsyncLocked(uint32_t status) {
+        if (gRpcLock && fSessionId) {
+            IOLockLock(gRpcLock);
+            for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+                if (gWaiters[i].active && gWaiters[i].isAsync && gWaiters[i].ownerSessionId == fSessionId) {
+                    gWaiters[i] = {};
+                }
+            }
+            IOLockWakeup(gRpcLock, &fAsyncWakeTag, false);
+            IOLockUnlock(gRpcLock);
+        }
+        if (fAsyncReady) (void)fDspQueue.disconnect(nowUs(), status);
+        for (uint32_t i = 0; i < kAsyncMaxInflight; ++i) {
+            if (fAsyncRes[i].active) releaseAsyncResLocked(i);
+        }
+    }
+
+    void harvestAsyncLocked(uint64_t nowUsVal) {
+        if (!fAsyncReady) return;
+        struct DoneWire { uint64_t gen; uint64_t ctx; int32_t ret; uint64_t doneUs; bool aborted; };
+        DoneWire done[kAsyncMaxInflight]{};
+        uint32_t nDone = 0;
+        if (gRpcLock && fSessionId) {
+            IOLockLock(gRpcLock);
+            for (uint32_t i = 0; i < kMaxRpcWaiters && nDone < kAsyncMaxInflight; ++i) {
+                if (gWaiters[i].active && gWaiters[i].isAsync && gWaiters[i].ownerSessionId == fSessionId && gWaiters[i].done) {
+                    done[nDone++] = {gWaiters[i].generation, gWaiters[i].ctx, gWaiters[i].dspRet, gWaiters[i].doneUs, gWaiters[i].aborted};
+                    gWaiters[i] = {};
+                }
+            }
+            IOLockUnlock(gRpcLock);
+        }
+        for (uint32_t k = 0; k < nDone; ++k) {
+            if (done[k].aborted) {
+                drainAllAsyncLocked(Sm8750FastRpcAsyncSsrAborted);
+                return;
+            }
+            (void)fDspQueue.completeWire(done[k].gen, done[k].ctx, done[k].ret, done[k].doneUs);
+            for (uint32_t r = 0; r < kAsyncMaxInflight; ++r) {
+                if (fAsyncRes[r].active && fAsyncRes[r].wireCtx == done[k].ctx) {
+                    releaseAsyncResLocked(r);
+                    break;
+                }
+            }
+        }
+        for (uint32_t r = 0; r < kAsyncMaxInflight; ++r) {
+            if (fAsyncRes[r].active && fAsyncRes[r].deadlineUs && nowUsVal >= fAsyncRes[r].deadlineUs) {
+                clearAsyncWaiterLocked(fAsyncRes[r].wireCtx);
+                releaseAsyncResLocked(r);
+            }
+        }
+        (void)fDspQueue.tickTimeouts(nowUsVal);
+    }
+
     void teardownAllLocked() {
+        drainAllAsyncLocked(Sm8750FastRpcAsyncDisconnected);
         if (fAttached) sendInitReleaseLocked();
         if (fStage1 && fActiveInvokes == 0u) {
             for (uint32_t i = 0; i < kMaxMappings; ++i) {
@@ -921,6 +1031,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
 
     IOReturn handleMemUnmapLocked(const Sm8750FastRpcMemUnmapIn &in) {
         if (!in.mapId) return kIOReturnBadArgument;
+        harvestAsyncLocked(nowUs());
         for (uint32_t i = 0; i < kMaxMappings; ++i) {
             if (!fMaps[i].active || fMaps[i].mapId != in.mapId) continue;
             if (fMaps[i].busyCount) return kIOReturnBusy;
@@ -1109,6 +1220,185 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         return kIOReturnSuccess;
     }
 
+    IOReturn handleAsyncSubmitLocked(const Sm8750FastRpcAsyncSubmitIn &in, Sm8750FastRpcAsyncSubmitOut &out) {
+        if (!fAttached || !fClientId) return kIOReturnNotReady;
+        if (!in.jobId || in.invoke.handle == FrpcInitHandle || in.invoke.argCount > SM8750_FASTRPC_MAX_ARGS) {
+            return kIOReturnBadArgument;
+        }
+        const uint32_t expectedArgs = ((in.invoke.sc >> 16) & 255u) + ((in.invoke.sc >> 8) & 255u);
+        if (in.invoke.argCount != expectedArgs) return kIOReturnBadArgument;
+
+        uint64_t gen = 0;
+        if (!sm8750_cdsp_snapshot(nullptr, &gen, nullptr, nullptr, nullptr) || !gen || gen != fAttachGen) {
+            return kIOReturnAborted;
+        }
+        if (!ensureCtrlPageLocked()) return kIOReturnNoMemory;
+        if (!fAsyncReady) {
+            if (!fDspQueue.reset(fAttachGen)) return kIOReturnNotReady;
+            fAsyncReady = true;
+        }
+        const uint64_t tNow = nowUs();
+        harvestAsyncLocked(tNow);
+        if (!fDspQueue.hasRoom()) return kIOReturnNotReady;
+
+        int resIdx = -1;
+        for (uint32_t i = 0; i < kAsyncMaxInflight; ++i) {
+            if (!fAsyncRes[i].active) { resIdx = static_cast<int>(i); break; }
+        }
+        if (resIdx < 0) return kIOReturnNotReady;
+
+        int argSlots[SM8750_FASTRPC_MAX_ARGS]{};
+        FrpcScatteredArg sargs[SM8750_FASTRPC_MAX_ARGS]{};
+        for (uint32_t i = 0; i < in.invoke.argCount; ++i) {
+            const auto &a = in.invoke.args[i];
+            if (!a.length) {
+                argSlots[i] = -1;
+                sargs[i] = {0u, 0u};
+                continue;
+            }
+            int found = -1;
+            for (uint32_t j = 0; j < kMaxMappings; ++j) {
+                if (fMaps[j].active && fMaps[j].mapId == a.mapId) { found = static_cast<int>(j); break; }
+            }
+            if (found < 0 || a.offset > fMaps[found].length || a.length > fMaps[found].length - a.offset) {
+                return kIOReturnBadArgument;
+            }
+            argSlots[i] = found;
+            sargs[i] = {fMaps[found].smmu.iova + fMaps[found].pageOffset + a.offset, a.length};
+        }
+
+        const uint32_t metaSlot = fMetaSlots.acquire();
+        if (!metaSlot) return kIOReturnNotReady;
+        uint8_t *metaVa = fCtrlPage + static_cast<size_t>(metaSlot) * kPageBytes;
+        const uint32_t metaIova = fCtrlMap.iova + metaSlot * kPageBytes;
+        if (!frpc_metadata_scattered(metaVa, kPageBytes, &kMetaWriter, fComputeCb, sargs, in.invoke.argCount)) {
+            fMetaSlots.release(metaSlot);
+            return kIOReturnBadArgument;
+        }
+        cleanCacheRange(metaVa, kPageBytes);
+
+        int wIdx = -1;
+        uint64_t ctx = 0;
+        if (!gRpcLock) {
+            fMetaSlots.release(metaSlot);
+            return kIOReturnNotReady;
+        }
+        IOLockLock(gRpcLock);
+        for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+            if (!gWaiters[i].active) {
+                wIdx = static_cast<int>(i);
+                const uint64_t seq = gRpcSerial++;
+                ctx = (seq << 12) | ((static_cast<uint64_t>(i) + 1u) << 4) | (fPd & 0xfu);
+                gWaiters[i] = {true, false, true, false, fSessionId, &fAsyncWakeTag, ctx, gen, 0, 0};
+                break;
+            }
+        }
+        IOLockUnlock(gRpcLock);
+        if (wIdx < 0) {
+            fMetaSlots.release(metaSlot);
+            return kIOReturnNotReady;
+        }
+
+        uint32_t timeoutMs = in.invoke.timeoutMs ? in.invoke.timeoutMs : kDefaultRpcTimeoutMs;
+        if (timeoutMs < 100u) timeoutMs = 100u;
+        if (timeoutMs > kMaxRpcTimeoutMs) timeoutMs = kMaxRpcTimeoutMs;
+        uint64_t ticket = 0;
+        const int qrc = fDspQueue.submit(in.jobId, ctx, tNow, timeoutMs, ticket);
+        if (qrc != 0) {
+            clearAsyncWaiterLocked(ctx);
+            fMetaSlots.release(metaSlot);
+            return (qrc == EAGAIN) ? kIOReturnNotReady : kIOReturnBadArgument;
+        }
+
+        const uint32_t invokeTid = fastrpc::deriveInvokeTid(fClientId, metaSlot);
+        FrpcInvoke msg{fClientId, invokeTid, fPd, in.invoke.handle, in.invoke.sc,
+                       (static_cast<uint64_t>(fComputeCb) << 32) | metaIova, kPageBytes};
+        uint8_t wire[FrpcInvokeBytes]{};
+        if (!frpc_encode(wire, sizeof(wire), &msg) || sm8750_cdsp_glink_send(wire, sizeof(wire)) != 0) {
+            (void)fDspQueue.cancel(ticket, nowUs());
+            clearAsyncWaiterLocked(ctx);
+            fMetaSlots.release(metaSlot);
+            return kIOReturnNotReady;
+        }
+
+        AsyncJobRes &res = fAsyncRes[resIdx];
+        res.active = true;
+        res.ticket = ticket;
+        res.wireCtx = ctx;
+        res.deadlineUs = tNow + static_cast<uint64_t>(timeoutMs) * 1000ull;
+        res.metaSlot = metaSlot;
+        res.argCount = in.invoke.argCount;
+        for (uint32_t i = 0; i < in.invoke.argCount; ++i) {
+            res.argSlots[i] = argSlots[i];
+            if (argSlots[i] >= 0) ++fMaps[argSlots[i]].busyCount;
+        }
+        ++fActiveInvokes;
+
+        bzero(&out, sizeof(out));
+        out.ticket = ticket;
+        out.queuedDepth = fDspQueue.pendingCount();
+        return kIOReturnSuccess;
+    }
+
+    IOReturn handleAsyncPollLocked(const Sm8750FastRpcAsyncPollIn &in, Sm8750FastRpcAsyncPollOut &out) {
+        bzero(&out, sizeof(out));
+        if (!fAsyncReady) return kIOReturnSuccess;
+        uint32_t want = in.maxEvents ? in.maxEvents : SM8750_FASTRPC_ASYNC_MAX_BATCH;
+        if (want > SM8750_FASTRPC_ASYNC_MAX_BATCH) want = SM8750_FASTRPC_ASYNC_MAX_BATCH;
+
+        harvestAsyncLocked(nowUs());
+        fDspQueue.poll(out.events, want, out.count, out.pendingRemaining);
+        if (out.count > 0u || out.pendingRemaining == 0u || in.timeoutMs == 0u) {
+            return kIOReturnSuccess;
+        }
+
+        const uint32_t waitMs = (in.timeoutMs > kMaxRpcTimeoutMs) ? kMaxRpcTimeoutMs : in.timeoutMs;
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+        while (!fDead && out.count == 0u && out.pendingRemaining > 0u) {
+            IOLockUnlock(fLock);
+            bool timedOut = false;
+            IOLockLock(gRpcLock);
+            bool anyDone = false;
+            for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+                if (gWaiters[i].active && gWaiters[i].isAsync && gWaiters[i].ownerSessionId == fSessionId && gWaiters[i].done) {
+                    anyDone = true;
+                    break;
+                }
+            }
+            if (!anyDone) {
+                timedOut = (IOLockSleepDeadline(gRpcLock, &fAsyncWakeTag, deadline, THREAD_UNINT) == THREAD_TIMED_OUT);
+            }
+            IOLockUnlock(gRpcLock);
+            IOLockLock(fLock);
+            if (fDead) return kIOReturnAborted;
+            harvestAsyncLocked(nowUs());
+            fDspQueue.poll(out.events, want, out.count, out.pendingRemaining);
+            if (timedOut) break;
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOReturn handleAsyncCancelLocked(const Sm8750FastRpcAsyncCancelIn &in, Sm8750FastRpcAsyncCancelOut &out) {
+        bzero(&out, sizeof(out));
+        if (!in.ticket) return kIOReturnBadArgument;
+        if (!fAsyncReady) return kIOReturnSuccess;
+        const uint64_t tNow = nowUs();
+        harvestAsyncLocked(tNow);
+        const bool cancelled = fDspQueue.cancel(in.ticket, tNow);
+        if (cancelled) {
+            for (uint32_t r = 0; r < kAsyncMaxInflight; ++r) {
+                if (fAsyncRes[r].active && fAsyncRes[r].ticket == in.ticket) {
+                    clearAsyncWaiterLocked(fAsyncRes[r].wireCtx);
+                    releaseAsyncResLocked(r);
+                    break;
+                }
+            }
+            out.cancelled = 1u;
+        }
+        return kIOReturnSuccess;
+    }
+
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
@@ -1281,30 +1571,42 @@ public:
             if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
         }
-        case Sm8750FastRpcMethodAsyncSubmit:
+        case Sm8750FastRpcMethodAsyncSubmit: {
             if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncSubmitIn) ||
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncSubmitOut)) {
                 kr = kIOReturnBadArgument;
-            } else {
-                kr = kIOReturnNotReady;
+                break;
             }
+            auto *in = static_cast<const Sm8750FastRpcAsyncSubmitIn *>(args->structureInput);
+            auto *out = static_cast<Sm8750FastRpcAsyncSubmitOut *>(args->structureOutput);
+            kr = handleAsyncSubmitLocked(*in, *out);
+            if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
-        case Sm8750FastRpcMethodAsyncPoll:
+        }
+        case Sm8750FastRpcMethodAsyncPoll: {
             if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncPollIn) ||
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncPollOut)) {
                 kr = kIOReturnBadArgument;
-            } else {
-                kr = kIOReturnNotReady;
+                break;
             }
+            auto *in = static_cast<const Sm8750FastRpcAsyncPollIn *>(args->structureInput);
+            auto *out = static_cast<Sm8750FastRpcAsyncPollOut *>(args->structureOutput);
+            kr = handleAsyncPollLocked(*in, *out);
+            if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
-        case Sm8750FastRpcMethodAsyncCancel:
+        }
+        case Sm8750FastRpcMethodAsyncCancel: {
             if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcAsyncCancelIn) ||
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcAsyncCancelOut)) {
                 kr = kIOReturnBadArgument;
-            } else {
-                kr = kIOReturnNotReady;
+                break;
             }
+            auto *in = static_cast<const Sm8750FastRpcAsyncCancelIn *>(args->structureInput);
+            auto *out = static_cast<Sm8750FastRpcAsyncCancelOut *>(args->structureOutput);
+            kr = handleAsyncCancelLocked(*in, *out);
+            if (kr == kIOReturnSuccess) args->structureOutputSize = sizeof(*out);
             break;
+        }
         case Sm8750FastRpcMethodControl:
             if (!args->structureInput || args->structureInputSize != sizeof(Sm8750FastRpcControlIn) ||
                 !args->structureOutput || args->structureOutputSize < sizeof(Sm8750FastRpcControlOut)) {
