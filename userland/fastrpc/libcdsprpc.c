@@ -4,7 +4,9 @@
 #endif
 #include "cdsprpc.h"
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -519,4 +521,571 @@ int cdsprpc_apps_std_fclose(cdsprpc_apps_std_t *svc, uint32_t fd)
     fclose((FILE *)f->fp);
     memset(f, 0, sizeof(*f));
     return 0;
+}
+
+/* ==================== remotectl & adsp_default_listener Reverse RPC ==================== */
+
+#define LISTENER_SC(m, in, out) (((uint32_t)(m) << 24) | ((uint32_t)(in) << 16) | ((uint32_t)(out) << 8))
+#define LISTENER_HANDLE_REMOTECTL 0u
+#define LISTENER_HANDLE_LISTENER  3u
+#define LISTENER_LOCAL_REMOTECTL  0u
+#define LISTENER_LOCAL_STD        1u
+#define LISTENER_METHOD_OPEN      0u
+#define LISTENER_METHOD_CLOSE     1u
+#define LISTENER_METHOD_INIT2     3u
+#define LISTENER_METHOD_NEXT2     4u
+#define LISTENER_EXTENDED_METHOD  31u
+#define LISTENER_MAX_BUFS         8u
+
+#define AEE_OK           0
+#define AEE_EFAILED      ((int32_t)-1)
+#define AEE_ENOMEMORY    ((int32_t)0x80000402u)
+#define AEE_EBADPARM     ((int32_t)0x8000040eu)
+#define AEE_EUNSUPPORTED ((int32_t)0x80000414u)
+#define AEE_EINTERRUPTED ((int32_t)0x80000419u)
+
+static void le_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void le_put64(uint8_t *p, uint64_t v)
+{
+    le_put32(p, (uint32_t)(v & 0xffffffffu));
+    le_put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t le_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int cdsprpc_remotectl_open(cdsprpc_session_t *sess, const char *uri,
+                           uint32_t *out_handle, char *err_buf, size_t err_cap)
+{
+    if (!sess || !sess->open || !uri || !*uri || !out_handle) return EINVAL;
+    size_t uri_len = strlen(uri) + 1u;
+    if (uri_len > 1024u) return ENAMETOOLONG;
+    uint32_t err_len = 256u;
+
+    void *raw = NULL;
+    if (posix_memalign(&raw, 4096u, 4096u) != 0 || !raw) return ENOMEM;
+    uint8_t *page = (uint8_t *)raw;
+    memset(page, 0, 4096u);
+
+    /* Offsets inside 4 KiB bounce page: in0@0 (8B), in1@64 (uri_len), out0@1280 (8B), out1@1344 (256B). */
+    le_put32(page + 0u, (uint32_t)uri_len);
+    le_put32(page + 4u, err_len);
+    memcpy(page + 64u, uri, uri_len);
+
+    struct Sm8750FastRpcMemMapOut map_out;
+    int rc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)page, 4096u,
+                             SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &map_out);
+    if (rc != 0) {
+        free(page);
+        return rc;
+    }
+
+    struct Sm8750FastRpcInvokeIn inv;
+    struct Sm8750FastRpcInvokeOut out;
+    memset(&inv, 0, sizeof(inv));
+    memset(&out, 0, sizeof(out));
+    inv.handle = LISTENER_HANDLE_REMOTECTL;
+    inv.sc = LISTENER_SC(LISTENER_METHOD_OPEN, 2u, 2u);
+    inv.argCount = 4u;
+    inv.timeoutMs = 10000u;
+    inv.args[0].mapId = map_out.mapId; inv.args[0].offset = 0u;    inv.args[0].length = 8u;                 inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+    inv.args[1].mapId = map_out.mapId; inv.args[1].offset = 64u;   inv.args[1].length = (uint32_t)uri_len;  inv.args[1].flags = SM8750_FASTRPC_MAP_READ;
+    inv.args[2].mapId = map_out.mapId; inv.args[2].offset = 1280u; inv.args[2].length = 8u;                 inv.args[2].flags = SM8750_FASTRPC_MAP_WRITE;
+    inv.args[3].mapId = map_out.mapId; inv.args[3].offset = 1344u; inv.args[3].length = err_len;            inv.args[3].flags = SM8750_FASTRPC_MAP_WRITE;
+
+    rc = cdsprpc_invoke(sess, &inv, &out);
+    uint32_t handle = le_get32(page + 1280u);
+    int32_t dlerr = (int32_t)le_get32(page + 1284u);
+    if (err_buf && err_cap > 0u) {
+        size_t copy_n = err_cap - 1u;
+        if (copy_n > err_len) copy_n = err_len;
+        memcpy(err_buf, page + 1344u, copy_n);
+        err_buf[copy_n] = '\0';
+    }
+    (void)cdsprpc_mem_unmap(sess, map_out.mapId);
+    free(page);
+
+    if (rc != 0) return rc;
+    if (out.dspRet != 0) return EIO;
+    if (dlerr != 0) return ENOENT;
+    *out_handle = handle;
+    return 0;
+}
+
+int cdsprpc_remotectl_close(cdsprpc_session_t *sess, uint32_t handle)
+{
+    if (!sess || !sess->open || !handle) return EINVAL;
+    void *raw = NULL;
+    if (posix_memalign(&raw, 4096u, 4096u) != 0 || !raw) return ENOMEM;
+    uint8_t *page = (uint8_t *)raw;
+    memset(page, 0, 4096u);
+    le_put32(page + 0u, handle);
+    le_put32(page + 4u, 0u);
+
+    struct Sm8750FastRpcMemMapOut map_out;
+    int rc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)page, 4096u,
+                             SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &map_out);
+    if (rc != 0) {
+        free(page);
+        return rc;
+    }
+    struct Sm8750FastRpcInvokeIn inv;
+    struct Sm8750FastRpcInvokeOut out;
+    memset(&inv, 0, sizeof(inv));
+    memset(&out, 0, sizeof(out));
+    inv.handle = LISTENER_HANDLE_REMOTECTL;
+    inv.sc = LISTENER_SC(LISTENER_METHOD_CLOSE, 1u, 2u);
+    inv.argCount = 3u;
+    inv.timeoutMs = 5000u;
+    inv.args[0].mapId = map_out.mapId; inv.args[0].offset = 0u;  inv.args[0].length = 8u; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+    inv.args[1].mapId = map_out.mapId; inv.args[1].offset = 64u; inv.args[1].length = 4u; inv.args[1].flags = SM8750_FASTRPC_MAP_WRITE;
+    inv.args[2].mapId = 0u;            inv.args[2].offset = 0u;  inv.args[2].length = 0u; inv.args[2].flags = 0u;
+
+    rc = cdsprpc_invoke(sess, &inv, &out);
+    (void)cdsprpc_mem_unmap(sess, map_out.mapId);
+    free(page);
+    if (rc != 0) return rc;
+    return (out.dspRet == 0) ? 0 : EIO;
+}
+
+typedef struct {
+    uint8_t *p;
+    uint32_t n;
+} listener_buf_t;
+
+typedef struct {
+    listener_buf_t in[LISTENER_MAX_BUFS];
+    listener_buf_t out[LISTENER_MAX_BUFS];
+    uint32_t in_count;
+    uint32_t out_count;
+    uint32_t method;
+} listener_call_t;
+
+static int text_valid(const listener_buf_t *b)
+{
+    return b && b->p && b->n > 0u && b->p[b->n - 1u] == '\0';
+}
+
+static int mode_is_ro(const listener_buf_t *b)
+{
+    if (!text_valid(b)) return 0;
+    const char *m = (const char *)b->p;
+    if (m[0] != 'r') return 0;
+    for (size_t i = 0; m[i]; ++i) {
+        if (m[i] == '+' || m[i] == 'w' || m[i] == 'a') return 0;
+    }
+    return 1;
+}
+
+static int32_t listener_handle_remotectl(cdsprpc_listener_core_t *core, const listener_call_t *k)
+{
+    if (k->out_count < 2u) return AEE_EBADPARM;
+    if (k->method == LISTENER_METHOD_OPEN) {
+        if (k->in_count < 2u || !text_valid(&k->in[1]) || k->out[0].n < 8u) return AEE_EBADPARM;
+        const char *name = (const char *)k->in[1].p;
+        if (strcmp(name, "apps_std") == 0) {
+            le_put32(k->out[0].p, LISTENER_LOCAL_STD);
+            return AEE_OK;
+        }
+        ++core->unknown;
+        return -5;
+    }
+    if (k->method == LISTENER_METHOD_CLOSE) return AEE_OK;
+    return AEE_EUNSUPPORTED;
+}
+
+static int32_t listener_handle_apps_std(cdsprpc_listener_core_t *core, const listener_call_t *k)
+{
+    switch (k->method) {
+    case 0u: { /* fopen(name, mode) */
+        if (k->in_count < 3u || !text_valid(&k->in[1]) || !mode_is_ro(&k->in[2]) ||
+            k->out_count < 1u || k->out[0].n < 4u) return AEE_EBADPARM;
+        uint32_t fd = 0u;
+        if (cdsprpc_apps_std_fopen_ro(&core->std, (const char *)k->in[1].p, &fd) != 0) {
+            ++core->missing;
+            return AEE_EFAILED;
+        }
+        ++core->opens;
+        le_put32(k->out[0].p, fd);
+        return AEE_OK;
+    }
+    case 19u: { /* fopen_with_env(env, delimiter, name, mode) */
+        if (k->in_count < 5u || !text_valid(&k->in[3]) || !mode_is_ro(&k->in[4]) ||
+            k->out_count < 1u || k->out[0].n < 4u) return AEE_EBADPARM;
+        uint32_t fd = 0u;
+        if (cdsprpc_apps_std_fopen_ro(&core->std, (const char *)k->in[3].p, &fd) != 0) {
+            ++core->missing;
+            return AEE_EFAILED;
+        }
+        ++core->opens;
+        le_put32(k->out[0].p, fd);
+        return AEE_OK;
+    }
+    case 2u: case 14u: case 17u: case 18u: case 23u:
+        return AEE_OK;
+    case 3u: { /* fclose */
+        if (k->in_count < 1u || k->in[0].n < 4u) return AEE_EBADPARM;
+        return cdsprpc_apps_std_fclose(&core->std, le_get32(k->in[0].p)) == 0 ? AEE_OK : AEE_EBADPARM;
+    }
+    case 4u: { /* fread(fd, len) -> out[0]={nread, eof}, out[1]=bytes */
+        if (k->in_count < 1u || k->in[0].n < 8u || k->out_count < 2u || k->out[0].n < 8u) return AEE_EBADPARM;
+        uint32_t fd = le_get32(k->in[0].p);
+        uint32_t asked = le_get32(k->in[0].p + 4u);
+        if (asked > k->out[1].n) return AEE_EBADPARM;
+        size_t got = 0u;
+        if (cdsprpc_apps_std_fread(&core->std, fd, k->out[1].p, asked, &got) != 0) return AEE_EFAILED;
+        ++core->reads;
+        core->bytes_read += got;
+        le_put32(k->out[0].p, (uint32_t)got);
+        le_put32(k->out[0].p + 4u, got < asked ? 1u : 0u);
+        return AEE_OK;
+    }
+    case 8u: { /* ftell */
+        if (k->in_count < 1u || k->in[0].n < 4u || k->out_count < 1u || k->out[0].n < 4u) return AEE_EBADPARM;
+        cdsprpc_apps_std_fd_t *f = lookup_fd(&core->std, le_get32(k->in[0].p));
+        if (!f) return AEE_EBADPARM;
+        le_put32(k->out[0].p, (uint32_t)f->pos);
+        return AEE_OK;
+    }
+    case 9u: { /* fseek */
+        if (k->in_count < 1u || k->in[0].n < 12u) return AEE_EBADPARM;
+        uint32_t fd = le_get32(k->in[0].p);
+        int32_t off = (int32_t)le_get32(k->in[0].p + 4u);
+        uint32_t wh = le_get32(k->in[0].p + 8u);
+        int whence = (wh == 0u) ? SEEK_SET : (wh == 1u) ? SEEK_CUR : (wh == 2u) ? SEEK_END : -1;
+        if (whence < 0) return AEE_EFAILED;
+        return cdsprpc_apps_std_fseek(&core->std, fd, (int64_t)off, whence) == 0 ? AEE_OK : AEE_EFAILED;
+    }
+    case 10u: { /* flen */
+        if (k->in_count < 1u || k->in[0].n < 4u || k->out_count < 1u || k->out[0].n < 8u) return AEE_EBADPARM;
+        uint64_t len = 0u;
+        if (cdsprpc_apps_std_flen(&core->std, le_get32(k->in[0].p), &len) != 0) return AEE_EBADPARM;
+        le_put64(k->out[0].p, len);
+        return AEE_OK;
+    }
+    case 11u: { /* rewind */
+        if (k->in_count < 1u || k->in[0].n < 4u) return AEE_EBADPARM;
+        return cdsprpc_apps_std_fseek(&core->std, le_get32(k->in[0].p), 0, SEEK_SET) == 0 ? AEE_OK : AEE_EBADPARM;
+    }
+    case 12u: { /* feof */
+        if (k->in_count < 1u || k->in[0].n < 4u || k->out_count < 1u || k->out[0].n < 4u) return AEE_EBADPARM;
+        cdsprpc_apps_std_fd_t *f = lookup_fd(&core->std, le_get32(k->in[0].p));
+        if (!f) return AEE_EBADPARM;
+        le_put32(k->out[0].p, f->pos >= f->size ? 1u : 0u);
+        return AEE_OK;
+    }
+    case 13u: { /* ferror */
+        if (k->in_count < 1u || k->in[0].n < 4u || k->out_count < 1u || k->out[0].n < 4u) return AEE_EBADPARM;
+        le_put32(k->out[0].p, 0u);
+        return AEE_OK;
+    }
+    case 15u: /* fprint */
+        return AEE_OK;
+    case 16u: { /* getenv */
+        if (k->in_count < 2u || !text_valid(&k->in[1]) || k->out_count < 2u || k->out[0].n < 4u) return AEE_EBADPARM;
+        const char *name = (const char *)k->in[1].p;
+        if (strcmp(name, "ADSP_LIBRARY_PATH") != 0 && strcmp(name, "DSP_LIBRARY_PATH") != 0) {
+            return AEE_EFAILED;
+        }
+        size_t n = strlen(core->library_path) + 1u;
+        le_put32(k->out[0].p, (uint32_t)n);
+        if (k->out[1].n > 0u) {
+            size_t room = (n < k->out[1].n) ? n : k->out[1].n;
+            memcpy(k->out[1].p, core->library_path, room - 1u);
+            k->out[1].p[room - 1u] = '\0';
+        }
+        return AEE_OK;
+    }
+    case 22u: { /* fileExists */
+        if (k->in_count < 2u || !text_valid(&k->in[1]) || k->out_count < 1u || k->out[0].n < 1u) return AEE_EBADPARM;
+        char resolved[CDSPRPC_APPS_STD_PATH_CAP];
+        int ok = cdsprpc_apps_std_resolve_path(&core->std, (const char *)k->in[1].p, resolved, sizeof(resolved)) == 0;
+        k->out[0].p[0] = ok ? 1u : 0u;
+        return AEE_OK;
+    }
+    case 31u: { /* fstat */
+        if (k->in_count < 2u || !text_valid(&k->in[1]) || k->out_count < 1u || k->out[0].n < 96u) return AEE_EBADPARM;
+        char resolved[CDSPRPC_APPS_STD_PATH_CAP];
+        if (cdsprpc_apps_std_resolve_path(&core->std, (const char *)k->in[1].p, resolved, sizeof(resolved)) != 0) {
+            ++core->missing;
+            return AEE_EFAILED;
+        }
+        struct stat st;
+        if (stat(resolved, &st) != 0) return AEE_EFAILED;
+        le_put32(k->out[0].p + 24u, 0100444u);
+        le_put32(k->out[0].p + 28u, 1u);
+        le_put64(k->out[0].p + 40u, (uint64_t)st.st_size);
+        return AEE_OK;
+    }
+    default:
+        ++core->unknown;
+        return AEE_EUNSUPPORTED;
+    }
+}
+
+void cdsprpc_listener_core_init(cdsprpc_listener_core_t *core, const char *const *dirs, uint32_t dir_count)
+{
+    if (!core) return;
+    memset(core, 0, sizeof(*core));
+    if (dirs && dir_count) {
+        (void)cdsprpc_apps_std_init(&core->std, dirs, dir_count);
+        snprintf(core->library_path, sizeof(core->library_path), "%s", dirs[0]);
+    }
+}
+
+void cdsprpc_listener_core_destroy(cdsprpc_listener_core_t *core)
+{
+    if (!core) return;
+    cdsprpc_apps_std_destroy(&core->std);
+    memset(core, 0, sizeof(*core));
+}
+
+int32_t cdsprpc_listener_dispatch_blob(cdsprpc_listener_core_t *core,
+                                       uint32_t handle, uint32_t sc,
+                                       const uint8_t *in_blob, uint32_t in_len,
+                                       uint8_t *out_blob, uint32_t out_cap,
+                                       uint32_t *out_len)
+{
+    if (!core || !out_len) return AEE_EBADPARM;
+    *out_len = 0u;
+    listener_call_t k;
+    memset(&k, 0, sizeof(k));
+    k.in_count = (sc >> 16) & 0xffu;
+    k.out_count = (sc >> 8) & 0xffu;
+    k.method = (sc >> 24) & 0x1fu;
+    if (k.in_count > LISTENER_MAX_BUFS || k.out_count > LISTENER_MAX_BUFS || (sc & 0xffu) != 0u) {
+        return AEE_EBADPARM;
+    }
+
+    uint32_t at = 0u;
+    uint32_t written = 0u;
+    for (uint32_t i = 0; i < k.in_count; ++i) {
+        if (at > in_len || in_len - at < 4u) return AEE_EBADPARM;
+        uint32_t n = le_get32(in_blob + at);
+        at += 4u;
+        k.in[i].n = n;
+        k.in[i].p = (uint8_t *)in_blob;
+        if (!n) continue;
+        at = (at + 7u) & ~7u;
+        if (at > in_len || n > in_len - at) return AEE_EBADPARM;
+        k.in[i].p = (uint8_t *)(in_blob + at);
+        at += n;
+    }
+    for (uint32_t i = 0; i < k.out_count; ++i) {
+        if (at > in_len || in_len - at < 4u) return AEE_EBADPARM;
+        uint32_t n = le_get32(in_blob + at);
+        at += 4u;
+        if (written > out_cap || out_cap - written < 4u) return AEE_ENOMEMORY;
+        le_put32(out_blob + written, n);
+        written += 4u;
+        k.out[i].n = n;
+        k.out[i].p = out_blob;
+        if (!n) continue;
+        written = (written + 7u) & ~7u;
+        if (written > out_cap || n > out_cap - written) return AEE_ENOMEMORY;
+        k.out[i].p = out_blob + written;
+        memset(out_blob + written, 0, n);
+        written += n;
+    }
+    if (k.method == LISTENER_EXTENDED_METHOD) {
+        if (!k.in_count || k.in[0].n < 4u) return AEE_EBADPARM;
+        k.method = le_get32(k.in[0].p);
+    }
+
+    ++core->calls;
+    int32_t rc = AEE_EUNSUPPORTED;
+    if (handle == LISTENER_LOCAL_REMOTECTL) {
+        rc = listener_handle_remotectl(core, &k);
+    } else if (handle == LISTENER_LOCAL_STD) {
+        rc = listener_handle_apps_std(core, &k);
+    } else {
+        ++core->unknown;
+    }
+    if (rc == AEE_OK) *out_len = written;
+    return rc;
+}
+
+struct cdsprpc_listener {
+    cdsprpc_session_t *sess;
+    cdsprpc_listener_core_t core;
+    uint8_t *arena;
+    uint32_t arena_bytes;
+    uint32_t arena_map_id;
+    pthread_t thread;
+    int thread_started;
+    volatile int stop_flag;
+};
+
+/* Arena layout (128 KiB): primIn@0 (64B), primOut@64 (64B), outBlob@4096 (60KiB), inBlob@65536 (60KiB). */
+#define LISTENER_ARENA_BYTES  (128u * 1024u)
+#define LISTENER_OFF_PRIM_IN  0u
+#define LISTENER_OFF_PRIM_OUT 64u
+#define LISTENER_OFF_OUT_BLOB 4096u
+#define LISTENER_OFF_IN_BLOB  65536u
+
+static void *listener_thread_main(void *arg)
+{
+    struct cdsprpc_listener *l = (struct cdsprpc_listener *)arg;
+    uint32_t rctx = 0u;
+    int32_t result = AEE_EFAILED;
+    uint32_t out_len = 0u;
+
+    while (!l->stop_flag && l->sess && l->sess->open) {
+        le_put32(l->arena + LISTENER_OFF_PRIM_IN + 0u, rctx);
+        le_put32(l->arena + LISTENER_OFF_PRIM_IN + 4u, (uint32_t)result);
+        le_put32(l->arena + LISTENER_OFF_PRIM_IN + 8u, out_len);
+        le_put32(l->arena + LISTENER_OFF_PRIM_IN + 12u, CDSPRPC_LISTENER_IN_CAP);
+
+        struct Sm8750FastRpcInvokeIn inv;
+        struct Sm8750FastRpcInvokeOut out;
+        memset(&inv, 0, sizeof(inv));
+        memset(&out, 0, sizeof(out));
+        inv.handle = LISTENER_HANDLE_LISTENER;
+        inv.sc = LISTENER_SC(LISTENER_METHOD_NEXT2, 2u, 2u);
+        inv.argCount = 4u;
+        inv.timeoutMs = 30000u;
+        inv.args[0].mapId = l->arena_map_id; inv.args[0].offset = LISTENER_OFF_PRIM_IN;  inv.args[0].length = 16u;                     inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[1].mapId = l->arena_map_id; inv.args[1].offset = LISTENER_OFF_OUT_BLOB; inv.args[1].length = out_len;                 inv.args[1].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[2].mapId = l->arena_map_id; inv.args[2].offset = LISTENER_OFF_PRIM_OUT; inv.args[2].length = 16u;                     inv.args[2].flags = SM8750_FASTRPC_MAP_WRITE;
+        inv.args[3].mapId = l->arena_map_id; inv.args[3].offset = LISTENER_OFF_IN_BLOB;  inv.args[3].length = CDSPRPC_LISTENER_IN_CAP; inv.args[3].flags = SM8750_FASTRPC_MAP_WRITE;
+
+        int rc = cdsprpc_invoke(l->sess, &inv, &out);
+        if (rc != 0 || l->stop_flag) break;
+        out_len = 0u;
+        if (out.dspRet != 0) {
+            if (out.dspRet == AEE_EINTERRUPTED) {
+                rctx = 0u;
+                result = AEE_EFAILED;
+                continue;
+            }
+            break;
+        }
+        rctx = le_get32(l->arena + LISTENER_OFF_PRIM_OUT + 0u);
+        uint32_t handle = le_get32(l->arena + LISTENER_OFF_PRIM_OUT + 4u);
+        uint32_t sc = le_get32(l->arena + LISTENER_OFF_PRIM_OUT + 8u);
+        uint32_t in_len = le_get32(l->arena + LISTENER_OFF_PRIM_OUT + 12u);
+        if (in_len > CDSPRPC_LISTENER_IN_CAP) {
+            result = AEE_EBADPARM;
+            out_len = 0u;
+            continue;
+        }
+        result = cdsprpc_listener_dispatch_blob(&l->core, handle, sc,
+                                                l->arena + LISTENER_OFF_IN_BLOB, in_len,
+                                                l->arena + LISTENER_OFF_OUT_BLOB, CDSPRPC_LISTENER_OUT_CAP,
+                                                &out_len);
+    }
+    return NULL;
+}
+
+int cdsprpc_listener_start(cdsprpc_session_t *sess, const char *const *dirs, uint32_t dir_count,
+                           cdsprpc_listener_t **out_listener)
+{
+    if (!sess || !sess->open || !dirs || !dir_count || !out_listener) return EINVAL;
+    *out_listener = NULL;
+
+    /* 1) remotectl_open("adsp_default_listener") */
+    uint32_t lh = 0u;
+    char err[128];
+    int rc = cdsprpc_remotectl_open(sess, "adsp_default_listener", &lh, err, sizeof(err));
+    if (rc != 0) return rc;
+
+    /* 2) adsp_default_listener_register (method 0, 0 args) */
+    struct Sm8750FastRpcInvokeIn inv;
+    struct Sm8750FastRpcInvokeOut out;
+    memset(&inv, 0, sizeof(inv));
+    memset(&out, 0, sizeof(out));
+    inv.handle = lh;
+    inv.sc = LISTENER_SC(0u, 0u, 0u);
+    inv.argCount = 0u;
+    inv.timeoutMs = 5000u;
+    rc = cdsprpc_invoke(sess, &inv, &out);
+    if (rc != 0 || out.dspRet != 0) {
+        (void)cdsprpc_remotectl_close(sess, lh);
+        return rc ? rc : EIO;
+    }
+
+    /* 3) remotectl_close(lh) */
+    (void)cdsprpc_remotectl_close(sess, lh);
+
+    /* 4) adsp_listener_init2 (handle 3, method 3, 0 args) */
+    memset(&inv, 0, sizeof(inv));
+    memset(&out, 0, sizeof(out));
+    inv.handle = LISTENER_HANDLE_LISTENER;
+    inv.sc = LISTENER_SC(LISTENER_METHOD_INIT2, 0u, 0u);
+    inv.argCount = 0u;
+    inv.timeoutMs = 5000u;
+    rc = cdsprpc_invoke(sess, &inv, &out);
+    if (rc != 0 || out.dspRet != 0) return rc ? rc : EIO;
+
+    struct cdsprpc_listener *l = (struct cdsprpc_listener *)calloc(1u, sizeof(*l));
+    if (!l) return ENOMEM;
+    l->sess = sess;
+    l->arena_bytes = LISTENER_ARENA_BYTES;
+    cdsprpc_listener_core_init(&l->core, dirs, dir_count);
+
+    void *raw = NULL;
+    if (posix_memalign(&raw, 4096u, l->arena_bytes) != 0 || !raw) {
+        cdsprpc_listener_core_destroy(&l->core);
+        free(l);
+        return ENOMEM;
+    }
+    l->arena = (uint8_t *)raw;
+    memset(l->arena, 0, l->arena_bytes);
+
+    struct Sm8750FastRpcMemMapOut map_out;
+    rc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)l->arena, l->arena_bytes,
+                         SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &map_out);
+    if (rc != 0) {
+        free(l->arena);
+        cdsprpc_listener_core_destroy(&l->core);
+        free(l);
+        return rc;
+    }
+    l->arena_map_id = map_out.mapId;
+
+    if (pthread_create(&l->thread, NULL, listener_thread_main, l) != 0) {
+        (void)cdsprpc_mem_unmap(sess, l->arena_map_id);
+        free(l->arena);
+        cdsprpc_listener_core_destroy(&l->core);
+        free(l);
+        return EAGAIN;
+    }
+    l->thread_started = 1;
+    *out_listener = l;
+    return 0;
+}
+
+void cdsprpc_listener_stop(cdsprpc_listener_t *listener)
+{
+    if (!listener) return;
+    listener->stop_flag = 1;
+    if (listener->thread_started) {
+        (void)pthread_join(listener->thread, NULL);
+        listener->thread_started = 0;
+    }
+    if (listener->sess && listener->sess->open && listener->arena_map_id) {
+        (void)cdsprpc_mem_unmap(listener->sess, listener->arena_map_id);
+    }
+    free(listener->arena);
+    cdsprpc_listener_core_destroy(&listener->core);
+    free(listener);
+}
+
+void cdsprpc_listener_stats(const cdsprpc_listener_t *listener,
+                            uint64_t *calls, uint64_t *opens, uint64_t *reads, uint64_t *bytes_read)
+{
+    if (!listener) return;
+    if (calls) *calls = listener->core.calls;
+    if (opens) *opens = listener->core.opens;
+    if (reads) *reads = listener->core.reads;
+    if (bytes_read) *bytes_read = listener->core.bytes_read;
 }

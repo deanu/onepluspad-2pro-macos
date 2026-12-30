@@ -111,6 +111,41 @@ int cdsprpc_apps_std_fseek(cdsprpc_apps_std_t *svc, uint32_t fd, int64_t offset,
 int cdsprpc_apps_std_fread(cdsprpc_apps_std_t *svc, uint32_t fd, void *buf, size_t len, size_t *out_read);
 int cdsprpc_apps_std_fclose(cdsprpc_apps_std_t *svc, uint32_t fd);
 
+/* Forward remotectl_open / remotectl_close helpers (handle 0). */
+int cdsprpc_remotectl_open(cdsprpc_session_t *sess, const char *uri,
+                           uint32_t *out_handle, char *err_buf, size_t err_cap);
+int cdsprpc_remotectl_close(cdsprpc_session_t *sess, uint32_t handle);
+
+/* Reverse RPC (adsp_default_listener + adsp_listener_next2 + apps_std) service. */
+#define CDSPRPC_LISTENER_IN_CAP  (60u * 1024u)
+#define CDSPRPC_LISTENER_OUT_CAP (60u * 1024u)
+
+typedef struct {
+    cdsprpc_apps_std_t std;
+    char library_path[CDSPRPC_APPS_STD_PATH_CAP];
+    uint64_t calls;
+    uint64_t opens;
+    uint64_t reads;
+    uint64_t bytes_read;
+    uint64_t missing;
+    uint64_t unknown;
+} cdsprpc_listener_core_t;
+
+void cdsprpc_listener_core_init(cdsprpc_listener_core_t *core, const char *const *dirs, uint32_t dir_count);
+void cdsprpc_listener_core_destroy(cdsprpc_listener_core_t *core);
+int32_t cdsprpc_listener_dispatch_blob(cdsprpc_listener_core_t *core,
+                                       uint32_t handle, uint32_t sc,
+                                       const uint8_t *in_blob, uint32_t in_len,
+                                       uint8_t *out_blob, uint32_t out_cap,
+                                       uint32_t *out_len);
+
+typedef struct cdsprpc_listener cdsprpc_listener_t;
+int cdsprpc_listener_start(cdsprpc_session_t *sess, const char *const *dirs, uint32_t dir_count,
+                           cdsprpc_listener_t **out_listener);
+void cdsprpc_listener_stop(cdsprpc_listener_t *listener);
+void cdsprpc_listener_stats(const cdsprpc_listener_t *listener,
+                            uint64_t *calls, uint64_t *opens, uint64_t *reads, uint64_t *bytes_read);
+
 #ifdef __cplusplus
 }
 #endif

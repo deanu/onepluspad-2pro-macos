@@ -502,9 +502,234 @@ static int run_probe_invoke(cdsprpc_session_t *sess)
     return 0;
 }
 
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+}
+
+static void print_latency_stats(const char *label, const uint64_t *samples, uint32_t count)
+{
+    if (!count) return;
+    uint64_t cold = samples[0];
+    if (count == 1u) {
+        printf("PASS: %s 1 iter exact match (cold=%" PRIu64 " us)\n", label, cold);
+        return;
+    }
+    uint32_t steady = count - 1u;
+    uint64_t *sorted = (uint64_t *)malloc((size_t)steady * sizeof(uint64_t));
+    if (!sorted) return;
+    memcpy(sorted, samples + 1u, (size_t)steady * sizeof(uint64_t));
+    qsort(sorted, steady, sizeof(uint64_t), cmp_u64);
+    uint64_t min_us = sorted[0];
+    uint64_t p50_us = sorted[steady / 2u];
+    uint64_t p95_us = sorted[(steady * 95u) / 100u];
+    uint64_t max_us = sorted[steady - 1u];
+    free(sorted);
+    printf("PASS: %s %u iters exact match (cold=%" PRIu64 " us, steady min=%" PRIu64 " p50=%" PRIu64 " p95=%" PRIu64 " max=%" PRIu64 " us)\n",
+           label, count, cold, min_us, p50_us, p95_us, max_us);
+}
+
+static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const char *skel_uri,
+                         uint32_t iters, cdsprpc_listener_t **out_listener)
+{
+    cdsprpc_listener_t *listener = NULL;
+    const char *dirs[1] = { skel_dir };
+    uint64_t t_start = now_us();
+    int rc = cdsprpc_listener_start(sess, dirs, 1u, &listener);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: cdsprpc_listener_start(%s) rc=%d\n", skel_dir, rc);
+        return 1;
+    }
+    *out_listener = listener;
+    printf("PASS: adsp_default_listener started dir=%s (elapsed=%" PRIu64 " us)\n",
+           skel_dir, now_us() - t_start);
+
+    uint32_t calc_handle = 0u;
+    char errbuf[256];
+    memset(errbuf, 0, sizeof(errbuf));
+    uint64_t t_open = now_us();
+    rc = cdsprpc_remotectl_open(sess, skel_uri, &calc_handle, errbuf, sizeof(errbuf));
+    uint64_t dt_open = now_us() - t_open;
+    uint64_t l_calls = 0, l_opens = 0, l_reads = 0, l_bytes = 0;
+    cdsprpc_listener_stats(listener, &l_calls, &l_opens, &l_reads, &l_bytes);
+    if (rc != 0 || calc_handle == 0u) {
+        fprintf(stderr, "FAIL: remotectl_open(%s) rc=%d handle=%#x err='%s' (calls=%" PRIu64 " opens=%" PRIu64 " reads=%" PRIu64 " bytes=%" PRIu64 ")\n",
+                skel_uri, rc, calc_handle, errbuf, l_calls, l_opens, l_reads, l_bytes);
+        return 1;
+    }
+    printf("PASS: remotectl_open handle=%#x uri=%s (elapsed=%" PRIu64 " us, apps_std calls=%" PRIu64 " opens=%" PRIu64 " reads=%" PRIu64 " bytes=%" PRIu64 ")\n",
+           calc_handle, skel_uri, dt_open, l_calls, l_opens, l_reads, l_bytes);
+
+    /* 4 KiB page-aligned (128B HVX-aligned) DMA buffers for 128 x int32 (512 bytes). */
+    enum { kElems = 128u, kVecBytes = kElems * 4u };
+    void *raw_a = NULL, *raw_b = NULL, *raw_c = NULL, *raw_meta = NULL;
+    if (posix_memalign(&raw_a, 4096u, 4096u) != 0 ||
+        posix_memalign(&raw_b, 4096u, 4096u) != 0 ||
+        posix_memalign(&raw_c, 4096u, 4096u) != 0 ||
+        posix_memalign(&raw_meta, 4096u, 4096u) != 0) {
+        free(raw_a); free(raw_b); free(raw_c); free(raw_meta);
+        (void)cdsprpc_remotectl_close(sess, calc_handle);
+        return 1;
+    }
+    int32_t *va = (int32_t *)raw_a;
+    int32_t *vb = (int32_t *)raw_b;
+    int32_t *vc = (int32_t *)raw_c;
+    int64_t *vsum = (int64_t *)raw_meta;
+    uint32_t *vhvx_flag = (uint32_t *)((uint8_t *)raw_meta + 64u);
+    memset(raw_a, 0, 4096u); memset(raw_b, 0, 4096u);
+    memset(raw_c, 0, 4096u); memset(raw_meta, 0, 4096u);
+
+    struct Sm8750FastRpcMemMapOut ma, mb, mc, mm;
+    if (cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)raw_a, 4096u, SM8750_FASTRPC_MAP_READ, &ma) != 0 ||
+        cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)raw_b, 4096u, SM8750_FASTRPC_MAP_READ, &mb) != 0 ||
+        cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)raw_c, 4096u, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &mc) != 0 ||
+        cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)raw_meta, 4096u, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &mm) != 0) {
+        fprintf(stderr, "FAIL: live-calc MEM_MAP failed\n");
+        free(raw_a); free(raw_b); free(raw_c); free(raw_meta);
+        (void)cdsprpc_remotectl_close(sess, calc_handle);
+        return 1;
+    }
+
+    uint64_t *lat_sum = (uint64_t *)calloc(iters ? iters : 1u, sizeof(uint64_t));
+    uint64_t *lat_add = (uint64_t *)calloc(iters ? iters : 1u, sizeof(uint64_t));
+    uint64_t *lat_dot = (uint64_t *)calloc(iters ? iters : 1u, sizeof(uint64_t));
+    uint64_t *lat_hvx = (uint64_t *)calloc(iters ? iters : 1u, sizeof(uint64_t));
+    uint32_t hvx_hits = 0u;
+    int fail = 0;
+
+    for (uint32_t iter = 0; iter < iters && !fail; ++iter) {
+        int64_t exp_sum = 0;
+        int64_t exp_dot = 0;
+        for (uint32_t i = 0; i < kElems; ++i) {
+            va[i] = (int32_t)(iter * 13u + i * 7u - 500u);
+            vb[i] = (int32_t)(iter * 5u - i * 3u + 111u);
+            vc[i] = 0;
+            exp_sum += (int64_t)va[i];
+            exp_dot += (int64_t)va[i] * (int64_t)vb[i];
+        }
+        *vsum = 0;
+
+        /* 1) calculator_sum (method 0: 1 in, 1 out) */
+        struct Sm8750FastRpcInvokeIn inv;
+        struct Sm8750FastRpcInvokeOut out;
+        memset(&inv, 0, sizeof(inv));
+        inv.handle = calc_handle;
+        inv.sc = (0u << 24) | (1u << 16) | (1u << 8);
+        inv.argCount = 2u;
+        inv.timeoutMs = 2000u;
+        inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[1].mapId = mm.mapId; inv.args[1].length = 8u;        inv.args[1].flags = SM8750_FASTRPC_MAP_WRITE;
+        uint64_t t0 = now_us();
+        rc = cdsprpc_invoke(sess, &inv, &out);
+        lat_sum[iter] = now_us() - t0;
+        if (rc != 0 || out.dspRet != 0 || *vsum != exp_sum) {
+            fprintf(stderr, "FAIL: live calculator_sum iter=%u rc=%d dsp=%d got=%" PRId64 " exp=%" PRId64 "\n",
+                    iter, rc, out.dspRet, *vsum, exp_sum);
+            fail = 1;
+            break;
+        }
+
+        /* 2) vec_add_i32 (method 1: 2 in, 1 out) */
+        memset(&inv, 0, sizeof(inv));
+        inv.handle = calc_handle;
+        inv.sc = (1u << 24) | (2u << 16) | (1u << 8);
+        inv.argCount = 3u;
+        inv.timeoutMs = 2000u;
+        inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[1].mapId = mb.mapId; inv.args[1].length = kVecBytes; inv.args[1].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[2].mapId = mc.mapId; inv.args[2].length = kVecBytes; inv.args[2].flags = SM8750_FASTRPC_MAP_WRITE;
+        t0 = now_us();
+        rc = cdsprpc_invoke(sess, &inv, &out);
+        lat_add[iter] = now_us() - t0;
+        if (rc != 0 || out.dspRet != 0) {
+            fprintf(stderr, "FAIL: live vec_add iter=%u rc=%d dsp=%d\n", iter, rc, out.dspRet);
+            fail = 1;
+            break;
+        }
+        for (uint32_t i = 0; i < kElems; ++i) {
+            if (vc[i] != va[i] + vb[i]) {
+                fprintf(stderr, "FAIL: live vec_add mismatch iter=%u idx=%u got=%d exp=%d\n",
+                        iter, i, vc[i], va[i] + vb[i]);
+                fail = 1;
+                break;
+            }
+        }
+        if (fail) break;
+
+        /* 3) dot_i32 (method 2: 2 in, 1 out) */
+        *vsum = 0;
+        memset(&inv, 0, sizeof(inv));
+        inv.handle = calc_handle;
+        inv.sc = (2u << 24) | (2u << 16) | (1u << 8);
+        inv.argCount = 3u;
+        inv.timeoutMs = 2000u;
+        inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[1].mapId = mb.mapId; inv.args[1].length = kVecBytes; inv.args[1].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[2].mapId = mm.mapId; inv.args[2].length = 8u;        inv.args[2].flags = SM8750_FASTRPC_MAP_WRITE;
+        t0 = now_us();
+        rc = cdsprpc_invoke(sess, &inv, &out);
+        lat_dot[iter] = now_us() - t0;
+        if (rc != 0 || out.dspRet != 0 || *vsum != exp_dot) {
+            fprintf(stderr, "FAIL: live dot_i32 iter=%u rc=%d dsp=%d got=%" PRId64 " exp=%" PRId64 "\n",
+                    iter, rc, out.dspRet, *vsum, exp_dot);
+            fail = 1;
+            break;
+        }
+
+        /* 4) hvx_vec_add_i32 (method 3: 2 in, 2 out) */
+        memset(vc, 0, kVecBytes);
+        *vhvx_flag = 0u;
+        memset(&inv, 0, sizeof(inv));
+        inv.handle = calc_handle;
+        inv.sc = (3u << 24) | (2u << 16) | (2u << 8);
+        inv.argCount = 4u;
+        inv.timeoutMs = 2000u;
+        inv.args[0].mapId = ma.mapId; inv.args[0].length = kVecBytes; inv.args[0].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[1].mapId = mb.mapId; inv.args[1].length = kVecBytes; inv.args[1].flags = SM8750_FASTRPC_MAP_READ;
+        inv.args[2].mapId = mc.mapId; inv.args[2].length = kVecBytes; inv.args[2].flags = SM8750_FASTRPC_MAP_WRITE;
+        inv.args[3].mapId = mm.mapId; inv.args[3].offset = 64u; inv.args[3].length = 4u; inv.args[3].flags = SM8750_FASTRPC_MAP_WRITE;
+        t0 = now_us();
+        rc = cdsprpc_invoke(sess, &inv, &out);
+        lat_hvx[iter] = now_us() - t0;
+        if (rc != 0 || out.dspRet != 0) {
+            fprintf(stderr, "FAIL: live hvx_add iter=%u rc=%d dsp=%d\n", iter, rc, out.dspRet);
+            fail = 1;
+            break;
+        }
+        for (uint32_t i = 0; i < kElems; ++i) {
+            if (vc[i] != va[i] + vb[i]) {
+                fprintf(stderr, "FAIL: live hvx_add mismatch iter=%u idx=%u got=%d exp=%d\n",
+                        iter, i, vc[i], va[i] + vb[i]);
+                fail = 1;
+                break;
+            }
+        }
+        if (*vhvx_flag) ++hvx_hits;
+    }
+
+    if (!fail) {
+        print_latency_stats("v79 calculator_sum", lat_sum, iters);
+        print_latency_stats("v79 vec_add_i32", lat_add, iters);
+        print_latency_stats("v79 dot_i32", lat_dot, iters);
+        print_latency_stats("v79 hvx_vec_add_i32", lat_hvx, iters);
+        printf("INFO: HVX 128B hardware lock hits = %u / %u\n", hvx_hits, iters);
+    }
+
+    free(lat_sum); free(lat_add); free(lat_dot); free(lat_hvx);
+    (void)cdsprpc_mem_unmap(sess, mm.mapId);
+    (void)cdsprpc_mem_unmap(sess, mc.mapId);
+    (void)cdsprpc_mem_unmap(sess, mb.mapId);
+    (void)cdsprpc_mem_unmap(sess, ma.mapId);
+    free(raw_meta); free(raw_c); free(raw_b); free(raw_a);
+    (void)cdsprpc_remotectl_close(sess, calc_handle);
+    return fail;
+}
+
 static void usage(const char *prog)
 {
-    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--probe-invoke] [--map-iters N] [--calc-iters N]\n", prog);
+    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--probe-invoke] [--skel-dir DIR] [--skel-uri URI] [--live-calc N] [--map-iters N] [--calc-iters N]\n", prog);
 }
 
 static int parse_u32(const char *s, uint32_t *out)
@@ -520,10 +745,13 @@ static int parse_u32(const char *s, uint32_t *out)
 int main(int argc, char **argv)
 {
     int use_mock = 0;
-    int do_info = 0, do_attach = 0, do_unsigned = 0, do_probe_invoke = 0, do_map = 0, do_calc = 0;
+    int do_info = 0, do_attach = 0, do_unsigned = 0, do_probe_invoke = 0, do_map = 0, do_calc = 0, do_live_calc = 0;
     const char *shell_path = NULL;
+    const char *skel_dir = "/var/tmp/npu-shell";
+    const char *skel_uri = "file:///liberhai_calc_skel.so?erhai_calc_skel_handle_invoke&_modver=1.0";
     uint32_t map_iters = 10000u;
     uint32_t calc_iters = 1000u;
+    uint32_t live_calc_iters = 1000u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--mock") == 0) {
@@ -541,6 +769,16 @@ int main(int argc, char **argv)
             do_unsigned = 1;
         } else if (strcmp(argv[i], "--probe-invoke") == 0) {
             do_probe_invoke = 1;
+        } else if (strcmp(argv[i], "--skel-dir") == 0 && i + 1 < argc) {
+            skel_dir = argv[++i];
+        } else if (strcmp(argv[i], "--skel-uri") == 0 && i + 1 < argc) {
+            skel_uri = argv[++i];
+        } else if (strcmp(argv[i], "--live-calc") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &live_calc_iters) != 0) {
+                fprintf(stderr, "Invalid --live-calc value\n");
+                return 2;
+            }
+            do_live_calc = 1;
         } else if (strcmp(argv[i], "--map-iters") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &map_iters) != 0) {
                 fprintf(stderr, "Invalid --map-iters value\n");
@@ -563,7 +801,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!do_info && !do_attach && !do_unsigned && !do_map && !do_calc) {
+    if (!do_info && !do_attach && !do_unsigned && !do_map && !do_calc && !do_live_calc) {
         do_info = do_unsigned = do_map = do_calc = 1;
     }
 
@@ -593,18 +831,24 @@ int main(int argc, char **argv)
     int failed = 0;
     uint32_t shell_map_id = 0u;
     uint8_t *shell_alloc = NULL;
+    cdsprpc_listener_t *listener = NULL;
     if (do_info) failed |= run_info(&sess);
     if (!failed && do_attach) failed |= run_init_attach(&sess);
-    if (!failed && (do_unsigned || do_calc)) {
+    if (!failed && (do_unsigned || do_calc || do_live_calc)) {
         failed |= run_unsigned_attach(&sess, shell_path, &shell_map_id, &shell_alloc);
     }
     if (!failed && do_probe_invoke) failed |= run_probe_invoke(&sess);
+    if (!failed && do_live_calc) {
+        failed |= run_live_calc(&sess, skel_dir, skel_uri, live_calc_iters, &listener);
+    }
     if (!failed && do_map) failed |= run_map_stress(&sess, map_iters);
     if (!failed && do_calc) failed |= run_calc_and_hvx(&sess, calc_iters);
 
     if (shell_map_id) (void)cdsprpc_mem_unmap(&sess, shell_map_id);
     free(shell_alloc);
+    /* Close session first so INIT_RELEASE wakes any blocked adsp_listener_next2 thread. */
     cdsprpc_close(&sess);
+    if (listener) cdsprpc_listener_stop(listener);
 
     if (use_mock && !failed && (mock.active_maps != 0u || mock.mapped_bytes != 0u)) {
         fprintf(stderr, "FAIL: leaked %u active mock maps (%" PRIu64 " bytes)\n",

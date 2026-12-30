@@ -166,7 +166,9 @@ int main(void)
 
     /* 3. Userspace dspqueue backpressure, cancel, duplicate-dedup & disconnect checks */
     extern void test_dspqueue_userspace(void);
+    extern void test_listener_dispatch(void);
     test_dspqueue_userspace();
+    test_listener_dispatch();
     return 0;
 }
 
@@ -291,4 +293,105 @@ void test_dspqueue_userspace(void)
 
     cdsprpc_dspqueue_destroy(&q);
     cdsprpc_close(&sess);
+}
+
+static uint32_t pack_in_buf(uint8_t *dst, uint32_t at, const void *src, uint32_t len)
+{
+    dst[at + 0] = (uint8_t)(len & 0xffu);
+    dst[at + 1] = (uint8_t)((len >> 8) & 0xffu);
+    dst[at + 2] = (uint8_t)((len >> 16) & 0xffu);
+    dst[at + 3] = (uint8_t)((len >> 24) & 0xffu);
+    at += 4u;
+    if (!len) return at;
+    at = (at + 7u) & ~7u;
+    memcpy(dst + at, src, len);
+    return at + len;
+}
+
+static uint32_t pack_out_len(uint8_t *dst, uint32_t at, uint32_t len)
+{
+    dst[at + 0] = (uint8_t)(len & 0xffu);
+    dst[at + 1] = (uint8_t)((len >> 8) & 0xffu);
+    dst[at + 2] = (uint8_t)((len >> 16) & 0xffu);
+    dst[at + 3] = (uint8_t)((len >> 24) & 0xffu);
+    return at + 4u;
+}
+
+void test_listener_dispatch(void)
+{
+    char dir_tmpl[] = "/tmp/cdsprpc-listener-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/liberhai_calc_skel.so", dir);
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    const char body[] = "ELF_V79_CALC_SKEL";
+    assert(fwrite(body, 1u, sizeof(body) - 1u, fp) == sizeof(body) - 1u);
+    fclose(fp);
+
+    const char *dirs[1] = { dir };
+    cdsprpc_listener_core_t core;
+    cdsprpc_listener_core_init(&core, dirs, 1u);
+
+    uint8_t inb[512], outb[512];
+    uint32_t out_len = 0u;
+
+    /* 1) remotectl_open("apps_std") -> handle 1 */
+    memset(inb, 0, sizeof(inb));
+    uint32_t at = 0u;
+    uint32_t hdr[2] = { 9u, 64u };
+    at = pack_in_buf(inb, at, hdr, 8u);
+    at = pack_in_buf(inb, at, "apps_std", 9u);
+    at = pack_out_len(inb, at, 8u);
+    at = pack_out_len(inb, at, 64u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 0u, (0u << 24) | (2u << 16) | (2u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) == 0);
+    assert(out_len > 8u && outb[8] == 1u);
+
+    /* 2) apps_std fopen_with_env (method 19, 5 in, 1 out) */
+    memset(inb, 0, sizeof(inb));
+    at = 0u;
+    uint32_t dummy = 0u;
+    at = pack_in_buf(inb, at, &dummy, 4u);
+    at = pack_in_buf(inb, at, "ADSP_LIBRARY_PATH", 18u);
+    at = pack_in_buf(inb, at, ";", 2u);
+    at = pack_in_buf(inb, at, "liberhai_calc_skel.so", 22u);
+    at = pack_in_buf(inb, at, "r", 2u);
+    at = pack_out_len(inb, at, 4u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 1u, (19u << 24) | (5u << 16) | (1u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) == 0);
+    uint32_t fd = (uint32_t)outb[8];
+    assert(fd == 1u && core.opens == 1u);
+
+    /* 3) apps_std fread (method 4, 1 in, 2 out) */
+    memset(inb, 0, sizeof(inb));
+    at = 0u;
+    uint32_t rreq[2] = { fd, 17u };
+    at = pack_in_buf(inb, at, rreq, 8u);
+    at = pack_out_len(inb, at, 8u);
+    at = pack_out_len(inb, at, 32u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 1u, (4u << 24) | (1u << 16) | (2u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) == 0);
+    assert(core.reads == 1u && core.bytes_read == 17u);
+
+    /* 4) apps_std fclose (method 3, 1 in, 0 out) */
+    memset(inb, 0, sizeof(inb));
+    at = pack_in_buf(inb, 0u, &fd, 4u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 1u, (3u << 24) | (1u << 16) | (0u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) == 0);
+
+    /* 5) Reject write mode "w" */
+    memset(inb, 0, sizeof(inb));
+    at = 0u;
+    at = pack_in_buf(inb, at, &dummy, 4u);
+    at = pack_in_buf(inb, at, "liberhai_calc_skel.so", 22u);
+    at = pack_in_buf(inb, at, "w", 2u);
+    at = pack_out_len(inb, at, 4u);
+    assert(cdsprpc_listener_dispatch_blob(&core, 1u, (0u << 24) | (3u << 16) | (1u << 8),
+                                          inb, at, outb, sizeof(outb), &out_len) != 0);
+
+    cdsprpc_listener_core_destroy(&core);
+    unlink(path);
+    rmdir(dir);
 }
