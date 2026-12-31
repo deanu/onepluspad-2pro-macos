@@ -58,8 +58,23 @@ def main():
                ('libcdsprpc.c', 'erhai-npu-llm.c'), sdk, cc, ld, signer)
     build_tool(work, out_dir, 'erhai-npu-n3-verify', 'org.erhai.npu-n3-verify',
                ('libcdsprpc.c', 'erhai-npu-n3-verify.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npud', 'org.erhai.npud',
+               ('libcdsprpc.c', 'erhai_mil_graph.c', 'erhai-npud.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',))
+    build_tool(work, out_dir, 'erhai-npu-ctl', 'org.erhai.npu-ctl',
+               ('erhai-npu-ctl.c',), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',))
+    build_tool(work, out_dir, 'erhai-npu-mil-bench', 'org.erhai.npu-mil-bench',
+               ('erhai_mil_graph.c', 'erhai-npu-mil-bench.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',))
     build_tool(work, out_dir, 'erhai-npu-hmx-probe', 'org.erhai.npu-hmx-probe',
                ('libcdsprpc.c', 'erhai-npu-hmx-probe.c'), sdk, cc, ld, signer)
+    build_tool(work, out_dir, 'erhai-npu-ane-verify', 'org.erhai.npu-ane-verify',
+               ('erhai_mil_graph.c', 'erhai-npu-ane-verify.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',), extra_libs=('-lobjc',))
+    build_tool(work, out_dir, 'erhai-npu-foundation-verify', 'org.erhai.npu-foundation-verify',
+               ('libcdsprpc.c', 'erhai_mil_graph.c', 'erhai-npu-foundation-verify.c'), sdk, cc, ld, signer,
+               extra_frameworks=('IOSurface',), extra_libs=('-lobjc',))
 
 
 if __name__ == '__main__':

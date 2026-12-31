@@ -12,6 +12,7 @@
 extern "C" bool sm8750_cdsp_power(bool on);
 extern "C" void sm8750_adsp_wake_drain(void);
 extern "C" void erhai_fastrpc_publish(IOService *provider);
+extern "C" void erhai_virtual_ane_publish(IOService *provider);
 
 namespace {
 constexpr char property[]="ErhaiChargerServiceState";
@@ -85,6 +86,10 @@ public:
             else {
                 if (sm8750power::join(this) != kIOReturnSuccess) IOLog("CDSP blocked: PM join failed\n");
                 erhai_fastrpc_publish(this);
+                unsigned aneReq = 1;
+                PE_parse_boot_argn("sm8750-ane", &aneReq, sizeof aneReq);
+                if (aneReq != 0) erhai_virtual_ane_publish(this);
+                else IOLog("ErhaiVirtualAne: disabled by boot-arg sm8750-ane=0\n");
             }
         }
         sm8750_adsp_start();
