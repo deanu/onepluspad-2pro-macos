@@ -11,6 +11,7 @@
 #include <Sm8750PowerContract.h>
 extern "C" bool sm8750_cdsp_power(bool on);
 extern "C" void sm8750_adsp_wake_drain(void);
+extern "C" void erhai_fastrpc_publish(IOService *provider);
 
 namespace {
 constexpr char property[]="ErhaiChargerServiceState";
@@ -83,6 +84,7 @@ public:
             if (!ERHAI_CDSP_VERIFIED) IOLog("CDSP blocked: unverified board and firmware\n");
             else {
                 if (sm8750power::join(this) != kIOReturnSuccess) IOLog("CDSP blocked: PM join failed\n");
+                erhai_fastrpc_publish(this);
             }
         }
         sm8750_adsp_start();
