@@ -1377,6 +1377,39 @@ static int npud_graph_run_llm_gemv(void *vctx, const erhai_llm_gemv_cfg_t *cfg,
     return rc;
 }
 
+static int npud_graph_run_llm_lora_gemv(void *vctx, const erhai_llm_lora_gemv_cfg_t *cfg,
+                                        uint32_t w_off, uint32_t w_len,
+                                        const erhai_mil_tensor_view_t *x_t,
+                                        const erhai_mil_tensor_view_t *lora_t,
+                                        const erhai_mil_tensor_view_t *y_t,
+                                        uint64_t *out_dsp_us) {
+    npud_graph_ctx_t *gctx = (npud_graph_ctx_t *)vctx;
+    npud_daemon_t *d = gctx->daemon;
+    npud_graph_slot_t *s = gctx->slot;
+    if (!d->llm_loaded || !x_t->backend_dma || !lora_t || !lora_t->backend_dma || !y_t->backend_dma) {
+        return ENODEV;
+    }
+    memcpy(s->llm_cfg.buf, cfg, sizeof(*cfg));
+    npud_dma_t w_view = s->weights;
+    w_view.offset = w_off;
+    w_view.len = w_len;
+    npud_dma_t x_view = *(const npud_dma_t *)x_t->backend_dma;
+    x_view.len = x_t->len;
+    npud_dma_t lora_view = *(const npud_dma_t *)lora_t->backend_dma;
+    lora_view.len = lora_t->len;
+    npud_dma_t y_view = *(const npud_dma_t *)y_t->backend_dma;
+    y_view.len = y_t->len;
+
+    npud_dma_t ins[4] = { s->llm_cfg, w_view, x_view, lora_view };
+    npud_dma_t outs[2] = { y_view, s->llm_stats };
+    int rc = npud_invoke_llm_locked(d, ERHAI_LLM_METHOD_LORA_GEMV, ins, 4u, outs, 2u);
+    if (rc == 0 && out_dsp_us) {
+        const erhai_llm_gemv_stats_t *ls = (const erhai_llm_gemv_stats_t *)s->llm_stats.buf;
+        *out_dsp_us = (uint64_t)((double)ls->dsp_ticks / 19.2);
+    }
+    return rc;
+}
+
 static int npud_handle_graph_compile(npud_client_t *c, uint32_t req_id,
                                      const uint8_t *payload, uint32_t payload_len) {
     npud_daemon_t *d = c->daemon;
@@ -1720,6 +1753,7 @@ static int npud_handle_graph_eval_iosurface(npud_client_t *c, uint32_t req_id,
             backend.ctx = &gctx;
             backend.run_ml_op = npud_graph_run_ml_op;
             backend.run_llm_gemv = npud_graph_run_llm_gemv;
+            backend.run_llm_lora_gemv = npud_graph_run_llm_lora_gemv;
             rc = erhai_mil_eval(slot->graph, &edesc, &backend, &resp.stats);
         }
 
@@ -2193,6 +2227,7 @@ static void npud_ane_handle_eval(npud_daemon_t *d, const ErhaiAneBrokerJobOut *j
                 backend.ctx = &gctx;
                 backend.run_ml_op = npud_graph_run_ml_op;
                 backend.run_llm_gemv = npud_graph_run_llm_gemv;
+                backend.run_llm_lora_gemv = npud_graph_run_llm_lora_gemv;
                 rc = erhai_mil_eval(slot->graph, &edesc, &backend, &estats);
                 if (rc == 0) {
                     comp->result.eval.cdsp_nodes_run = estats.cdsp_nodes_run;

@@ -198,6 +198,12 @@ typedef struct {
                         const erhai_mil_tensor_view_t *x_t,
                         const erhai_mil_tensor_view_t *y_t,
                         uint64_t *out_dsp_us);
+    int (*run_llm_lora_gemv)(void *ctx, const erhai_llm_lora_gemv_cfg_t *cfg,
+                             uint32_t w_off, uint32_t w_len,
+                             const erhai_mil_tensor_view_t *x_t,
+                             const erhai_mil_tensor_view_t *lora_t,
+                             const erhai_mil_tensor_view_t *y_t,
+                             uint64_t *out_dsp_us);
 } erhai_mil_backend_t;
 
 /* Standard C API evaluation descriptor (N6-3 Virtual ANE ready) */

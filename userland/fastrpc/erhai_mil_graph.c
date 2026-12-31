@@ -154,6 +154,8 @@ static uint32_t mil_parse_quant_name(const char *s) {
     if (strcmp(s, "q4_0") == 0 || strcmp(s, "Q4_0") == 0) return ERHAI_QUANT_Q4_0;
     if (strcmp(s, "q8_0") == 0 || strcmp(s, "Q8_0") == 0) return ERHAI_QUANT_Q8_0;
     if (strcmp(s, "q4_128") == 0 || strcmp(s, "Q4_128") == 0) return ERHAI_QUANT_Q4_128;
+    if (strcmp(s, "lut2") == 0 || strcmp(s, "LUT2") == 0) return ERHAI_QUANT_LUT2;
+    if (strcmp(s, "lut4") == 0 || strcmp(s, "LUT4") == 0) return ERHAI_QUANT_LUT4;
     if (strcmp(s, "i8") == 0 || strcmp(s, "int8") == 0) return ERHAI_QUANT_I8;
     return ERHAI_QUANT_F32;
 }
@@ -1017,8 +1019,13 @@ static int mil_validate_and_partition(erhai_mil_graph_t *g, erhai_mil_compile_re
                 }
                 if (n->M == 1u && n->N >= 4u && n->K >= 32u && (n->K % 32u) == 0u &&
                     (n->quant_type == ERHAI_QUANT_Q4_0 || n->quant_type == ERHAI_QUANT_Q8_0 ||
-                     n->quant_type == ERHAI_QUANT_Q4_128)) {
-                    if (n->quant_type != ERHAI_QUANT_Q4_128 || (n->K % 128u) == 0u) {
+                     n->quant_type == ERHAI_QUANT_Q4_128 || n->quant_type == ERHAI_QUANT_LUT2 ||
+                     n->quant_type == ERHAI_QUANT_LUT4)) {
+                    int k_ok = 1;
+                    if (n->quant_type == ERHAI_QUANT_Q4_128 && (n->K % 128u) != 0u) k_ok = 0;
+                    if (n->quant_type == ERHAI_QUANT_LUT2 && (n->K % ERHAI_QK_LUT2) != 0u) k_ok = 0;
+                    if (n->quant_type == ERHAI_QUANT_LUT4 && (n->K % ERHAI_QK_LUT4) != 0u) k_ok = 0;
+                    if (k_ok) {
                         n->target = ERHAI_MIL_TARGET_CDSP_LLM;
                     }
                 }
@@ -1197,26 +1204,83 @@ static int mil_exec_node_cpu(const erhai_mil_graph_t *g, const mil_node_t *n,
         uint8_t *tmp_planar = NULL;
         const uint8_t *w_use = wp;
         if (n->weight_layout == ERHAI_LAYOUT_V128_4ROW && erhai_llm_can_v128_4row(n->N, n->K) &&
-            (n->quant_type == ERHAI_QUANT_Q4_0 || n->quant_type == ERHAI_QUANT_Q8_0)) {
+            (n->quant_type == ERHAI_QUANT_Q4_0 || n->quant_type == ERHAI_QUANT_Q8_0 ||
+             n->quant_type == ERHAI_QUANT_LUT2 || n->quant_type == ERHAI_QUANT_LUT4)) {
             size_t pbytes = erhai_llm_matrix_bytes(n->N, n->K, n->quant_type, ERHAI_LAYOUT_PLANAR);
             tmp_planar = (uint8_t *)malloc(pbytes);
             if (!tmp_planar) return ENOMEM;
             if (n->quant_type == ERHAI_QUANT_Q4_0) {
                 mil_unpack_v128_q4_0_to_planar(wp, tmp_planar, n->N, n->K);
-            } else {
+            } else if (n->quant_type == ERHAI_QUANT_Q8_0) {
                 mil_unpack_v128_q8_0_to_planar(wp, tmp_planar, n->N, n->K);
+            } else if (n->quant_type == ERHAI_QUANT_LUT2) {
+                uint32_t ng = n->K / ERHAI_QK_LUT2;
+                size_t ib = (size_t)ng * 128u;
+                size_t rb = ib + (size_t)ng * 8u;
+                const uint8_t *in = wp;
+                for (uint32_t r = 0; r < n->N; r += 4u) {
+                    for (uint32_t g = 0; g < ng; g += 2u) {
+                        for (uint32_t rr = 0; rr < 4u; ++rr) {
+                            uint8_t *ri = tmp_planar + (size_t)(r + rr) * rb;
+                            memcpy(ri + ib + (size_t)g * 8u, in, 16u);
+                            in += 16u;
+                        }
+                        in += 64u;
+                        for (uint32_t sub = 0; sub < 2u; ++sub) {
+                            size_t ioff = (size_t)(g + sub) * 128u;
+                            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                                uint8_t *ri = tmp_planar + (size_t)(r + rr) * rb;
+                                memcpy(ri + ioff, in, 128u);
+                                in += 128u;
+                            }
+                        }
+                    }
+                }
+            } else {
+                uint32_t ng = n->K / ERHAI_QK_LUT4;
+                size_t ib = (size_t)ng * 128u;
+                size_t rb = ib + (size_t)ng * 32u;
+                const uint8_t *in = wp;
+                for (uint32_t r = 0; r < n->N; r += 4u) {
+                    for (uint32_t g = 0; g < ng; g += 4u) {
+                        for (uint32_t rr = 0; rr < 4u; ++rr) {
+                            uint8_t *ri = tmp_planar + (size_t)(r + rr) * rb;
+                            memcpy(ri + ib + (size_t)g * 32u, in, 128u);
+                            in += 128u;
+                        }
+                        for (uint32_t sub = 0; sub < 4u; ++sub) {
+                            size_t ioff = (size_t)(g + sub) * 128u;
+                            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                                uint8_t *ri = tmp_planar + (size_t)(r + rr) * rb;
+                                memcpy(ri + ioff, in, 128u);
+                                in += 128u;
+                            }
+                        }
+                    }
+                }
             }
             w_use = tmp_planar;
         }
         for (uint32_t m = 0; m < n->M; ++m) {
             const float *xm = x + (size_t)m * n->K;
             float *ym = y + (size_t)m * n->N;
-            if (n->quant_type == ERHAI_QUANT_Q4_0) {
+            if (in1_p != NULL && (n->quant_type == ERHAI_QUANT_LUT2 || n->quant_type == ERHAI_QUANT_LUT4 ||
+                                  n->quant_type == ERHAI_QUANT_Q4_0 || n->quant_type == ERHAI_QUANT_Q8_0 ||
+                                  n->quant_type == ERHAI_QUANT_Q4_128)) {
+                size_t lora_len = (n->in1 != UINT32_MAX) ? g->tensors[n->in1].nbytes : 0u;
+                int lrc = erhai_llm_ref_lora_gemv(w_use, xm, (const uint8_t *)in1_p, lora_len,
+                                                  ym, n->N, n->K, n->quant_type, 1u);
+                if (lrc != 0) { free(tmp_planar); return EINVAL; }
+            } else if (n->quant_type == ERHAI_QUANT_Q4_0) {
                 erhai_llm_ref_gemv_q4_0(w_use, xm, ym, n->N, n->K);
             } else if (n->quant_type == ERHAI_QUANT_Q8_0) {
                 erhai_llm_ref_gemv_q8_0(w_use, xm, ym, n->N, n->K);
             } else if (n->quant_type == ERHAI_QUANT_Q4_128) {
                 erhai_llm_ref_gemv_q4_128(w_use, xm, ym, n->N, n->K);
+            } else if (n->quant_type == ERHAI_QUANT_LUT2) {
+                erhai_llm_ref_gemv_lut2(w_use, xm, ym, n->N, n->K);
+            } else if (n->quant_type == ERHAI_QUANT_LUT4) {
+                erhai_llm_ref_gemv_lut4(w_use, xm, ym, n->N, n->K);
             } else {
                 const float *wf = (const float *)w_use;
                 for (uint32_t r = 0; r < n->N; ++r) {
@@ -1638,19 +1702,36 @@ int erhai_mil_eval(erhai_mil_graph_t *graph,
                                                 0u, 0u, v_out, &node_dsp_us);
                 ran_cdsp = 1;
             }
-        } else if (!force_cpu && backend && n->target == ERHAI_MIL_TARGET_CDSP_LLM && backend->run_llm_gemv) {
-            erhai_llm_gemv_cfg_t cfg;
-            memset(&cfg, 0, sizeof(cfg));
-            cfg.K = n->K;
-            cfg.N = n->N;
-            cfg.quant_type = n->quant_type;
-            cfg.n_threads = 4u;
-            cfg.use_vtcm = 1u;
-            cfg.iters_inside_dsp = 1u;
-            cfg.weight_layout = n->weight_layout;
-            backend_rc = backend->run_llm_gemv(backend->ctx, &cfg,
-                                               n->weights_offset, n->weights_len,
-                                               v_in0, v_out, &node_dsp_us);
+        } else if (!force_cpu && backend && n->target == ERHAI_MIL_TARGET_CDSP_LLM &&
+                   ((v_in1 && backend->run_llm_lora_gemv) || (!v_in1 && backend->run_llm_gemv))) {
+            if (v_in1 && backend->run_llm_lora_gemv) {
+                erhai_llm_lora_gemv_cfg_t lcfg;
+                memset(&lcfg, 0, sizeof(lcfg));
+                lcfg.K = n->K;
+                lcfg.N = n->N;
+                lcfg.quant_type = n->quant_type;
+                lcfg.weight_layout = n->weight_layout;
+                lcfg.n_threads = 4u;
+                lcfg.use_vtcm = 1u;
+                lcfg.iters_inside_dsp = 1u;
+                lcfg.enable_lora = 1u;
+                backend_rc = backend->run_llm_lora_gemv(backend->ctx, &lcfg,
+                                                        n->weights_offset, n->weights_len,
+                                                        v_in0, v_in1, v_out, &node_dsp_us);
+            } else {
+                erhai_llm_gemv_cfg_t cfg;
+                memset(&cfg, 0, sizeof(cfg));
+                cfg.K = n->K;
+                cfg.N = n->N;
+                cfg.quant_type = n->quant_type;
+                cfg.n_threads = 4u;
+                cfg.use_vtcm = 1u;
+                cfg.iters_inside_dsp = 1u;
+                cfg.weight_layout = n->weight_layout;
+                backend_rc = backend->run_llm_gemv(backend->ctx, &cfg,
+                                                   n->weights_offset, n->weights_len,
+                                                   v_in0, v_out, &node_dsp_us);
+            }
             if (backend_rc == 0 && n->bias_len >= n->N * sizeof(float)) {
                 float *y = (float *)v_out->host_ptr;
                 const float *bp = (const float *)(graph->weights_copy + n->bias_offset);

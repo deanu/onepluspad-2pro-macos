@@ -21,14 +21,17 @@ enum {
     ERHAI_LLM_METHOD_GEMV_BENCH       = 3u,
     ERHAI_LLM_METHOD_TRANSFORMER_STEP = 4u,
     ERHAI_LLM_METHOD_HMX_BENCH        = 5u,
+    ERHAI_LLM_METHOD_LORA_GEMV        = 6u,
 };
 
-/* GGML-compatible quantization type IDs */
+/* GGML-compatible quantization type IDs + N6-4 Apple FM LUT Palettization */
 enum {
     ERHAI_QUANT_F32    = 0u,
     ERHAI_QUANT_Q4_0   = 2u,
     ERHAI_QUANT_Q8_0   = 8u,
     ERHAI_QUANT_Q4_128 = 12u, /* 128-elem HVX super-block (4.125 bpw planar / 2176B V128 chunk) */
+    ERHAI_QUANT_LUT2   = 20u, /* 2-bit Palettization: 512-elem group, 4-entry FP16 LUT (2.125 bpw planar / 1152B V128) */
+    ERHAI_QUANT_LUT4   = 21u, /* 4-bit Palettization: 256-elem group, 16-entry FP16 LUT (5.0 bpw planar / 2560B V128) */
     ERHAI_QUANT_I8     = 100u, /* raw int8 for direct N2-2 16 MiB comparison */
 };
 
@@ -59,7 +62,53 @@ enum {
 #define ERHAI_LLM_PHASE_FFN_UP      (1u << 1)
 #define ERHAI_LLM_PHASE_FFN_DOWN    (1u << 2)
 #define ERHAI_LLM_PHASE_DISABLE_HMX (1u << 3) /* Force HVX-only path for A/B testing */
+#define ERHAI_LLM_PHASE_PAGED_KV    (1u << 4) /* KV buffer uses erhai_kv_paged_hdr_t page table */
 #define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
+
+/* N6-4 LUT Palettization group sizes */
+#define ERHAI_QK_LUT2 512u /* 128B packed 2-bit indices + 8B (4 x fp16) LUT = 136B/group */
+#define ERHAI_QK_LUT4 256u /* 128B packed 4-bit indices + 32B (16 x fp16) LUT = 160B/group */
+
+/* N6-4 Dynamic LoRA Adapter header (passed zero-copy via IOSurface weightsBuffer) */
+#define ERHAI_LORA_MAGIC     0x41524F4Cu /* "LORA" */
+#define ERHAI_LORA_MAX_RANK  64u
+
+typedef struct {
+    uint32_t magic;      /* ERHAI_LORA_MAGIC */
+    uint32_t adapter_id; /* Task ID (e.g. 1=WritingTools, 2=Summarize, 3=SmartReply) */
+    uint32_t rank;       /* 8, 16, or 32 (1..ERHAI_LORA_MAX_RANK) */
+    uint32_t N;          /* output dim */
+    uint32_t K;          /* input dim */
+    float    scale;      /* alpha / rank */
+    uint32_t off_A;      /* byte offset to fp16 A[rank * K] (64B aligned) */
+    uint32_t off_B;      /* byte offset to fp16 B[N * rank] (64B aligned) */
+} erhai_lora_hdr_t;
+
+typedef struct {
+    uint32_t K;
+    uint32_t N;
+    uint32_t quant_type;       /* ERHAI_QUANT_LUT2 / LUT4 / Q4_0 / Q4_128 / Q8_0 */
+    uint32_t weight_layout;    /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
+    uint32_t n_threads;
+    uint32_t use_vtcm;
+    uint32_t iters_inside_dsp;
+    uint32_t enable_lora;      /* 1 = fuse y = W*x + scale*B*(A*x), 0 = base only */
+} erhai_llm_lora_gemv_cfg_t;
+
+/* N6-4 Paged KV-Cache header (2K-4K long-context support with bounds checking) */
+#define ERHAI_KV_PAGE_TOKENS 16u
+#define ERHAI_KV_PAGE_MAGIC  0x504B5643u /* "PKVC" */
+
+typedef struct {
+    uint32_t magic;             /* ERHAI_KV_PAGE_MAGIC */
+    uint32_t page_tokens;       /* must be ERHAI_KV_PAGE_TOKENS (16) */
+    uint32_t n_layers;          /* total logical layers */
+    uint32_t max_logical_pages; /* ceil(max_seq_len / 16), e.g. 128 (2K) or 256 (4K) */
+    uint32_t num_phys_pages;    /* allocated physical pages in pool */
+    uint32_t kv_dim;            /* n_kv_heads * head_dim */
+    uint32_t shared_layers;     /* 1 = all layers share layer 0 page table */
+    uint32_t pool_byte_offset;  /* 128B-aligned byte offset from hdr to fp16 page pool */
+} erhai_kv_paged_hdr_t;
 
 /* GGML Q4_0 block: 32 weights in 18 bytes (2B fp16 scale + 16B nibbles). */
 #define ERHAI_QK4_0 32u
@@ -264,6 +313,14 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
     if (quant_type == ERHAI_QUANT_Q8_0) {
         return (size_t)(K / ERHAI_QK8_0) * sizeof(erhai_block_q8_0_t);
     }
+    if (quant_type == ERHAI_QUANT_LUT2) {
+        /* 512-elem group: 128B packed 2-bit indices + 8B (4 x fp16) LUT = 136B */
+        return (size_t)(K / ERHAI_QK_LUT2) * 136u;
+    }
+    if (quant_type == ERHAI_QUANT_LUT4) {
+        /* 256-elem group: 128B packed 4-bit indices + 32B (16 x fp16) LUT = 160B */
+        return (size_t)(K / ERHAI_QK_LUT4) * 160u;
+    }
     if (quant_type == ERHAI_QUANT_I8) {
         return (size_t)K;
     }
@@ -284,8 +341,38 @@ static inline size_t erhai_llm_matrix_bytes(uint32_t N, uint32_t K,
         if (quant_type == ERHAI_QUANT_Q4_0)   return groups * chunks * 2304u;
         if (quant_type == ERHAI_QUANT_Q4_128) return groups * chunks * 2176u;
         if (quant_type == ERHAI_QUANT_Q8_0)   return groups * chunks * 4352u;
+        if (quant_type == ERHAI_QUANT_LUT2)   return groups * chunks * 1152u;
+        if (quant_type == ERHAI_QUANT_LUT4)   return groups * chunks * 2560u;
     }
     return (size_t)N * erhai_llm_row_bytes(K, quant_type);
+}
+
+static inline size_t erhai_lora_buffer_bytes(uint32_t N, uint32_t K, uint32_t rank,
+                                             uint32_t *out_off_A, uint32_t *out_off_B) {
+    uint32_t off_a = (uint32_t)((sizeof(erhai_lora_hdr_t) + 63u) & ~(size_t)63u);
+    size_t a_bytes = (size_t)rank * (size_t)K * sizeof(uint16_t);
+    uint32_t off_b = (uint32_t)((off_a + a_bytes + 63u) & ~(size_t)63u);
+    size_t b_bytes = (size_t)N * (size_t)rank * sizeof(uint16_t);
+    size_t total   = (off_b + b_bytes + 63u) & ~(size_t)63u;
+    if (out_off_A) *out_off_A = off_a;
+    if (out_off_B) *out_off_B = off_b;
+    return total;
+}
+
+static inline size_t erhai_kv_paged_page_bytes(uint32_t kv_dim) {
+    /* K[16 * kv_dim] + V[16 * kv_dim] in fp16 */
+    return (size_t)2u * (size_t)ERHAI_KV_PAGE_TOKENS * (size_t)kv_dim * sizeof(uint16_t);
+}
+
+static inline size_t erhai_kv_paged_buffer_bytes(uint32_t n_layers, uint32_t max_logical_pages,
+                                                 uint32_t num_phys_pages, uint32_t kv_dim,
+                                                 uint32_t shared_layers,
+                                                 uint32_t *out_pool_off) {
+    uint32_t table_layers = shared_layers ? 1u : n_layers;
+    size_t tbl_bytes = (size_t)table_layers * (size_t)max_logical_pages * sizeof(int32_t);
+    uint32_t pool_off = (uint32_t)((sizeof(erhai_kv_paged_hdr_t) + tbl_bytes + 127u) & ~(size_t)127u);
+    if (out_pool_off) *out_pool_off = pool_off;
+    return (size_t)pool_off + (size_t)num_phys_pages * erhai_kv_paged_page_bytes(kv_dim);
 }
 
 #ifdef __cplusplus

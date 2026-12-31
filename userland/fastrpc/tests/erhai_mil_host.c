@@ -284,7 +284,7 @@ static void test_accuracy_gate_and_fallback(void) {
     assert(erhai_mil_eval(g, &ed, NULL, NULL) == 0);
 
     mock_be_t mctx = { w, 0 };
-    erhai_mil_backend_t be = { &mctx, NULL, mock_run_llm_gemv };
+    erhai_mil_backend_t be = { &mctx, NULL, mock_run_llm_gemv, NULL };
     erhai_mil_eval_stats_t st;
 
     /* 1. Normal CDSP pass */
