@@ -2114,3 +2114,50 @@ python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-bo
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/mdt -Idrivers/common/scm drivers/soc/power/Sm8750Power/tests/cdsp_power_policy_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "fastrpc-userland"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/tests/libcdsprpc_host.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-npu-smoke"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai-npu-smoke.c -o "$OUT/erhai-npu-smoke"
+"$OUT/erhai-npu-smoke" --mock --all --map-iters 10000 --calc-iters 1000
+"$OUT/erhai-npu-smoke" --mock --info
+! "$OUT/erhai-npu-smoke" --bogus-flag >/dev/null 2>&1 || exit 1
+'''
+
+[[test]]
+name = "fastrpc-ml-ops"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/erhai_ml_skel.c userland/fastrpc/tests/erhai_ml_host.c -o "$OUT/erhai_ml_host"
+"$OUT/erhai_ml_host"
+cc -std=c11 -O1 -DERHAI_BENCH_HAS_MOCK_SKEL -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_ml_skel.c userland/fastrpc/erhai-npu-bench.c -o "$OUT/erhai-npu-bench"
+"$OUT/erhai-npu-bench" --mock --iters 6 --rounds 2
+! "$OUT/erhai-npu-bench" --bogus-flag >/dev/null 2>&1 || exit 1
+'''
+
+[[test]]
+name = "fastrpc-llm-ops"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/tests/erhai_llm_host.c -lm -o "$OUT/erhai_llm_host"
+"$OUT/erhai_llm_host"
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_LLM_MOCK_BUILD=1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_llm_skel.c userland/fastrpc/erhai-npu-llm.c -lm -o "$OUT/erhai-npu-llm"
+"$OUT/erhai-npu-llm" --mock --quick
+'''
+
+[[test]]
+name = "fastrpc-hmx-probe"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/fastrpc userland/fastrpc/tests/erhai_hmx_host.c -o "$OUT/erhai_hmx_host"
+"$OUT/erhai_hmx_host"
+'''
