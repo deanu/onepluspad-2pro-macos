@@ -371,6 +371,9 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
     if (quant_type == ERHAI_QUANT_I8) {
         return (size_t)K;
     }
+    if (quant_type == ERHAI_QUANT_F16) {
+        return (size_t)K * sizeof(uint16_t);
+    }
     return (size_t)K * sizeof(float);
 }
 

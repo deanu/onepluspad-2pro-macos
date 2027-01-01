@@ -6582,11 +6582,29 @@ static __attribute__((noinline)) void erhai_gemv_gate_up_swiglu_quant_worker(
 }
 
 /* ---- On-Chip Embedding Row Dequant (Autonomous Multi-Token Decode) ---- */
-static void erhai_skel_dequant_embed_row(const uint8_t *emb_table, uint32_t emb_quant,
-                                         uint32_t tok_id, uint32_t dim, float *dst) {
+static int erhai_skel_dequant_embed_row(const uint8_t *emb_table, size_t emb_table_bytes,
+                                        uint32_t emb_quant, uint32_t tok_id, uint32_t dim, float *dst) {
+    if (!emb_table || !dst || dim == 0u || (dim & 31u) != 0u) return -22;
+    uint64_t row_bytes = 0ull;
+    if (emb_quant == ERHAI_QUANT_Q4_0) {
+        row_bytes = (uint64_t)(dim >> 5) * sizeof(erhai_block_q4_0_t);
+    } else if (emb_quant == ERHAI_QUANT_Q8_0) {
+        row_bytes = (uint64_t)(dim >> 5) * sizeof(erhai_block_q8_0_t);
+    } else if (emb_quant == ERHAI_QUANT_F16) {
+        row_bytes = (uint64_t)dim * sizeof(uint16_t);
+    } else if (emb_quant == ERHAI_QUANT_F32) {
+        row_bytes = (uint64_t)dim * sizeof(float);
+    } else {
+        return -22;
+    }
+    uint64_t row_off = (uint64_t)tok_id * row_bytes;
+    if (row_bytes == 0ull || row_off > (uint64_t)emb_table_bytes || row_bytes > (uint64_t)emb_table_bytes - row_off) {
+        return -22;
+    }
+    const uint8_t *row_ptr = emb_table + (size_t)row_off;
     if (emb_quant == ERHAI_QUANT_Q4_0) {
         uint32_t nb = dim >> 5;
-        const erhai_block_q4_0_t *row = (const erhai_block_q4_0_t *)emb_table + (size_t)tok_id * nb;
+        const erhai_block_q4_0_t *row = (const erhai_block_q4_0_t *)row_ptr;
         for (uint32_t b = 0u; b < nb; ++b) {
             float d = erhai_fp16_fast(row[b].d);
             float *out = dst + ((size_t)b << 5);
@@ -6598,7 +6616,7 @@ static void erhai_skel_dequant_embed_row(const uint8_t *emb_table, uint32_t emb_
         }
     } else if (emb_quant == ERHAI_QUANT_Q8_0) {
         uint32_t nb = dim >> 5;
-        const erhai_block_q8_0_t *row = (const erhai_block_q8_0_t *)emb_table + (size_t)tok_id * nb;
+        const erhai_block_q8_0_t *row = (const erhai_block_q8_0_t *)row_ptr;
         for (uint32_t b = 0u; b < nb; ++b) {
             float d = erhai_fp16_fast(row[b].d);
             float *out = dst + ((size_t)b << 5);
@@ -6607,14 +6625,14 @@ static void erhai_skel_dequant_embed_row(const uint8_t *emb_table, uint32_t emb_
             }
         }
     } else if (emb_quant == ERHAI_QUANT_F16) {
-        const uint16_t *row = (const uint16_t *)emb_table + (size_t)tok_id * dim;
+        const uint16_t *row = (const uint16_t *)row_ptr;
         for (uint32_t i = 0u; i < dim; ++i) {
             dst[i] = erhai_fp16_fast(row[i]);
         }
     } else {
-        const float *row = (const float *)emb_table + (size_t)tok_id * dim;
-        memcpy(dst, row, (size_t)dim * sizeof(float));
+        memcpy(dst, row_ptr, (size_t)dim * sizeof(float));
     }
+    return 0;
 }
 
 typedef struct {
@@ -6654,12 +6672,15 @@ static int erhai_skel_transformer_step(
     const uint8_t *ffn_down_w,
     const uint8_t *lm_head_w,
     const float *norms_and_rope,
+    size_t norms_bytes,
     float *hidden_states,
     uint16_t *kv_cache,
+    size_t kv_bytes,
     erhai_llm_step_stats_t *stats,
     void *ext_scratch,
     size_t ext_scratch_bytes,
     const uint8_t *emb_table,
+    size_t emb_table_bytes,
     uint32_t *out_tokens,
     uint32_t out_tokens_cap)
 {
@@ -6673,6 +6694,28 @@ static int erhai_skel_transformer_step(
     uint32_t max_seq = cfg->max_seq_len;
     if (!dim || !hidden || !n_heads || !n_kv || !hd || !max_seq || (dim & 31u) || (hidden & 31u)) {
         return -1;
+    }
+    if (cfg->seq_pos >= max_seq || (uint64_t)cfg->seq_pos + (uint64_t)cfg->n_tokens > (uint64_t)max_seq) {
+        return -1;
+    }
+    if ((cfg->phase_mask & (ERHAI_LLM_PHASE_LM_HEAD | ERHAI_LLM_PHASE_AUTONOMOUS_DECODE)) != 0u &&
+        lm_head_w && cfg->lm_vocab_size > 0u) {
+        uint64_t norm_need = ((uint64_t)cfg->lm_out_norm_off + (uint64_t)dim) * sizeof(float);
+        if (norm_need > (uint64_t)norms_bytes) return -22;
+    }
+    if ((cfg->phase_mask & ERHAI_LLM_PHASE_PAGED_KV) != 0u) {
+        if (kv_bytes < sizeof(erhai_kv_paged_hdr_t)) return -22;
+        const erhai_kv_paged_hdr_t *phdr = (const erhai_kv_paged_hdr_t *)kv_cache;
+        if (phdr->magic != ERHAI_KV_PAGE_MAGIC || phdr->page_tokens != ERHAI_KV_PAGE_TOKENS ||
+            phdr->num_phys_pages == 0u || phdr->kv_dim != kv_dim) {
+            return -22;
+        }
+        uint64_t page_bytes = (uint64_t)2u * (uint64_t)phdr->page_tokens * (uint64_t)kv_dim * sizeof(uint16_t);
+        uint64_t pool_need = (uint64_t)phdr->num_phys_pages * page_bytes;
+        if ((uint64_t)phdr->pool_byte_offset > (uint64_t)kv_bytes ||
+            pool_need > (uint64_t)kv_bytes - (uint64_t)phdr->pool_byte_offset) {
+            return -22;
+        }
     }
     uint32_t kv_group = 1u;
     {
@@ -7583,7 +7626,17 @@ static int erhai_skel_transformer_step(
                 if (lm_best_id == cfg->eos_tokens[ei]) { hit_eos = 1; break; }
             }
             if (!hit_eos && (tok + 1u) < total_steps && (pos + 1u) < max_seq) {
-                erhai_skel_dequant_embed_row(emb_table, cfg->emb_quant_type, lm_best_id, dim, hidden_states);
+                int emb_rc = erhai_skel_dequant_embed_row(emb_table, emb_table_bytes,
+                                                          cfg->emb_quant_type, lm_best_id, dim, hidden_states);
+                if (emb_rc != 0) {
+                    erhai_pool_leave_busy(c);
+                    c->vtcm_dma_base = NULL;
+                    c->vtcm_dma_bytes = 0u;
+#ifdef __hexagon__
+                    if (hvx_locked) qurt_hvx_unlock();
+#endif
+                    return emb_rc;
+                }
             }
             uint64_t plm1 = erhai_read_hw_ticks();
             lm_head_ticks += (plm1 - plm0);
@@ -7730,6 +7783,8 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
     if (method == ERHAI_LLM_METHOD_GEMV_BENCH) {
         /* in: [0]=cfg, [1]=W, [2]=x; out: [0]=y, [1]=stats */
         if (in_n < 3u || out_n < 2u || !pra) return -1;
+        if (pra[0].buf.nLen < sizeof(erhai_llm_gemv_cfg_t) ||
+            pra[in_n + 1u].buf.nLen < sizeof(erhai_llm_gemv_stats_t)) return -2;
         const erhai_llm_gemv_cfg_t *cfg = (const erhai_llm_gemv_cfg_t *)pra[0].buf.pv;
         const uint8_t *W = (const uint8_t *)pra[1].buf.pv;
         const void *x = pra[2].buf.pv;
@@ -7749,6 +7804,9 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint8_t *scratch = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
                          ? (uint8_t *)g_llm_ctx.vtcm_ptr
                          : (uint8_t *)g_llm_ctx.heap_scratch;
+        uint32_t scratch_cap = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
+                             ? g_llm_ctx.vtcm_bytes
+                             : g_llm_ctx.heap_scratch_bytes;
         uint32_t vtcm_used = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr) ? 1u : 0u;
 
         g_llm_ctx.vtcm_dma_base = NULL;
@@ -7760,7 +7818,7 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         if (cfg->quant_type == ERHAI_QUANT_I8) {
             const int8_t *x_ptr = (const int8_t *)x;
             uintptr_t after_x = align128((uintptr_t)scratch);
-            if (scratch && cfg->K <= 65536u) {
+            if (scratch && cfg->K <= 65536u && cfg->K <= scratch_cap) {
                 memcpy(scratch, x, cfg->K);
                 x_ptr = (const int8_t *)scratch;
                 after_x = align128((uintptr_t)scratch + cfg->K);
@@ -7788,6 +7846,13 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
             int8_t  *xhi  = (int8_t *)cur;  cur = align128(cur + ((size_t)cfg->K >> 1));
             int32_t *xn8  = (int32_t *)cur; cur = align128(cur + (size_t)(cfg->K >> 5) * 4u * sizeof(int32_t));
             g_llm_ctx.lut_x_hf_eo = (uint16_t *)cur; cur = align128(cur + (size_t)cfg->K * sizeof(uint16_t));
+            if (cur > (uintptr_t)scratch + scratch_cap) {
+                erhai_pool_leave_busy(&g_llm_ctx);
+#ifdef __hexagon__
+                if (hvx_locked) qurt_hvx_unlock();
+#endif
+                return -3;
+            }
             if (vtcm_used && cur < (uintptr_t)g_llm_ctx.vtcm_ptr + g_llm_ctx.vtcm_bytes) {
                 g_llm_ctx.vtcm_dma_base = (uint8_t *)cur;
                 g_llm_ctx.vtcm_dma_bytes = (uint32_t)((uintptr_t)g_llm_ctx.vtcm_ptr + g_llm_ctx.vtcm_bytes - cur);
@@ -7821,18 +7886,23 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
          * out: [0]=hidden_states (in/out), [1]=kv_cache (in/out), [2]=stats,
          *      [3]=prefill_scratch (prefill) OR out_tokens[] (AUTONOMOUS_DECODE) */
         if (in_n < 4u || out_n < 3u || !pra) return -1;
+        if (pra[0].buf.nLen < sizeof(erhai_llm_step_cfg_t) ||
+            pra[in_n + 2u].buf.nLen < sizeof(erhai_llm_step_stats_t)) return -2;
         const erhai_llm_step_cfg_t *cfg = (const erhai_llm_step_cfg_t *)pra[0].buf.pv;
         const uint8_t *attn_w = (const uint8_t *)pra[1].buf.pv;
         const uint8_t *ffn_w  = (const uint8_t *)pra[2].buf.pv;
         const float   *norms  = (const float *)pra[3].buf.pv;
+        size_t         norms_len = (size_t)pra[3].buf.nLen;
         const uint8_t *ffn_down_w = (in_n >= 5u && pra[4].buf.pv && pra[4].buf.nLen > 0u)
                                   ? (const uint8_t *)pra[4].buf.pv : NULL;
         const uint8_t *lm_head_w  = (in_n >= 6u && pra[5].buf.pv && pra[5].buf.nLen > 0u)
                                   ? (const uint8_t *)pra[5].buf.pv : NULL;
         const uint8_t *emb_table  = (in_n >= 7u && pra[6].buf.pv && pra[6].buf.nLen > 0u)
                                   ? (const uint8_t *)pra[6].buf.pv : NULL;
+        size_t         emb_table_len = emb_table ? (size_t)pra[6].buf.nLen : 0u;
         float         *hidden = (float *)pra[in_n + 0u].buf.pv;
         uint16_t      *kv     = (uint16_t *)pra[in_n + 1u].buf.pv;
+        size_t         kv_len = (size_t)pra[in_n + 1u].buf.nLen;
         erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)pra[in_n + 2u].buf.pv;
         void          *out3_ptr = (out_n >= 4u && pra[in_n + 3u].buf.pv && pra[in_n + 3u].buf.nLen > 0u)
                                 ? pra[in_n + 3u].buf.pv : NULL;
@@ -7845,9 +7915,10 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint32_t *out_tokens = is_auto ? (uint32_t *)out3_ptr : NULL;
         uint32_t  out_tokens_cap = is_auto ? (uint32_t)(out3_len / sizeof(uint32_t)) : 0u;
 
-        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, ffn_down_w, lm_head_w, norms,
-                                             hidden, kv, st, ext_scratch, ext_scratch_bytes,
-                                             emb_table, out_tokens, out_tokens_cap);
+        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, ffn_down_w, lm_head_w,
+                                             norms, norms_len, hidden, kv, kv_len, st,
+                                             ext_scratch, ext_scratch_bytes,
+                                             emb_table, emb_table_len, out_tokens, out_tokens_cap);
         st->status = rc;
         return rc;
     }
@@ -7958,6 +8029,8 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
     if (method == ERHAI_LLM_METHOD_LORA_GEMV) {
         /* in: [0]=cfg, [1]=W_base, [2]=x (f32[K]), [3]=lora_buf (hdr+A+B); out: [0]=y (f32[N]), [1]=stats */
         if (in_n < 4u || out_n < 2u || !pra) return -1;
+        if (pra[0].buf.nLen < sizeof(erhai_llm_lora_gemv_cfg_t) ||
+            pra[in_n + 1u].buf.nLen < sizeof(erhai_llm_gemv_stats_t)) return -2;
         const erhai_llm_lora_gemv_cfg_t *cfg = (const erhai_llm_lora_gemv_cfg_t *)pra[0].buf.pv;
         const uint8_t *W = (const uint8_t *)pra[1].buf.pv;
         const float *x = (const float *)pra[2].buf.pv;
@@ -7979,10 +8052,10 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
                 st->status = -22;
                 return -22;
             }
-            size_t a_bytes = (size_t)lhdr->rank * cfg->K * sizeof(uint16_t);
-            size_t b_bytes = (size_t)cfg->N * lhdr->rank * sizeof(uint16_t);
-            if ((size_t)lhdr->off_A + a_bytes > lora_len ||
-                (size_t)lhdr->off_B + b_bytes > lora_len) {
+            uint64_t a_bytes = (uint64_t)lhdr->rank * (uint64_t)cfg->K * sizeof(uint16_t);
+            uint64_t b_bytes = (uint64_t)cfg->N * (uint64_t)lhdr->rank * sizeof(uint16_t);
+            if ((uint64_t)lhdr->off_A > (uint64_t)lora_len || a_bytes > (uint64_t)lora_len - (uint64_t)lhdr->off_A ||
+                (uint64_t)lhdr->off_B > (uint64_t)lora_len || b_bytes > (uint64_t)lora_len - (uint64_t)lhdr->off_B) {
                 st->status = -22;
                 return -22;
             }
@@ -8002,6 +8075,9 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint8_t *scratch = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
                          ? (uint8_t *)g_llm_ctx.vtcm_ptr
                          : (uint8_t *)g_llm_ctx.heap_scratch;
+        uint32_t scratch_cap = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
+                             ? g_llm_ctx.vtcm_bytes
+                             : g_llm_ctx.heap_scratch_bytes;
         uint32_t vtcm_used = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr) ? 1u : 0u;
         if (!scratch) {
 #ifdef __hexagon__
@@ -8019,6 +8095,13 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         int32_t *xn8  = (int32_t *)cur;  cur = align128(cur + (size_t)(cfg->K >> 5) * 4u * sizeof(int32_t));
         g_llm_ctx.lut_x_hf_eo = (uint16_t *)cur; cur = align128(cur + (size_t)cfg->K * sizeof(uint16_t));
         float   *lora_h = (float *)cur;  cur = align128(cur + (size_t)ERHAI_LORA_MAX_RANK * sizeof(float));
+        if (cur > (uintptr_t)scratch + scratch_cap) {
+#ifdef __hexagon__
+            if (hvx_locked) qurt_hvx_unlock();
+#endif
+            st->status = -3;
+            return -3;
+        }
         g_llm_ctx.vtcm_dma_base = NULL;
         g_llm_ctx.vtcm_dma_bytes = 0u;
         if (vtcm_used && cur < (uintptr_t)g_llm_ctx.vtcm_ptr + g_llm_ctx.vtcm_bytes) {
@@ -8069,6 +8152,8 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
     if (method == ERHAI_LLM_METHOD_LM_HEAD_ARGMAX) {
         /* in: [0]=cfg, [1]=W, [2]=x_f32, [3]=out_norm_w (optional if apply_rmsnorm==0); out: [0]=lm_head_out */
         if (in_n < 3u || out_n < 1u || !pra) return -1;
+        if (pra[0].buf.nLen < sizeof(erhai_llm_lm_head_cfg_t) ||
+            pra[in_n].buf.nLen < sizeof(erhai_llm_lm_head_out_t)) return -2;
         const erhai_llm_lm_head_cfg_t *cfg = (const erhai_llm_lm_head_cfg_t *)pra[0].buf.pv;
         const uint8_t *W = (const uint8_t *)pra[1].buf.pv;
         const float *x_in = (const float *)pra[2].buf.pv;
@@ -8076,7 +8161,8 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
                                 ? (const float *)pra[3].buf.pv : NULL;
         erhai_llm_lm_head_out_t *out = (erhai_llm_lm_head_out_t *)pra[in_n].buf.pv;
         if (!cfg || !W || !x_in || !out || cfg->dim == 0u || (cfg->dim & 31u) != 0u || cfg->vocab_size == 0u) return -2;
-        if (cfg->apply_rmsnorm && !out_norm_w) return -2;
+        if ((uint64_t)pra[2].buf.nLen < (uint64_t)cfg->dim * sizeof(float)) return -2;
+        if (cfg->apply_rmsnorm && (!out_norm_w || (uint64_t)pra[3].buf.nLen < (uint64_t)cfg->dim * sizeof(float))) return -2;
 
         uint32_t nth = cfg->n_threads;
         if (nth < 1u) nth = 1u;
@@ -8089,8 +8175,25 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint8_t *scratch = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
                          ? (uint8_t *)g_llm_ctx.vtcm_ptr
                          : (uint8_t *)g_llm_ctx.heap_scratch;
+        uint32_t scratch_cap = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr)
+                             ? g_llm_ctx.vtcm_bytes
+                             : g_llm_ctx.heap_scratch_bytes;
         uint32_t vtcm_used = (cfg->use_vtcm && g_llm_ctx.vtcm_ptr) ? 1u : 0u;
         if (!scratch) {
+#ifdef __hexagon__
+            if (hvx_locked) qurt_hvx_unlock();
+#endif
+            return -3;
+        }
+
+        uintptr_t cur = align128((uintptr_t)scratch);
+        float   *x_norm = (float *)cur;   cur = align128(cur + (size_t)cfg->dim * sizeof(float));
+        float   *xs     = (float *)cur;   cur = align128(cur + (size_t)(cfg->dim >> 5) * sizeof(float));
+        int8_t  *xq     = (int8_t *)cur;  cur = align128(cur + (size_t)cfg->dim);
+        int8_t  *xlo    = (int8_t *)cur;  cur = align128(cur + ((size_t)cfg->dim >> 1));
+        int8_t  *xhi    = (int8_t *)cur;  cur = align128(cur + ((size_t)cfg->dim >> 1));
+        int32_t *xn8    = (int32_t *)cur; cur = align128(cur + (size_t)(cfg->dim >> 5) * 4u * sizeof(int32_t));
+        if (cur > (uintptr_t)scratch + scratch_cap) {
 #ifdef __hexagon__
             if (hvx_locked) qurt_hvx_unlock();
 #endif
@@ -8102,14 +8205,6 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         erhai_pool_enter_busy(&g_llm_ctx, nth);
         uint64_t t0 = erhai_read_hw_ticks();
         uint64_t c0 = erhai_read_upcycle();
-
-        uintptr_t cur = align128((uintptr_t)scratch);
-        float   *x_norm = (float *)cur;   cur = align128(cur + (size_t)cfg->dim * sizeof(float));
-        float   *xs     = (float *)cur;   cur = align128(cur + (size_t)(cfg->dim >> 5) * sizeof(float));
-        int8_t  *xq     = (int8_t *)cur;  cur = align128(cur + (size_t)cfg->dim);
-        int8_t  *xlo    = (int8_t *)cur;  cur = align128(cur + ((size_t)cfg->dim >> 1));
-        int8_t  *xhi    = (int8_t *)cur;  cur = align128(cur + ((size_t)cfg->dim >> 1));
-        int32_t *xn8    = (int32_t *)cur; cur = align128(cur + (size_t)(cfg->dim >> 5) * 4u * sizeof(int32_t));
         if (vtcm_used && cur < (uintptr_t)g_llm_ctx.vtcm_ptr + g_llm_ctx.vtcm_bytes) {
             g_llm_ctx.vtcm_dma_base = (uint8_t *)cur;
             g_llm_ctx.vtcm_dma_bytes = (uint32_t)((uintptr_t)g_llm_ctx.vtcm_ptr + g_llm_ctx.vtcm_bytes - cur);

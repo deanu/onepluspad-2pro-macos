@@ -386,17 +386,37 @@ IOReturn executeKernelFastEval(task_t owningTask, uint32_t inSurfId, uint32_t ou
     return kr;
 }
 
+void ensureAneLockAtomic(IOLock **slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != nullptr) return;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, fresh, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+    }
+}
+
 void ensureAneGlobals() {
-    if (!gAneLock) gAneLock = IOLockAlloc();
-    if (!gSurfaceBounceLock) gSurfaceBounceLock = IOLockAlloc();
-    if (!gSurfaceBounce) gSurfaceBounce = static_cast<uint8_t *>(IOMallocData(kSurfaceBounceBytes));
-    if (!gAneState && gAneLock) {
-        IOLockLock(gAneLock);
-        if (!gAneState) {
-            gAneState = new ane::VirtualAneState<>();
-            if (gAneState) gAneState->reset();
+    ensureAneLockAtomic(&gAneLock);
+    ensureAneLockAtomic(&gSurfaceBounceLock);
+    if (__atomic_load_n(&gSurfaceBounce, __ATOMIC_ACQUIRE) == nullptr) {
+        auto *buf = static_cast<uint8_t *>(IOMallocData(kSurfaceBounceBytes));
+        if (buf) {
+            uint8_t *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gSurfaceBounce, &expected, buf, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                IOFreeData(buf, kSurfaceBounceBytes);
+            }
         }
-        IOLockUnlock(gAneLock);
+    }
+    IOLock *aneLock = __atomic_load_n(&gAneLock, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&gAneState, __ATOMIC_ACQUIRE) && aneLock) {
+        IOLockLock(aneLock);
+        if (!gAneState) {
+            auto *st = new ane::VirtualAneState<>();
+            if (st) st->reset();
+            __atomic_store_n(&gAneState, st, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(aneLock);
     }
 }
 

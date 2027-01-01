@@ -121,14 +121,28 @@ void unregisterFastSession(uint32_t sessionId, Sm8750FastRpcUserClient *uc) {
     IOLockUnlock(gFastSessLock);
 }
 
+void ensureLockAtomic(IOLock **slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != nullptr) return;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, fresh, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+    }
+}
+
 void ensureGlobalsInit() {
-    if (!gArbiterLock) gArbiterLock = IOLockAlloc();
-    if (!gRpcLock) gRpcLock = IOLockAlloc();
-    if (!gFastSessLock) gFastSessLock = IOLockAlloc();
-    if (!gArbiter && gArbiterLock) {
-        IOLockLock(gArbiterLock);
-        if (!gArbiter) gArbiter = new fastrpc::MultiSessionArbiter();
-        IOLockUnlock(gArbiterLock);
+    ensureLockAtomic(&gArbiterLock);
+    ensureLockAtomic(&gRpcLock);
+    ensureLockAtomic(&gFastSessLock);
+    IOLock *arbLock = __atomic_load_n(&gArbiterLock, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&gArbiter, __ATOMIC_ACQUIRE) && arbLock) {
+        IOLockLock(arbLock);
+        if (!gArbiter) {
+            auto *arb = new fastrpc::MultiSessionArbiter();
+            __atomic_store_n(&gArbiter, arb, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(arbLock);
     }
 }
 
@@ -1027,7 +1041,9 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         IOLockUnlock(gRpcLock);
 
         IOLockLock(fLock);
-        if (fActiveInvokes) --fActiveInvokes;
+        if (fActiveInvokes && --fActiveInvokes == 0u) {
+            IOLockWakeup(fLock, &fActiveInvokes, false);
+        }
         if (aborted) return kIOReturnAborted;
         if (!completed) return kIOReturnTimeout;
         outDspRet = ret;
@@ -1130,9 +1146,33 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         (void)fDspQueue.tickTimeouts(nowUsVal);
     }
 
+    void abortSyncWaitersLocked() {
+        if (!gRpcLock || !fSessionId) return;
+        IOLockLock(gRpcLock);
+        for (uint32_t i = 0; i < kMaxRpcWaiters; ++i) {
+            if (gWaiters[i].active && !gWaiters[i].isAsync && gWaiters[i].ownerSessionId == fSessionId) {
+                gWaiters[i].aborted = true;
+                gWaiters[i].dspRet = -ESHUTDOWN;
+                __atomic_store_n(&gWaiters[i].done, true, __ATOMIC_RELEASE);
+                IOLockWakeup(gRpcLock, &gWaiters[i], false);
+            }
+        }
+        IOLockUnlock(gRpcLock);
+    }
+
     void teardownAllLocked() {
+        abortSyncWaitersLocked();
         drainAllAsyncLocked(Sm8750FastRpcAsyncDisconnected);
-        if (fAttached) sendInitReleaseLocked();
+        if (fActiveInvokes > 0u) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(2000u, kMillisecondScale, &deadline);
+            while (fActiveInvokes > 0u) {
+                if (IOLockSleepDeadline(fLock, &fActiveInvokes, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                    break;
+                }
+            }
+        }
+        if (fAttached && fActiveInvokes == 0u) sendInitReleaseLocked();
         if (fStage1 && fActiveInvokes == 0u) {
             for (uint32_t i = 0; i < kMaxMappings; ++i) {
                 if (fMaps[i].active && fMaps[i].smmu.generation) {
@@ -1149,7 +1189,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
                 fCtrlMap = {};
             }
         }
-        const bool detached = !fStage1 || fStage1->detach();
+        const bool detached = (fActiveInvokes == 0u) && (!fStage1 || fStage1->detach());
         for (uint32_t i = 0; i < kMaxMappings; ++i) {
             if (!fMaps[i].active) continue;
             if (fMaps[i].kvaMap) {
@@ -1489,8 +1529,9 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         sm8750_cdsp_power_end_invoke();
         fMetaSlots.release(metaSlot);
         for (uint32_t i = 0; i < in.argCount; ++i) {
-            if (argSlots[i] >= 0 && fMaps[argSlots[i]].busyCount) --fMaps[argSlots[i]].busyCount;
+            if (argSlots[i] >= 0 && fMaps[argSlots[i]].active && fMaps[argSlots[i]].busyCount) --fMaps[argSlots[i]].busyCount;
         }
+        if (fDead) return kIOReturnAborted;
         if (kr != kIOReturnSuccess) return kr;
         bzero(&out, sizeof(out));
         out.dspRet = dspRet;
@@ -1741,6 +1782,7 @@ public:
         fLock = IOLockAlloc();
         if (!fLock) return false;
         fTask = owningTask;
+        task_reference(fTask);
         fEntitled = (clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
         return true;
     }
@@ -1861,14 +1903,16 @@ public:
         }
 
         if (kr == kIOReturnSuccess && invOut.dspRet == 0) {
-            if (outSurfMem->writeBytes(static_cast<IOByteCount>(outSurfOff),
-                                       fMaps[outSlot].kva + outSrcBase, outBytes) != outBytes) {
+            if (fDead || !fMaps[outSlot].active || !fMaps[outSlot].kva) {
+                kr = kIOReturnAborted;
+            } else if (outSurfMem->writeBytes(static_cast<IOByteCount>(outSurfOff),
+                                              fMaps[outSlot].kva + outSrcBase, outBytes) != outBytes) {
                 kr = kIOReturnError;
             }
         }
 
-        if (fMaps[inSlot].busyCount) --fMaps[inSlot].busyCount;
-        if (fMaps[outSlot].busyCount) --fMaps[outSlot].busyCount;
+        if (fMaps[inSlot].active && fMaps[inSlot].busyCount) --fMaps[inSlot].busyCount;
+        if (fMaps[outSlot].active && fMaps[outSlot].busyCount) --fMaps[outSlot].busyCount;
         IOLockUnlock(fLock);
         return kr;
     }
@@ -1903,10 +1947,20 @@ public:
             fDead = true;
             teardownAllLocked();
             IOLockUnlock(fLock);
+        }
+        IOUserClient::stop(provider);
+    }
+
+    void free() override {
+        if (fTask) {
+            task_deallocate(fTask);
+            fTask = nullptr;
+        }
+        if (fLock) {
             IOLockFree(fLock);
             fLock = nullptr;
         }
-        IOUserClient::stop(provider);
+        IOUserClient::free();
     }
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,

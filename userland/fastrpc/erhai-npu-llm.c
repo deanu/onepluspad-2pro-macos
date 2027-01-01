@@ -1631,11 +1631,8 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     size_t kv_cnt = (size_t)n_layers * 2u * max_seq * kv_dim;
     uint32_t max_batch_tok = (n_prefill > 256u) ? n_prefill : 256u;
 
-    dma_buf_t cfg_b, attn_b, ffn_b, ffn_dn_b, lm_head_b, emb_b, norms_b, hidden_b, kv_b, st_b, scratch_b, tok_out_b;
-    memset(&lm_head_b, 0, sizeof(lm_head_b));
-    memset(&emb_b, 0, sizeof(emb_b));
-    memset(&scratch_b, 0, sizeof(scratch_b));
-    memset(&tok_out_b, 0, sizeof(tok_out_b));
+    dma_buf_t cfg_b = {0}, attn_b = {0}, ffn_b = {0}, ffn_dn_b = {0}, lm_head_b = {0}, emb_b = {0};
+    dma_buf_t norms_b = {0}, hidden_b = {0}, kv_b = {0}, st_b = {0}, scratch_b = {0}, tok_out_b = {0};
     if (dma_buf_alloc(r, &cfg_b, sizeof(erhai_llm_step_cfg_t), SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &attn_b, total_attn_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &ffn_b, total_ffn_up_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
@@ -1645,6 +1642,14 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         dma_buf_alloc(r, &kv_b, kv_cnt * sizeof(uint16_t), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0 ||
         dma_buf_alloc(r, &st_b, sizeof(erhai_llm_step_stats_t), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0) {
         fprintf(stderr, "[GGUF-NPU] DMA allocation failed\n");
+        if (st_b.buf) dma_buf_free(r, &st_b);
+        if (kv_b.buf) dma_buf_free(r, &kv_b);
+        if (hidden_b.buf) dma_buf_free(r, &hidden_b);
+        if (norms_b.buf) dma_buf_free(r, &norms_b);
+        if (ffn_dn_b.buf) dma_buf_free(r, &ffn_dn_b);
+        if (ffn_b.buf) dma_buf_free(r, &ffn_b);
+        if (attn_b.buf) dma_buf_free(r, &attn_b);
+        if (cfg_b.buf) dma_buf_free(r, &cfg_b);
         erhai_gguf_free(&g); munmap((void *)fmap, fsize);
         return -1;
     }
@@ -1666,21 +1671,25 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     uint32_t max_auto_toks = (n_decode > max_new_tokens) ? n_decode : max_new_tokens;
     if (max_auto_toks < 64u) max_auto_toks = 64u;
     int use_auto_decode = 0;
-    if (use_cdsp_lm_head && emb_quant != 0xFFFFFFFFu && emb_row_bytes > 0u) {
-        size_t emb_sz = (size_t)vocab * emb_row_bytes;
-        if (dma_buf_alloc(r, &emb_b, emb_sz, SM8750_FASTRPC_MAP_READ) == 0 &&
-            dma_buf_alloc(r, &tok_out_b, (size_t)max_auto_toks * sizeof(uint32_t),
-                          SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0) {
-            memcpy(emb_b.buf, data_base + t_emb->offset, emb_sz);
-            use_auto_decode = 1;
-        } else {
-            if (emb_b.buf) dma_buf_free(r, &emb_b);
-            if (tok_out_b.buf) dma_buf_free(r, &tok_out_b);
+    if (use_cdsp_lm_head && emb_quant != 0xFFFFFFFFu && emb_row_bytes > 0u && (dim & 31u) == 0u) {
+        uint64_t emb_sz64 = (uint64_t)vocab * (uint64_t)emb_row_bytes;
+        if (emb_sz64 <= fsize && t_emb->offset <= fsize - emb_sz64 &&
+            g.data_offset <= fsize - t_emb->offset - emb_sz64) {
+            size_t emb_sz = (size_t)emb_sz64;
+            if (dma_buf_alloc(r, &emb_b, emb_sz, SM8750_FASTRPC_MAP_READ) == 0 &&
+                dma_buf_alloc(r, &tok_out_b, (size_t)max_auto_toks * sizeof(uint32_t),
+                              SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0) {
+                memcpy(emb_b.buf, data_base + t_emb->offset, emb_sz);
+                use_auto_decode = 1;
+            } else {
+                if (emb_b.buf) dma_buf_free(r, &emb_b);
+                if (tok_out_b.buf) dma_buf_free(r, &tok_out_b);
+            }
         }
     }
 
     size_t prefill_scratch_sz = (size_t)128u * ((size_t)dim + 2u * hidden) * sizeof(float)
-                              + (size_t)6u * max_seq * sizeof(float) + 65536u;
+                              + (size_t)24u * max_seq * sizeof(float) + 65536u;
     int has_scratch = (dma_buf_alloc(r, &scratch_b, prefill_scratch_sz,
                                      SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0);
 

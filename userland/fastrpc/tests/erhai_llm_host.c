@@ -2114,7 +2114,7 @@ static void test_autonomous_decode_fused_qkv_ffn_and_p512_attn(void) {
         memcpy(kv_got, kv_got_snap, kv_cnt * sizeof(uint16_t));
         uint32_t cur_tok = 7u;
         for (uint32_t s = 0u; s < 6u; ++s) {
-            erhai_skel_dequant_embed_row(ebuf, eq, cur_tok, dim, dx_got);
+            assert(erhai_skel_dequant_embed_row(ebuf, esz, eq, cur_tok, dim, dx_got) == 0);
             cfg_v.phase_mask = ERHAI_LLM_PHASE_ALL | ERHAI_LLM_PHASE_ROPE_NEOX
                              | ERHAI_LLM_PHASE_QKV_BIAS | ERHAI_LLM_PHASE_LM_HEAD;
             cfg_v.seq_pos = n_prefill + s;
@@ -2143,7 +2143,7 @@ static void test_autonomous_decode_fused_qkv_ffn_and_p512_attn(void) {
 
         /* Now run all 6 steps in ONE AUTONOMOUS_DECODE invoke */
         memcpy(kv_got, kv_got_snap, kv_cnt * sizeof(uint16_t));
-        erhai_skel_dequant_embed_row(ebuf, eq, 7u, dim, dx_got);
+        assert(erhai_skel_dequant_embed_row(ebuf, esz, eq, 7u, dim, dx_got) == 0);
         uint32_t got_toks[6] = {0};
         cfg_v.phase_mask = ERHAI_LLM_PHASE_ALL | ERHAI_LLM_PHASE_ROPE_NEOX
                          | ERHAI_LLM_PHASE_QKV_BIAS | ERHAI_LLM_PHASE_LM_HEAD
@@ -2174,7 +2174,7 @@ static void test_autonomous_decode_fused_qkv_ffn_and_p512_attn(void) {
 
         /* Test EOS early-stop at step 2 */
         memcpy(kv_got, kv_got_snap, kv_cnt * sizeof(uint16_t));
-        erhai_skel_dequant_embed_row(ebuf, eq, 7u, dim, dx_got);
+        assert(erhai_skel_dequant_embed_row(ebuf, esz, eq, 7u, dim, dx_got) == 0);
         memset(got_toks, 0, sizeof(got_toks));
         cfg_v.n_eos_tokens = 1u;
         cfg_v.eos_tokens[0] = ref_toks[2];
@@ -2188,6 +2188,52 @@ static void test_autonomous_decode_fused_qkv_ffn_and_p512_attn(void) {
     free(norms); free(kv_ref); free(kv_got); free(kv_ref_snap); free(kv_got_snap);
     free(x_ref); free(x_got); free(dx_ref); free(dx_got);
     free(lm_p); free(lm_v); free(emb_f32); free(emb_q4);
+}
+
+static void test_review_bounds_and_quant_hardening(void) {
+    assert(erhai_llm_row_bytes(1536u, ERHAI_QUANT_F16) == 1536u * sizeof(uint16_t));
+    assert(erhai_llm_row_bytes(1536u, ERHAI_QUANT_F32) == 1536u * sizeof(float));
+
+    uint64_t h = 0u;
+    erhai_remote_arg_t oa[1] = { { { &h, sizeof(h) } } };
+    assert(erhai_llm_skel_handle_invoke(0, make_sc(ERHAI_LLM_METHOD_OPEN, 0, 1), oa) == 0);
+
+    /* Short cfg / stats RPC buffers must be rejected cleanly */
+    uint8_t tiny[4] = {0};
+    erhai_llm_step_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = 64u; cfg.hidden_dim = 64u; cfg.n_heads = 2u; cfg.n_kv_heads = 2u;
+    cfg.head_dim = 32u; cfg.max_seq_len = 16u; cfg.n_layers = 1u;
+    cfg.seq_pos = 10u; cfg.n_tokens = 10u; /* seq_pos + n_tokens > max_seq_len */
+    erhai_llm_step_stats_t st;
+    memset(&st, 0, sizeof(st));
+    float dummy_f[64] = {0};
+    uint16_t dummy_kv[64] = {0};
+    uint8_t dummy_w[64] = {0};
+    erhai_remote_arg_t bad_short[7] = {
+        { { tiny, sizeof(tiny) } }, { { dummy_w, sizeof(dummy_w) } },
+        { { dummy_w, sizeof(dummy_w) } }, { { dummy_f, sizeof(dummy_f) } },
+        { { dummy_f, sizeof(dummy_f) } }, { { dummy_kv, sizeof(dummy_kv) } },
+        { { &st, sizeof(st) } }
+    };
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 4, 3), bad_short) == -2);
+
+    erhai_remote_arg_t bad_seq[7] = {
+        { { &cfg, sizeof(cfg) } }, { { dummy_w, sizeof(dummy_w) } },
+        { { dummy_w, sizeof(dummy_w) } }, { { dummy_f, sizeof(dummy_f) } },
+        { { dummy_f, sizeof(dummy_f) } }, { { dummy_kv, sizeof(dummy_kv) } },
+        { { &st, sizeof(st) } }
+    };
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 4, 3), bad_seq) == -1);
+
+    /* Direct embed helper: unknown quant & out-of-bounds token must fail cleanly */
+    uint8_t emb_small[64 * sizeof(uint16_t)] = {0};
+    float dst_f[64] = {0};
+    assert(erhai_skel_dequant_embed_row(emb_small, sizeof(emb_small), ERHAI_QUANT_F16, 0u, 64u, dst_f) == 0);
+    assert(erhai_skel_dequant_embed_row(emb_small, sizeof(emb_small), ERHAI_QUANT_F16, 1u, 64u, dst_f) == -22);
+    assert(erhai_skel_dequant_embed_row(emb_small, sizeof(emb_small), 99u, 0u, 64u, dst_f) == -22);
+
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
 }
 
 int main(void) {
@@ -2216,6 +2262,7 @@ int main(void) {
     test_power_ctrl_off_when_closed_is_noop();
     test_cdsp_lm_head_argmax();
     test_autonomous_decode_fused_qkv_ffn_and_p512_attn();
+    test_review_bounds_and_quant_hardening();
     printf("erhai_llm_host: ALL PASS\n");
     return 0;
 }

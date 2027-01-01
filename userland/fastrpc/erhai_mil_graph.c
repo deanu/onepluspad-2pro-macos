@@ -2032,7 +2032,7 @@ static int mil_parse_inline_blob_arg(const char *val, const char *val_end,
 static int mil_resolve_blobfile(const uint8_t *wbin, size_t wbin_len,
                                 uint64_t meta_off, size_t expected_bytes,
                                 const uint8_t **out_data) {
-    if (!wbin || meta_off + 64u > wbin_len) return -EINVAL;
+    if (!wbin || meta_off > wbin_len || wbin_len - meta_off < 64u) return -EINVAL;
     uint32_t sentinel = 0;
     uint64_t size_in_bytes = 0;
     uint64_t data_off = 0;
@@ -2522,7 +2522,7 @@ static int vis_parse_tensor_type(const char **pp, char *dtype_out, size_t dtype_
     if (*p != ']') {
         while (nd < 4u) {
             uint64_t v = 0;
-            if (mil_parse_u64(&p, &v) != 0 || v > 65536u) return -1;
+            if (mil_parse_u64(&p, &v) != 0 || v == 0u || v > 65536u) return -1;
             out_shape[nd++] = (uint32_t)v;
             p = mil_skip_ws(p);
             if (*p == ',') { p = mil_skip_ws(p + 1); continue; }
@@ -2749,7 +2749,7 @@ static int32_t vis_read_packed_qval(const uint8_t *buf, size_t idx, uint32_t qbi
         size_t bit = idx * 6u;
         size_t byte = bit >> 3;
         uint32_t shift = (uint32_t)(bit & 7u);
-        uint32_t w = (uint32_t)buf[byte] | ((uint32_t)buf[byte + 1u] << 8);
+        uint32_t w = (uint32_t)buf[byte] | ((shift > 2u) ? ((uint32_t)buf[byte + 1u] << 8) : 0u);
         v = (w >> shift) & 0x3Fu;
         return (qsigned && v >= 32u) ? ((int32_t)v - 64) : (int32_t)v;
     }
@@ -3778,7 +3778,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 int32_t sz = consts[sc_i].ivals[d];
                 if (bg < 0) bg += (int32_t)vars[xvi_raw].shape[d];
                 if (sz == -1) sz = (int32_t)vars[xvi_raw].shape[d] - bg;
-                if (bg < 0 || sz <= 0 || (uint32_t)(bg + sz) > vars[xvi_raw].shape[d] || (uint32_t)sz != sh[d]) {
+                if (bg < 0 || sz <= 0 || (int64_t)bg + (int64_t)sz > (int64_t)vars[xvi_raw].shape[d] || (uint32_t)sz != sh[d]) {
                     rc = -EINVAL; goto done;
                 }
                 ro->dim_in[d] = vars[xvi_raw].shape[d];
@@ -4027,7 +4027,9 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         vars[ii].slot = (int)ii;
         slot_owner[ii] = (int)ii;
         uint32_t cpi = (vars[ii].C + 31u) & ~31u;
-        plan->slot_elems[ii] = vars[ii].H * vars[ii].W * cpi;
+        uint64_t in_el64 = (uint64_t)vars[ii].H * (uint64_t)vars[ii].W * (uint64_t)cpi;
+        if (in_el64 > 256ull * 1024ull * 1024ull) { rc = -EOVERFLOW; goto done; }
+        plan->slot_elems[ii] = (uint32_t)in_el64;
     }
     uint32_t max_slot_used = num_inputs;
 
@@ -4056,7 +4058,9 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         vars[ro->out_var].slot = chosen;
         if ((uint32_t)(chosen + 1) > max_slot_used) max_slot_used = (uint32_t)(chosen + 1);
         uint32_t cp = (ro->out_C + 31u) & ~31u;
-        uint32_t elems = ro->out_H * ro->out_W * cp;
+        uint64_t el64 = (uint64_t)ro->out_H * (uint64_t)ro->out_W * (uint64_t)cp;
+        if (el64 > 256ull * 1024ull * 1024ull) { rc = -EOVERFLOW; goto done; }
+        uint32_t elems = (uint32_t)el64;
         if (elems > plan->slot_elems[chosen]) plan->slot_elems[chosen] = elems;
     }
 
@@ -4229,6 +4233,12 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             const uint16_t *b_use = (const uint16_t *)b_raw_ptr;
 
             if (ro->has_bn) {
+                if (consts[ro->bn_mean_c].ctype != VIS_CTYPE_BLOB_F16 ||
+                    consts[ro->bn_var_c].ctype != VIS_CTYPE_BLOB_F16 ||
+                    (ro->bn_gamma_c >= 0 && consts[ro->bn_gamma_c].ctype != VIS_CTYPE_BLOB_F16) ||
+                    (ro->bn_beta_c >= 0 && consts[ro->bn_beta_c].ctype != VIS_CTYPE_BLOB_F16)) {
+                    free(w_inline); free(b_inline); rc = -ENOTSUP; goto done;
+                }
                 const uint8_t *m_ptr = NULL, *v_ptr = NULL, *g_ptr = NULL, *bt_ptr = NULL;
                 rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->bn_mean_c].blob_offset, (size_t)po->out_C * 2u, &m_ptr);
                 if (rc != 0) { free(w_inline); free(b_inline); goto done; }

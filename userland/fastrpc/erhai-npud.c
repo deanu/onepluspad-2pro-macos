@@ -2161,9 +2161,8 @@ static int npud_handle_cnn_load(npud_client_t *c, uint32_t req_id,
     }
 
     npud_cnn_slot_t *slot = NULL;
-    uint32_t slot_idx = 0u;
     for (uint32_t i = 0; i < NPUD_MAX_CLIENT_MODELS; ++i) {
-        if (!c->cnns[i].used) { slot = &c->cnns[i]; slot_idx = i; break; }
+        if (!c->cnns[i].used) { slot = &c->cnns[i]; break; }
     }
     if (!slot) {
         return erhai_npud_send_resp(c->fd, ERHAI_NPUD_OP_CNN_LOAD, req_id, ENOSPC, NULL, 0u);
@@ -2178,9 +2177,11 @@ static int npud_handle_cnn_load(npud_client_t *c, uint32_t req_id,
         rc = ENODEV;
     } else {
         memset(slot, 0, sizeof(*slot));
+        static uint32_t s_next_cnn_id = 100u;
         slot->used = 1;
         slot->shm_fd = -1;
-        slot->cnn_id = 100u + slot_idx;
+        slot->cnn_id = ++s_next_cnn_id;
+        if (slot->cnn_id == 0u) slot->cnn_id = ++s_next_cnn_id;
         slot->plan = packed_plan;
         slot->in_bytes = (uint32_t)in_bytes;
         slot->out_bytes = (uint32_t)out_bytes;
@@ -2320,14 +2321,18 @@ static int npud_handle_cnn_eval(npud_client_t *c, uint32_t req_id,
             }
 #ifdef __APPLE__
             else if (in_surf) {
-                IOSurfaceLock(in_surf, kIOSurfaceLockReadOnly, NULL);
-                size_t avail = IOSurfaceGetAllocSize(in_surf);
-                if (avail < slot->in_bytes) {
-                    rc = EINVAL;
+                if (IOSurfaceLock(in_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+                    rc = EIO;
                 } else {
-                    memcpy(slot->in_dma.buf, IOSurfaceGetBaseAddress(in_surf), slot->in_bytes);
+                    const void *ip = IOSurfaceGetBaseAddress(in_surf);
+                    size_t avail = IOSurfaceGetAllocSize(in_surf);
+                    if (!ip || avail < slot->in_bytes) {
+                        rc = EINVAL;
+                    } else {
+                        memcpy(slot->in_dma.buf, ip, slot->in_bytes);
+                    }
+                    IOSurfaceUnlock(in_surf, kIOSurfaceLockReadOnly, NULL);
                 }
-                IOSurfaceUnlock(in_surf, kIOSurfaceLockReadOnly, NULL);
             }
 #endif
         }
@@ -2388,18 +2393,25 @@ static int npud_handle_cnn_eval(npud_client_t *c, uint32_t req_id,
                     }
 #ifdef __APPLE__
                     else if (out_surf) {
-                        IOSurfaceLock(out_surf, 0, NULL);
-                        uint8_t *op = (uint8_t *)IOSurfaceGetBaseAddress(out_surf);
-                        size_t osz = IOSurfaceGetAllocSize(out_surf);
-                        uint32_t stride = req.out_stride_bytes ? req.out_stride_bytes : 2u;
-                        const uint16_t *src_out = (const uint16_t *)slot->out_dma.buf;
-                        for (uint32_t i = 0u; i < slot->plan.out_elems; ++i) {
-                            size_t off = (size_t)i * stride;
-                            if (off + 2u <= osz) {
-                                memcpy(op + off, &src_out[i], 2u);
+                        if (IOSurfaceLock(out_surf, 0, NULL) != kIOReturnSuccess) {
+                            rc = EIO;
+                        } else {
+                            uint8_t *op = (uint8_t *)IOSurfaceGetBaseAddress(out_surf);
+                            size_t osz = IOSurfaceGetAllocSize(out_surf);
+                            if (!op) {
+                                rc = EIO;
+                            } else {
+                                uint32_t stride = req.out_stride_bytes ? req.out_stride_bytes : 2u;
+                                const uint16_t *src_out = (const uint16_t *)slot->out_dma.buf;
+                                for (uint32_t i = 0u; i < slot->plan.out_elems; ++i) {
+                                    size_t off = (size_t)i * stride;
+                                    if (off + 2u <= osz) {
+                                        memcpy(op + off, &src_out[i], 2u);
+                                    }
+                                }
                             }
+                            IOSurfaceUnlock(out_surf, 0, NULL);
                         }
-                        IOSurfaceUnlock(out_surf, 0, NULL);
                     }
 #endif
                 }
@@ -4298,15 +4310,22 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                     slot->used = 1;
                     slot->last_used_us = npud_now_us();
                     slot->plan = plan;
-                    slot->in_bytes  = plan.M * plan.layers[0].K * 2u;
-                    slot->out_bytes = plan.M * plan.layers[plan.num_layers - 1u].N * 2u;
+                    uint64_t in_b64 = (uint64_t)plan.M * (uint64_t)plan.layers[0].K * 2ull;
+                    uint64_t out_b64 = (uint64_t)plan.M * (uint64_t)plan.layers[plan.num_layers - 1u].N * 2ull;
                     uint32_t max_dim = plan.layers[0].K;
                     for (uint32_t li = 0u; li < plan.num_layers; ++li) {
                         if (plan.layers[li].K > max_dim) max_dim = plan.layers[li].K;
                         if (plan.layers[li].N > max_dim) max_dim = plan.layers[li].N;
                     }
-                    uint32_t scratch_bytes = plan.M * max_dim * 4u;
-                    if (scratch_bytes < 4096u) scratch_bytes = 4096u;
+                    uint64_t scratch_b64 = (uint64_t)plan.M * (uint64_t)max_dim * 4ull;
+                    if (scratch_b64 < 4096ull) scratch_b64 = 4096ull;
+                    if (in_b64 > 0x20000000ull || out_b64 > 0x20000000ull || scratch_b64 > 0x20000000ull) {
+                        npud_mlp_slot_free_locked(d, slot);
+                        load_rc = EOVERFLOW;
+                    } else {
+                    slot->in_bytes  = (uint32_t)in_b64;
+                    slot->out_bytes = (uint32_t)out_b64;
+                    uint32_t scratch_bytes = (uint32_t)scratch_b64;
                     if ((load_rc = npud_dma_alloc_locked(d, &slot->plan_dma, sizeof(plan), SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->weights_dma, packed_wts_len, SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->in_dma, slot->in_bytes,
@@ -4327,6 +4346,7 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                         handle = slot->program_handle;
                     } else {
                         npud_mlp_slot_free_locked(d, slot);
+                    }
                     }
                 }
             }
@@ -4410,10 +4430,14 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                     vslot->plan = vplan;
                     vslot->in_bytes = in_off ? in_off : 64u;
                     vslot->out_bytes = out_off ? out_off : 64u;
-                    uint32_t scratch_bytes = (vinfo.total_slot_bytes <= 6750000ull)
-                        ? 4096u
-                        : (uint32_t)(vinfo.total_slot_bytes + 65536u);
-                    if ((load_rc = npud_dma_alloc_locked(d, &vslot->plan_dma, sizeof(vplan), SM8750_FASTRPC_MAP_READ)) == 0 &&
+                    uint64_t vscratch_b64 = (vinfo.total_slot_bytes <= 6750000ull)
+                        ? 4096ull
+                        : (vinfo.total_slot_bytes + 65536ull);
+                    uint32_t scratch_bytes = (vscratch_b64 <= 0x20000000ull) ? (uint32_t)vscratch_b64 : 0u;
+                    if (scratch_bytes == 0u) {
+                        npud_vision_slot_free_locked(d, vslot);
+                        load_rc = EOVERFLOW;
+                    } else if ((load_rc = npud_dma_alloc_locked(d, &vslot->plan_dma, sizeof(vplan), SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &vslot->weights_dma, packed_wts_len, SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &vslot->in_dma, vslot->in_bytes, SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &vslot->scratch_dma, scratch_bytes, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0 &&
@@ -4917,7 +4941,9 @@ static void *npud_ane_broker_thread(void *arg) {
         fprintf(stderr, "[erhai-npud] --ane-bridge: IOServiceOpen(broker) failed kr=0x%x\n", kr);
         return NULL;
     }
+    pthread_mutex_lock(&d->dsp_lock);
     d->ane_broker_conn = conn;
+    pthread_mutex_unlock(&d->dsp_lock);
     printf("[erhai-npud] --ane-bridge: connected to %s as privileged broker\n", ERHAI_ANE_SERVICE_VIRTIO);
     fflush(stdout);
 
@@ -5012,7 +5038,9 @@ static void *npud_ane_broker_thread(void *arg) {
         }
     }
 
+    pthread_mutex_lock(&d->dsp_lock);
     d->ane_broker_conn = IO_OBJECT_NULL;
+    pthread_mutex_unlock(&d->dsp_lock);
     IOServiceClose(conn);
     pthread_mutex_lock(&d->dsp_lock);
     for (uint32_t i = 0; i < 64u; ++i) {

@@ -6289,8 +6289,9 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
     }
     for (erhai_u32_t oi = 0u; oi < plan->num_slots; ++oi) {
         erhai_u32_t s = order[oi];
-        erhai_u32_t bytes = (plan->slot_elems[s] * 2u + 2047u) & ~2047u;
-        if (bytes == 0u) bytes = 2048u;
+        erhai_u64_t bytes64 = ((erhai_u64_t)plan->slot_elems[s] * 2ull + 2047ull) & ~2047ull;
+        if (bytes64 > 0x40000000ull) return -2;
+        erhai_u32_t bytes = (bytes64 == 0ull) ? 2048u : (erhai_u32_t)bytes64;
         if (vtcm_cur != 0u && vtcm_cur + bytes <= vtcm_slot_lim) {
             slots[s] = (erhai_u16_t *)vtcm_cur;
             vtcm_cur += bytes;
@@ -6873,11 +6874,12 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
         } else if (op->op == ERHAI_ML_VIS_OP_RESHAPE) {
             const erhai_u64_t ne_in = (erhai_u64_t)op->in_H * op->in_W * op->in_C;
             const erhai_u64_t ne_out = (erhai_u64_t)op->out_H * op->out_W * op->out_C;
-            if (op->in_C == 0u || op->out_C == 0u || ne_in != ne_out) { rc_ret = -2; goto done; }
+            const erhai_u64_t orows64 = (erhai_u64_t)op->out_H * op->out_W;
+            if (op->in_C == 0u || op->out_C == 0u || ne_in != ne_out || orows64 > 0xFFFFFFFFull) { rc_ret = -2; goto done; }
             vis_reshape_job_t j;
             j.src = src0; j.dst = dst;
             j.in_C = op->in_C; j.in_Cp = vis_cpad32(op->in_C);
-            j.out_rows = op->out_H * op->out_W;
+            j.out_rows = (erhai_u32_t)orows64;
             j.out_C = op->out_C; j.out_Cp = vis_cpad32(op->out_C);
             if (do_prof) pc0 = skel_read_cycles();
             ml_pool_dispatch(&g_ml_ctx, vis_reshape_worker, &j, req_nth);
@@ -6951,14 +6953,21 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
             if (nd < 2u || nd > 4u) { rc_ret = -2; goto done; }
             vis_slice_job_t j;
             j.src = src0; j.dst = dst; j.ndims = nd;
-            erhai_u32_t orows = 1u;
+            erhai_u64_t orows64 = 1ull;
             for (erhai_u32_t d = 0u; d < nd; ++d) {
-                if (op->slice_sz[d] == 0u || op->perm[d] + op->slice_sz[d] > op->dim_in[d]) { rc_ret = -2; goto done; }
+                if (op->slice_sz[d] == 0u ||
+                    (erhai_u64_t)op->perm[d] + (erhai_u64_t)op->slice_sz[d] > (erhai_u64_t)op->dim_in[d]) {
+                    rc_ret = -2; goto done;
+                }
                 j.dim_in[d] = op->dim_in[d];
                 j.begin[d] = op->perm[d];
                 j.size[d] = op->slice_sz[d];
-                if (d + 1u < nd) orows *= j.size[d];
+                if (d + 1u < nd) {
+                    orows64 *= (erhai_u64_t)j.size[d];
+                    if (orows64 > 0xFFFFFFFFull) { rc_ret = -2; goto done; }
+                }
             }
+            erhai_u32_t orows = (erhai_u32_t)orows64;
             j.in_cp = vis_cpad32(j.dim_in[nd - 1u]);
             j.out_cp = vis_cpad32(j.size[nd - 1u]);
             j.out_rows = orows;
