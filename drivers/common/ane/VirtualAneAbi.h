@@ -190,6 +190,10 @@ typedef struct {
     uint32_t out_surface_id;
     uint32_t flags;
     uint32_t timeout_ms;
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+    uint32_t in_surface_ids[ERHAI_ANE_MAX_IO];
+    uint32_t out_surface_ids[ERHAI_ANE_MAX_IO];
 } ErhaiAneVirtEvalIn;
 
 typedef struct {

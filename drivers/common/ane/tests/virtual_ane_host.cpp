@@ -456,6 +456,50 @@ static void testFastEvalLifecycleIsolationAndCleanup() {
     st.closeClient(c2);
 }
 
+static void testMultiIoVirtEvalPassthrough() {
+    State st;
+    st.reset();
+    uint32_t broker = 0, c1 = 0;
+    assert(st.registerBroker(&broker) == Status::Ok);
+    assert(st.openClient(&c1) == Status::Ok);
+
+    ErhaiAneVirtEvalIn ein{};
+    ein.program_handle = 0x3001ULL;
+    ein.in_surface_id = 101u;
+    ein.out_surface_id = 201u;
+    ein.num_inputs = 2u;
+    ein.num_outputs = 2u;
+    ein.in_surface_ids[0] = 101u;
+    ein.in_surface_ids[1] = 102u;
+    ein.out_surface_ids[0] = 201u;
+    ein.out_surface_ids[1] = 202u;
+
+    uint32_t jid = 0;
+    assert(st.submitVirtEval(c1, ein, &jid) == Status::Ok);
+    ErhaiAneBrokerJobOut job{};
+    assert(st.dequeueForBroker(broker, &job));
+    assert(job.op == ErhaiAneOpVirtEval);
+    assert(job.payload.virt_eval.num_inputs == 2u);
+    assert(job.payload.virt_eval.num_outputs == 2u);
+    assert(job.payload.virt_eval.in_surface_ids[0] == 101u);
+    assert(job.payload.virt_eval.in_surface_ids[1] == 102u);
+    assert(job.payload.virt_eval.out_surface_ids[0] == 201u);
+    assert(job.payload.virt_eval.out_surface_ids[1] == 202u);
+
+    ErhaiAneBrokerCompleteIn comp{};
+    comp.job_id = jid;
+    comp.status = 0;
+    comp.result.virt_eval.hw_exec_ns = 95000ULL;
+    bool wake = false;
+    assert(st.completeFromBroker(broker, comp, &wake) == Status::Ok);
+    ErhaiAneVirtEvalOut eout{};
+    assert(st.collectJob(jid, nullptr, nullptr, nullptr, nullptr, nullptr, &eout) == Status::Ok);
+    assert(eout.hw_exec_ns == 95000ULL);
+
+    st.closeClient(c1);
+    st.unregisterBroker(broker);
+}
+
 int main(void) {
     testNoBrokerFailClosed();
     testFullLifecycleAndMultiClientIsolation();
@@ -463,6 +507,7 @@ int main(void) {
     testMalformedInputsAndTimeoutAbort();
     testVirtAneSel16Sel17Sel19Passthrough();
     testFastEvalLifecycleIsolationAndCleanup();
+    testMultiIoVirtEvalPassthrough();
     printf("virtual_ane_host: ALL PASS\n");
     return 0;
 }

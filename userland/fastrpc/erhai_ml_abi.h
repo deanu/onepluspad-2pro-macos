@@ -295,8 +295,9 @@ static inline erhai_u32_t erhai_ml_make_sc(erhai_u32_t method, erhai_u32_t inbuf
  * MLProgram graphs using HMX 32x32 FP16 + 6xHVX 128B + 8 MiB VTCM.
  * ============================================================================ */
 
-#define ERHAI_ML_VIS_MAX_TENSORS 16u
+#define ERHAI_ML_VIS_MAX_TENSORS 24u
 #define ERHAI_ML_VIS_MAX_OPS     128u
+#define ERHAI_ML_VIS_MAX_IO      4u
 #define ERHAI_ML_VIS_SLOT_NONE   0xFFFFFFFFu
 
 enum {
@@ -332,12 +333,17 @@ enum {
     ERHAI_ML_VIS_OP_CONV_TRANSPOSE   = 18u, /* 2D Transposed Conv (2x2 s=2 HMX + general 6-thread FP32) */
     ERHAI_ML_VIS_OP_TRANSPOSE        = 19u, /* General 2D/3D/4D permute (6-thread parallel) */
     ERHAI_ML_VIS_OP_RESHAPE          = 20u, /* Repack pad32 tensor when last dim changes (6-thread) */
+    ERHAI_ML_VIS_OP_RMS_NORM         = 21u, /* RMSNorm along C (FP32 acc + weight/eps, 6-thread) */
+    ERHAI_ML_VIS_OP_SDPA             = 22u, /* Scaled Dot-Product Attention (Q,K,V + opt mask/scale, 6-thread) */
+    ERHAI_ML_VIS_OP_SLICE            = 23u, /* slice_by_size on 2D/3D/4D tensor (6-thread) */
 };
 
 typedef struct {
     erhai_u32_t op;
     erhai_u32_t in0;
     erhai_u32_t in1;       /* ERHAI_ML_VIS_SLOT_NONE if unused */
+    erhai_u32_t in2;       /* SDPA value slot (ERHAI_ML_VIS_SLOT_NONE if unused) */
+    erhai_u32_t in3;       /* SDPA optional attn_mask slot (ERHAI_ML_VIS_SLOT_NONE if unused) */
     erhai_u32_t out;
     erhai_u32_t in_H;
     erhai_u32_t in_W;
@@ -345,23 +351,24 @@ typedef struct {
     erhai_u32_t out_H;
     erhai_u32_t out_W;
     erhai_u32_t out_C;     /* output channels / last dim */
-    erhai_u32_t kH;        /* kernel H, upsample scale H, or matmul K */
-    erhai_u32_t kW;        /* kernel W, upsample scale W, or matmul B_cols */
-    erhai_u32_t stride_h;  /* conv stride H, or matmul B_batch */
-    erhai_u32_t stride_w;  /* conv stride W, or matmul B_rows */
+    erhai_u32_t kH;        /* kernel H, upsample scale H, matmul K, or SDPA S_kv */
+    erhai_u32_t kW;        /* kernel W, upsample scale W, matmul B_cols, or SDPA kv_heads */
+    erhai_u32_t stride_h;  /* conv stride H, matmul B_batch, or SDPA mask_heads */
+    erhai_u32_t stride_w;  /* conv stride W, matmul B_rows, or SDPA mask_q_rows */
     erhai_u32_t pad_top;
     erhai_u32_t pad_left;
     erhai_u32_t act;       /* ERHAI_ML_VIS_ACT_* */
     erhai_u32_t has_bias;
-    erhai_u32_t w_off;     /* raw FP16 weights offset (OIHW conv, IOHW conv_transpose, gamma for layer_norm) */
+    erhai_u32_t w_off;     /* raw FP16 weights offset (OIHW conv, IOHW conv_transpose, gamma/weight for norm) */
     erhai_u32_t b_off;     /* FP16 bias[out_C] or layer_norm beta[out_C] offset */
     erhai_u32_t w_hmx_off; /* pre-packed HMX 32x32 Croton tiles offset (0 = none) */
     float       clip_min;
     float       clip_max;
-    erhai_u32_t aux;       /* concat: in1_C; bilinear: align_corners; ew: 1=1x1_c, 2=scalar; matmul: bit0=tx,bit1=ty; ln: bit0=has_gamma; transpose: ndims */
-    float       scalar_val;/* layer_norm epsilon, or scalar operand for add/mul/sub */
-    erhai_u32_t dim_in[4]; /* transpose logical input shape [d0,d1,d2,d3] */
-    erhai_u32_t perm[4];   /* transpose permutation [p0,p1,p2,p3] */
+    erhai_u32_t aux;       /* concat: in1_C; bilinear: align_corners; ew: 1=1x1_c, 2=scalar; matmul: bit0=tx,bit1=ty; ln/rms: bit0=has_weight; transpose/slice: ndims; sdpa: bit0=has_mask */
+    float       scalar_val;/* norm epsilon, SDPA scale (0=default 1/sqrt(Dh)), or scalar operand */
+    erhai_u32_t dim_in[4]; /* transpose/slice logical input shape [d0,d1,d2,d3] */
+    erhai_u32_t perm[4];   /* transpose perm[0..3], or slice begin[0..3] */
+    erhai_u32_t slice_sz[4]; /* slice_by_size output size[0..3] */
 } erhai_ml_vis_op_t;
 
 typedef struct {
@@ -383,6 +390,21 @@ typedef struct {
     erhai_u32_t out_plane_stride_elems;
     erhai_u32_t num_threads;
     erhai_u32_t flags;
+    /* Optional multi-input / multi-output descriptors (0 or 1 = legacy single IO above) */
+    erhai_u32_t num_inputs;
+    erhai_u32_t num_outputs;
+    erhai_u32_t in_slots[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t in_dims[ERHAI_ML_VIS_MAX_IO][3]; /* [H, W, C] */
+    erhai_u32_t in_is_nchw_arr[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t in_row_strides[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t in_plane_strides[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t in_byte_offsets[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t out_slots[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t out_dims[ERHAI_ML_VIS_MAX_IO][3]; /* [H, W, C] */
+    erhai_u32_t out_is_nchw_arr[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t out_row_strides[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t out_plane_strides[ERHAI_ML_VIS_MAX_IO];
+    erhai_u32_t out_byte_offsets[ERHAI_ML_VIS_MAX_IO];
     erhai_u32_t slot_elems[ERHAI_ML_VIS_MAX_TENSORS]; /* max H * W * C_pad32 per slot */
     erhai_ml_vis_op_t ops[ERHAI_ML_VIS_MAX_OPS];
 } erhai_ml_vis_plan_t;

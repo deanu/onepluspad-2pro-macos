@@ -286,7 +286,7 @@ int erhai_mil_parse_mlprogram_mlp(const char *mil_text, size_t mil_len,
                                   uint32_t *out_packed_wts_len,
                                   erhai_mil_mlprogram_info_t *out_info);
 
-/* Core ML MLProgram FP16 Vision DAG parser (MobileNetV2, U-Net, CNNs, etc.) */
+/* Core ML MLProgram FP16 Vision/Foundation DAG parser (MobileNetV2, U-Net, ViT, ios18 FM) */
 typedef struct {
     char     in_name[ERHAI_MIL_MAX_NAME];
     char     out_name[ERHAI_MIL_MAX_NAME];
@@ -294,10 +294,21 @@ typedef struct {
     uint32_t in_shape[4];  /* NCHW for 4D, or [1,1,M,K] / [M,K] */
     uint32_t out_ndims;
     uint32_t out_shape[4]; /* NCHW for 4D, or [M,N] for 2D */
+    uint32_t num_inputs;
+    char     in_names[ERHAI_ML_VIS_MAX_IO][ERHAI_MIL_MAX_NAME];
+    uint32_t in_ndims_arr[ERHAI_ML_VIS_MAX_IO];
+    uint32_t in_shapes[ERHAI_ML_VIS_MAX_IO][4];
+    uint32_t num_outputs;
+    char     out_names[ERHAI_ML_VIS_MAX_IO][ERHAI_MIL_MAX_NAME];
+    uint32_t out_ndims_arr[ERHAI_ML_VIS_MAX_IO];
+    uint32_t out_shapes[ERHAI_ML_VIS_MAX_IO][4];
     uint32_t num_conv_ops;
     uint32_t num_dw_ops;
     uint32_t num_pw_ops;
     uint32_t num_bn_folded;
+    uint32_t num_quant_decompressed;
+    uint32_t num_rmsnorm_ops;
+    uint32_t num_sdpa_ops;
     uint32_t num_total_ops;
     uint32_t num_consts;
     uint32_t num_slots;

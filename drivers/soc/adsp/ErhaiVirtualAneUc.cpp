@@ -812,8 +812,19 @@ public:
                 return kIOReturnBadArgument;
             }
             virtEvalIn.program_handle = static_cast<uint64_t>(ubuf[0]);
-            virtEvalIn.in_surface_id = ubuf[96u / 4u];
-            virtEvalIn.out_surface_id = ubuf[608u / 4u];
+            uint32_t nIn = 0u, nOut = 0u;
+            for (uint32_t i = 0u; i < ERHAI_ANE_MAX_IO; ++i) {
+                const uint32_t isid = ubuf[96u / 4u + i];
+                const uint32_t osid = ubuf[608u / 4u + i];
+                virtEvalIn.in_surface_ids[i] = isid;
+                virtEvalIn.out_surface_ids[i] = osid;
+                if (isid != 0u) nIn = i + 1u;
+                if (osid != 0u) nOut = i + 1u;
+            }
+            virtEvalIn.in_surface_id = virtEvalIn.in_surface_ids[0];
+            virtEvalIn.out_surface_id = virtEvalIn.out_surface_ids[0];
+            virtEvalIn.num_inputs = nIn;
+            virtEvalIn.num_outputs = nOut;
             virtEvalIn.flags = 0u;
             virtEvalIn.timeout_ms = ERHAI_ANE_DEFAULT_TIMEOUT_MS;
             haveVirtEval = true;
@@ -826,7 +837,8 @@ public:
                 haveFast = gAneState->lookupFastEval(fClientId, virtEvalIn.program_handle, &fastCfg);
             }
             IOLockUnlock(gAneLock);
-            if (haveFast && virtEvalIn.in_surface_id != virtEvalIn.out_surface_id) {
+            if (haveFast && virtEvalIn.num_inputs == 1u && virtEvalIn.num_outputs == 1u &&
+                virtEvalIn.in_surface_id != virtEvalIn.out_surface_id) {
                 int32_t dspRet = 0;
                 const IOReturn fkr = executeKernelFastEval(
                     fOwningTask, virtEvalIn.in_surface_id, virtEvalIn.out_surface_id,

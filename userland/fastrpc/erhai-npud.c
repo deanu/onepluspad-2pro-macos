@@ -174,6 +174,14 @@ typedef struct {
     uint64_t             program_handle;
     int                  surface_local_miss;
     erhai_ml_vis_plan_t  plan;
+    uint32_t             num_inputs;
+    uint32_t             num_outputs;
+    uint32_t             in_sizes[ERHAI_ML_VIS_MAX_IO];
+    uint32_t             in_offsets[ERHAI_ML_VIS_MAX_IO];
+    uint32_t             in_perm[ERHAI_ML_VIS_MAX_IO];
+    int                  in_perm_ready;
+    uint32_t             out_sizes[ERHAI_ML_VIS_MAX_IO];
+    uint32_t             out_offsets[ERHAI_ML_VIS_MAX_IO];
     uint32_t             in_bytes;
     uint32_t             out_bytes;
     npud_dma_t           plan_dma;
@@ -3034,6 +3042,67 @@ static int npud_read_iosurface_into(npud_daemon_t *d, uint32_t client_id,
     return (got >= len) ? 0 : EINVAL;
 }
 
+static size_t npud_query_iosurface_alloc_size(npud_daemon_t *d, uint32_t client_id,
+                                              uint32_t sid, int *local_miss_hint) {
+    if (sid == 0u) return 0u;
+    if (!local_miss_hint || !*local_miss_hint) {
+        IOSurfaceRef sf = IOSurfaceLookup(sid);
+        if (sf) {
+            size_t alloc = IOSurfaceGetAllocSize(sf);
+            CFRelease(sf);
+            return alloc;
+        }
+        if (local_miss_hint) *local_miss_hint = 1;
+    }
+    if (!d || d->ane_broker_conn == IO_OBJECT_NULL || client_id == 0u) return 0u;
+    uint64_t sc_in[4] = { client_id, sid, 0ull, 1ull };
+    uint64_t sc_out[2] = { 0ull, 0ull };
+    uint32_t sc_cnt = 2u;
+    uint8_t dummy = 0u;
+    size_t out_sz = 1u;
+    kern_return_t kr = IOConnectCallMethod(d->ane_broker_conn, ErhaiAneSelBrokerReadSurface,
+                                           sc_in, 4u, NULL, 0u, sc_out, &sc_cnt, &dummy, &out_sz);
+    if (kr != KERN_SUCCESS || sc_cnt < 2u) return 0u;
+    return (size_t)sc_out[1];
+}
+
+/* Resolve bijection perm[slot_idx] = req_idx matching IOSurface alloc sizes to MIL input sizes. */
+static int npud_resolve_multi_io_perm(uint32_t n, const uint32_t *need_sizes,
+                                      const size_t *alloc_sizes, uint32_t *out_perm) {
+    if (n == 0u || n > ERHAI_ML_VIS_MAX_IO) return EINVAL;
+    uint32_t cur[ERHAI_ML_VIS_MAX_IO];
+    uint32_t best[ERHAI_ML_VIS_MAX_IO];
+    for (uint32_t i = 0u; i < n; ++i) { cur[i] = i; best[i] = i; }
+    int found = 0;
+    uint64_t best_slack = UINT64_MAX;
+    /* Enumerate permutations via Heap's algorithm (n <= 4 -> at most 24 states). */
+    uint32_t c[ERHAI_ML_VIS_MAX_IO] = {0};
+    uint32_t idx = 0u;
+    for (;;) {
+        int ok = 1;
+        uint64_t slack = 0ull;
+        for (uint32_t i = 0u; i < n; ++i) {
+            size_t a = alloc_sizes[cur[i]];
+            if (a < (size_t)need_sizes[i]) { ok = 0; break; }
+            slack += (uint64_t)(a - (size_t)need_sizes[i]);
+        }
+        if (ok && (!found || slack < best_slack)) {
+            found = 1;
+            best_slack = slack;
+            for (uint32_t i = 0u; i < n; ++i) best[i] = cur[i];
+        }
+        while (idx < n && c[idx] >= idx) { c[idx] = 0u; idx++; }
+        if (idx >= n) break;
+        uint32_t sw = (idx & 1u) ? c[idx] : 0u;
+        uint32_t tmp = cur[sw]; cur[sw] = cur[idx]; cur[idx] = tmp;
+        c[idx]++;
+        idx = 0u;
+    }
+    if (!found) return EINVAL;
+    for (uint32_t i = 0u; i < n; ++i) out_perm[i] = best[i];
+    return 0;
+}
+
 static int npud_write_iosurface_fast(npud_daemon_t *d, uint32_t client_id,
                                      uint32_t sid, const void *buf, size_t len,
                                      int *local_miss_hint) {
@@ -3267,28 +3336,80 @@ static CFDataRef npud_build_vision_model_attrs_bplist(const erhai_mil_vision_inf
     CFStringRef kOutIdx  = npud_cf_ane_sym(h, "kANEFModelOutputSymbolIndexArrayKey", CFSTR("kANEFModelOutputSymbolIndexArray"));
     CFStringRef kProcMap = npud_cf_ane_sym(h, "kANEFModelProcedureNameToIDMapKey", CFSTR("kANEFModelProcedureNameToIDMapKey"));
 
-    CFStringRef inName = CFStringCreateWithCString(kCFAllocatorDefault,
-                                                   info->in_name[0] ? info->in_name : "input",
-                                                   kCFStringEncodingUTF8);
-    CFStringRef outName = CFStringCreateWithCString(kCFAllocatorDefault,
-                                                    info->out_name[0] ? info->out_name : "output",
-                                                    kCFStringEncodingUTF8);
+    uint32_t n_in  = (info->num_inputs >= 1u && info->num_inputs <= ERHAI_ML_VIS_MAX_IO) ? info->num_inputs : 1u;
+    uint32_t n_out = (info->num_outputs >= 1u && info->num_outputs <= ERHAI_ML_VIS_MAX_IO) ? info->num_outputs : 1u;
     int32_t zero32 = 0;
     CFNumberRef num0 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &zero32);
-    const void *inSymVals[1]  = { inName };
-    const void *outSymVals[1] = { outName };
-    const void *idxVals[1]    = { num0 };
-    CFArrayRef inSymsArr  = CFArrayCreate(kCFAllocatorDefault, inSymVals, 1, &kCFTypeArrayCallBacks);
-    CFArrayRef outSymsArr = CFArrayCreate(kCFAllocatorDefault, outSymVals, 1, &kCFTypeArrayCallBacks);
-    CFArrayRef idxArr     = CFArrayCreate(kCFAllocatorDefault, idxVals, 1, &kCFTypeArrayCallBacks);
+
+    CFMutableArrayRef inSymsArr  = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_in, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef inIdxArr   = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_in, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef liArr      = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_in, &kCFTypeArrayCallBacks);
+    for (uint32_t i = 0u; i < n_in; ++i) {
+        const char *nm = (info->num_inputs && info->in_names[i][0]) ? info->in_names[i]
+                         : (i == 0u && info->in_name[0] ? info->in_name : "input");
+        CFStringRef sym = CFStringCreateWithCString(kCFAllocatorDefault, nm, kCFStringEncodingUTF8);
+        int32_t idx32 = (int32_t)i;
+        CFNumberRef idxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idx32);
+        CFArrayAppendValue(inSymsArr, sym);
+        CFArrayAppendValue(inIdxArr, idxNum);
+        uint32_t inC = 1, inH = 1, inW = 1, inRS = 0, inPS = 0;
+        npud_vision_io_layout(info->num_inputs ? info->in_ndims_arr[i] : info->in_ndims,
+                              info->num_inputs ? info->in_shapes[i] : info->in_shape,
+                              &inC, &inH, &inW, &inRS, &inPS, NULL);
+        CFMutableDictionaryRef liveIn = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                                  &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(liveIn, CFSTR("Name"), sym);
+        CFDictionarySetValue(liveIn, CFSTR("Symbol"), sym);
+        CFDictionarySetValue(liveIn, CFSTR("Type"), CFSTR("Float16"));
+        npud_cf_dict_set_s32(liveIn, CFSTR("BatchSize"), 1);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Channels"), (int32_t)inC);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Height"), (int32_t)inH);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Width"), (int32_t)inW);
+        npud_cf_dict_set_s32(liveIn, CFSTR("RowStride"), (int32_t)inRS);
+        npud_cf_dict_set_s32(liveIn, CFSTR("PlaneStride"), (int32_t)inPS);
+        CFArrayAppendValue(liArr, liveIn);
+        CFRelease(liveIn); CFRelease(idxNum); CFRelease(sym);
+    }
+
+    CFMutableArrayRef outSymsArr = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_out, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef outIdxArr  = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_out, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef loArr      = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)n_out, &kCFTypeArrayCallBacks);
+    for (uint32_t o = 0u; o < n_out; ++o) {
+        const char *nm = (info->num_outputs && info->out_names[o][0]) ? info->out_names[o]
+                         : (o == 0u && info->out_name[0] ? info->out_name : "output");
+        CFStringRef sym = CFStringCreateWithCString(kCFAllocatorDefault, nm, kCFStringEncodingUTF8);
+        int32_t idx32 = (int32_t)o;
+        CFNumberRef idxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idx32);
+        CFArrayAppendValue(outSymsArr, sym);
+        CFArrayAppendValue(outIdxArr, idxNum);
+        uint32_t outC = 1, outH = 1, outW = 1, outRS = 0, outPS = 0;
+        npud_vision_io_layout(info->num_outputs ? info->out_ndims_arr[o] : info->out_ndims,
+                              info->num_outputs ? info->out_shapes[o] : info->out_shape,
+                              &outC, &outH, &outW, &outRS, &outPS, NULL);
+        CFMutableDictionaryRef liveOut = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                   &kCFTypeDictionaryKeyCallBacks,
+                                                                   &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(liveOut, CFSTR("Name"), sym);
+        CFDictionarySetValue(liveOut, CFSTR("Symbol"), sym);
+        CFDictionarySetValue(liveOut, CFSTR("Type"), CFSTR("Float16"));
+        npud_cf_dict_set_s32(liveOut, CFSTR("BatchSize"), 1);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Channels"), (int32_t)outC);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Height"), (int32_t)outH);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Width"), (int32_t)outW);
+        npud_cf_dict_set_s32(liveOut, CFSTR("RowStride"), (int32_t)outRS);
+        npud_cf_dict_set_s32(liveOut, CFSTR("PlaneStride"), (int32_t)outPS);
+        CFArrayAppendValue(loArr, liveOut);
+        CFRelease(liveOut); CFRelease(idxNum); CFRelease(sym);
+    }
 
     CFMutableDictionaryRef proc0 = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                              &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(proc0, kInSyms, inSymsArr);
     CFDictionarySetValue(proc0, kOutSyms, outSymsArr);
-    CFDictionarySetValue(proc0, kInIdx, idxArr);
-    CFDictionarySetValue(proc0, kOutIdx, idxArr);
+    CFDictionarySetValue(proc0, kInIdx, inIdxArr);
+    CFDictionarySetValue(proc0, kOutIdx, outIdxArr);
     CFDictionarySetValue(proc0, CFSTR("ANEFModelProcedureName"), CFSTR("main"));
     CFDictionarySetValue(proc0, CFSTR("ANEFModelProcedureID"), num0);
 
@@ -3305,46 +3426,10 @@ static CFDataRef npud_build_vision_model_attrs_bplist(const erhai_mil_vision_inf
                                                             &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(desc, kInSyms, inSymsArr);
     CFDictionarySetValue(desc, kOutSyms, outSymsArr);
-    CFDictionarySetValue(desc, kInIdx, idxArr);
-    CFDictionarySetValue(desc, kOutIdx, idxArr);
+    CFDictionarySetValue(desc, kInIdx, inIdxArr);
+    CFDictionarySetValue(desc, kOutIdx, outIdxArr);
     CFDictionarySetValue(desc, kProcs, procsArr);
     CFDictionarySetValue(desc, kProcMap, procMap);
-
-    uint32_t inC = 1, inH = 1, inW = 1, inRS = 0, inPS = 0;
-    uint32_t outC = 1, outH = 1, outW = 1, outRS = 0, outPS = 0;
-    npud_vision_io_layout(info->in_ndims, info->in_shape, &inC, &inH, &inW, &inRS, &inPS, NULL);
-    npud_vision_io_layout(info->out_ndims, info->out_shape, &outC, &outH, &outW, &outRS, &outPS, NULL);
-
-    CFMutableDictionaryRef liveIn = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                              &kCFTypeDictionaryKeyCallBacks,
-                                                              &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(liveIn, CFSTR("Name"), inName);
-    CFDictionarySetValue(liveIn, CFSTR("Symbol"), inName);
-    CFDictionarySetValue(liveIn, CFSTR("Type"), CFSTR("Float16"));
-    npud_cf_dict_set_s32(liveIn, CFSTR("BatchSize"), 1);
-    npud_cf_dict_set_s32(liveIn, CFSTR("Channels"), (int32_t)inC);
-    npud_cf_dict_set_s32(liveIn, CFSTR("Height"), (int32_t)inH);
-    npud_cf_dict_set_s32(liveIn, CFSTR("Width"), (int32_t)inW);
-    npud_cf_dict_set_s32(liveIn, CFSTR("RowStride"), (int32_t)inRS);
-    npud_cf_dict_set_s32(liveIn, CFSTR("PlaneStride"), (int32_t)inPS);
-
-    CFMutableDictionaryRef liveOut = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                               &kCFTypeDictionaryKeyCallBacks,
-                                                               &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(liveOut, CFSTR("Name"), outName);
-    CFDictionarySetValue(liveOut, CFSTR("Symbol"), outName);
-    CFDictionarySetValue(liveOut, CFSTR("Type"), CFSTR("Float16"));
-    npud_cf_dict_set_s32(liveOut, CFSTR("BatchSize"), 1);
-    npud_cf_dict_set_s32(liveOut, CFSTR("Channels"), (int32_t)outC);
-    npud_cf_dict_set_s32(liveOut, CFSTR("Height"), (int32_t)outH);
-    npud_cf_dict_set_s32(liveOut, CFSTR("Width"), (int32_t)outW);
-    npud_cf_dict_set_s32(liveOut, CFSTR("RowStride"), (int32_t)outRS);
-    npud_cf_dict_set_s32(liveOut, CFSTR("PlaneStride"), (int32_t)outPS);
-
-    const void *liVals[1] = { liveIn };
-    const void *loVals[1] = { liveOut };
-    CFArrayRef liArr = CFArrayCreate(kCFAllocatorDefault, liVals, 1, &kCFTypeArrayCallBacks);
-    CFArrayRef loArr = CFArrayCreate(kCFAllocatorDefault, loVals, 1, &kCFTypeArrayCallBacks);
 
     CFMutableDictionaryRef netSt = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                              &kCFTypeDictionaryKeyCallBacks,
@@ -3393,10 +3478,10 @@ static CFDataRef npud_build_vision_model_attrs_bplist(const erhai_mil_vision_inf
     }
 
     CFRelease(root); CFRelease(nsArr); CFRelease(netSt);
-    CFRelease(loArr); CFRelease(liArr); CFRelease(liveOut); CFRelease(liveIn);
+    CFRelease(loArr); CFRelease(liArr);
     CFRelease(desc); CFRelease(procMap); CFRelease(procsArr); CFRelease(proc0);
-    CFRelease(idxArr); CFRelease(outSymsArr); CFRelease(inSymsArr);
-    CFRelease(num0); CFRelease(outName); CFRelease(inName);
+    CFRelease(outIdxArr); CFRelease(inIdxArr); CFRelease(outSymsArr); CFRelease(inSymsArr);
+    CFRelease(num0);
     return json_data;
 }
 
@@ -3902,29 +3987,63 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                 } else {
                     memset(vslot, 0, sizeof(*vslot));
                     vslot->used = 1;
-                    uint32_t in_rs = 0u, in_ps = 0u, in_tot = 0u;
-                    uint32_t out_rs = 0u, out_ps = 0u, out_tot = 0u;
-                    npud_vision_io_layout(vinfo.in_ndims, vinfo.in_shape,
-                                          NULL, NULL, NULL, &in_rs, &in_ps, &in_tot);
-                    npud_vision_io_layout(vinfo.out_ndims, vinfo.out_shape,
-                                          NULL, NULL, NULL, &out_rs, &out_ps, &out_tot);
-                    if (vplan.in_is_nchw && vplan.in_H == 1u && vplan.in_W == 1u) {
-                        vplan.in_row_stride_elems = 1u;
-                        vplan.in_plane_stride_elems = 1u;
-                    } else {
-                        vplan.in_row_stride_elems = in_rs / 2u;
-                        vplan.in_plane_stride_elems = in_ps / 2u;
+                    uint32_t n_in = (vplan.num_inputs >= 1u && vplan.num_inputs <= ERHAI_ML_VIS_MAX_IO) ? vplan.num_inputs : 1u;
+                    uint32_t n_out = (vplan.num_outputs >= 1u && vplan.num_outputs <= ERHAI_ML_VIS_MAX_IO) ? vplan.num_outputs : 1u;
+                    vslot->num_inputs = n_in;
+                    vslot->num_outputs = n_out;
+                    uint32_t in_off = 0u;
+                    for (uint32_t ii = 0u; ii < n_in; ++ii) {
+                        uint32_t rs = 0u, ps = 0u, tot = 0u;
+                        npud_vision_io_layout(vinfo.num_inputs ? vinfo.in_ndims_arr[ii] : vinfo.in_ndims,
+                                              vinfo.num_inputs ? vinfo.in_shapes[ii] : vinfo.in_shape,
+                                              NULL, NULL, NULL, &rs, &ps, &tot);
+                        uint32_t ih = vplan.num_inputs ? vplan.in_dims[ii][0] : vplan.in_H;
+                        uint32_t iw = vplan.num_inputs ? vplan.in_dims[ii][1] : vplan.in_W;
+                        uint32_t inchw = vplan.num_inputs ? vplan.in_is_nchw_arr[ii] : vplan.in_is_nchw;
+                        if (inchw && ih == 1u && iw == 1u) {
+                            vplan.in_row_strides[ii] = 1u;
+                            vplan.in_plane_strides[ii] = 1u;
+                        } else {
+                            vplan.in_row_strides[ii] = rs / 2u;
+                            vplan.in_plane_strides[ii] = ps / 2u;
+                        }
+                        in_off = (in_off + 63u) & ~63u;
+                        vplan.in_byte_offsets[ii] = in_off;
+                        vslot->in_offsets[ii] = in_off;
+                        vslot->in_sizes[ii] = tot;
+                        in_off += tot;
                     }
-                    if (vplan.out_is_nchw && vplan.out_H == 1u && vplan.out_W == 1u) {
-                        vplan.out_row_stride_elems = 1u;
-                        vplan.out_plane_stride_elems = 1u;
-                    } else {
-                        vplan.out_row_stride_elems = out_rs / 2u;
-                        vplan.out_plane_stride_elems = out_ps / 2u;
+                    vplan.in_row_stride_elems = vplan.in_row_strides[0];
+                    vplan.in_plane_stride_elems = vplan.in_plane_strides[0];
+
+                    uint32_t out_off = 0u;
+                    for (uint32_t oi = 0u; oi < n_out; ++oi) {
+                        uint32_t rs = 0u, ps = 0u, tot = 0u;
+                        npud_vision_io_layout(vinfo.num_outputs ? vinfo.out_ndims_arr[oi] : vinfo.out_ndims,
+                                              vinfo.num_outputs ? vinfo.out_shapes[oi] : vinfo.out_shape,
+                                              NULL, NULL, NULL, &rs, &ps, &tot);
+                        uint32_t oh = vplan.num_outputs ? vplan.out_dims[oi][0] : vplan.out_H;
+                        uint32_t ow = vplan.num_outputs ? vplan.out_dims[oi][1] : vplan.out_W;
+                        uint32_t onchw = vplan.num_outputs ? vplan.out_is_nchw_arr[oi] : vplan.out_is_nchw;
+                        if (onchw && oh == 1u && ow == 1u) {
+                            vplan.out_row_strides[oi] = 1u;
+                            vplan.out_plane_strides[oi] = 1u;
+                        } else {
+                            vplan.out_row_strides[oi] = rs / 2u;
+                            vplan.out_plane_strides[oi] = ps / 2u;
+                        }
+                        out_off = (out_off + 63u) & ~63u;
+                        vplan.out_byte_offsets[oi] = out_off;
+                        vslot->out_offsets[oi] = out_off;
+                        vslot->out_sizes[oi] = tot;
+                        out_off += tot;
                     }
+                    vplan.out_row_stride_elems = vplan.out_row_strides[0];
+                    vplan.out_plane_stride_elems = vplan.out_plane_strides[0];
+
                     vslot->plan = vplan;
-                    vslot->in_bytes = in_tot;
-                    vslot->out_bytes = out_tot;
+                    vslot->in_bytes = in_off ? in_off : 64u;
+                    vslot->out_bytes = out_off ? out_off : 64u;
                     uint32_t scratch_bytes = (vinfo.total_slot_bytes <= 6750000ull)
                         ? 4096u
                         : (uint32_t)(vinfo.total_slot_bytes + 65536u);
@@ -3982,11 +4101,14 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                        (unsigned long long)handle, plan.num_layers,
                        info.batch_m, info.in_k, info.batch_m, info.out_n, packed_wts_len);
             } else {
-                printf("[erhai-npud] virt-LOAD: handle=0x%llx MLProgram Vision %u ops [%u,%u,%u]->[%u,%u,%u] slots=%u packed_wts=%u B\n",
+                printf("[erhai-npud] virt-LOAD: handle=0x%llx MLProgram Vision %u ops in=%u out=%u [%u,%u,%u]->[%u,%u,%u] slots=%u q=%u rms=%u sdpa=%u packed_wts=%u B\n",
                        (unsigned long long)handle, vplan.num_ops,
+                       vinfo.num_inputs ? vinfo.num_inputs : 1u,
+                       vinfo.num_outputs ? vinfo.num_outputs : 1u,
                        vplan.in_C, vplan.in_H, vplan.in_W,
                        vplan.out_C, vplan.out_H, vplan.out_W,
-                       vplan.num_slots, packed_wts_len);
+                       vplan.num_slots, vinfo.num_quant_decompressed,
+                       vinfo.num_rmsnorm_ops, vinfo.num_sdpa_ops, packed_wts_len);
             }
             fflush(stdout);
         } else {
@@ -4121,49 +4243,77 @@ static void npud_ane_handle_virt_eval(npud_daemon_t *d, const ErhaiAneBrokerJobO
         d->last_active_us = npud_now_us();
     } else {
         /* Vision DAG execution (HMX 32x32 FP16 + 6xHVX 128B in 8 MiB VTCM) */
-        d->active_dsp_ops++;
-        npud_ensure_awake_locked(d);
-        uint64_t t_lock = prof ? npud_now_us() : 0ull;
+        uint32_t req_in  = ein->num_inputs  ? ein->num_inputs  : 1u;
+        uint32_t req_out = ein->num_outputs ? ein->num_outputs : 1u;
+        if (req_in != vslot->num_inputs || req_out != vslot->num_outputs) {
+            rc = EINVAL;
+        } else {
+            d->active_dsp_ops++;
+            npud_ensure_awake_locked(d);
+            uint64_t t_lock = prof ? npud_now_us() : 0ull;
 
-        rc = npud_read_iosurface_into(d, job->client_id, ein->in_surface_id,
-                                      vslot->in_dma.buf, vslot->in_bytes,
-                                      &vslot->surface_local_miss);
-        uint64_t t_read = prof ? npud_now_us() : 0ull;
-
-        if (rc == 0) {
-            if (prof) {
-                ((erhai_ml_vis_plan_t *)vslot->plan_dma.buf)->flags |= ERHAI_ML_FLAG_PROFILE;
+            if (vslot->num_inputs > 1u && ein->num_inputs == vslot->num_inputs && !vslot->in_perm_ready) {
+                size_t allocs[ERHAI_ML_VIS_MAX_IO] = {0};
+                for (uint32_t k = 0u; k < vslot->num_inputs; ++k) {
+                    allocs[k] = npud_query_iosurface_alloc_size(d, job->client_id,
+                                                                ein->in_surface_ids[k],
+                                                                &vslot->surface_local_miss);
+                }
+                rc = npud_resolve_multi_io_perm(vslot->num_inputs, vslot->in_sizes,
+                                                allocs, vslot->in_perm);
+                if (rc == 0) vslot->in_perm_ready = 1;
             }
-            npud_dma_t ins[3]  = { vslot->plan_dma, vslot->in_dma, vslot->weights_dma };
-            npud_dma_t outs[3] = { vslot->scratch_dma, vslot->out_dma, vslot->stats_dma };
-            rc = npud_invoke_ml_locked(d, ERHAI_ML_METHOD_VISION_F16_EXEC, ins, 3u, outs, 3u);
-            /* Vision DAG uses VTCM directly; invalidate cached MLP VTCM epoch so next MLP reloads cleanly */
-            d->ml_vtcm_epoch++;
-        }
-        uint64_t t_rpc = prof ? npud_now_us() : 0ull;
+            for (uint32_t ii = 0u; ii < vslot->num_inputs && rc == 0; ++ii) {
+                uint32_t req_idx = (vslot->num_inputs > 1u && vslot->in_perm_ready) ? vslot->in_perm[ii] : ii;
+                uint32_t sid = ein->num_inputs ? ein->in_surface_ids[req_idx] : ein->in_surface_id;
+                if (sid == 0u) { rc = EINVAL; break; }
+                rc = npud_read_iosurface_into(d, job->client_id, sid,
+                                              (uint8_t *)vslot->in_dma.buf + vslot->in_offsets[ii],
+                                              vslot->in_sizes[ii],
+                                              &vslot->surface_local_miss);
+            }
+            uint64_t t_read = prof ? npud_now_us() : 0ull;
 
-        if (rc == 0) {
-            rc = npud_write_iosurface_fast(d, job->client_id, ein->out_surface_id,
-                                           vslot->out_dma.buf, vslot->out_bytes,
-                                           &vslot->surface_local_miss);
             if (rc == 0) {
-                uint64_t t_write = npud_now_us();
-                comp->result.virt_eval.hw_exec_ns = (t_write - t0) * 1000ull;
                 if (prof) {
-                    const erhai_ml_stats_t *st = (const erhai_ml_stats_t *)vslot->stats_dma.buf;
-                    prof->sum_lock_us  += (t_lock - t0);
-                    prof->sum_read_us  += (t_read - t_lock);
-                    prof->sum_rpc_us   += (t_rpc - t_read);
-                    prof->sum_write_us += (t_write - t_rpc);
-                    prof->sum_dsp_us   += (st->dsp_hw_ticks * 1000ull) / 19200ull;
-                    prof->sum_cycles   += st->dsp_cycles;
-                    prof->last_hmx      = st->used_hmx;
-                    prof->last_tiles    = st->hmx_tiles;
+                    ((erhai_ml_vis_plan_t *)vslot->plan_dma.buf)->flags |= ERHAI_ML_FLAG_PROFILE;
+                }
+                npud_dma_t ins[3]  = { vslot->plan_dma, vslot->in_dma, vslot->weights_dma };
+                npud_dma_t outs[3] = { vslot->scratch_dma, vslot->out_dma, vslot->stats_dma };
+                rc = npud_invoke_ml_locked(d, ERHAI_ML_METHOD_VISION_F16_EXEC, ins, 3u, outs, 3u);
+                /* Vision DAG uses VTCM directly; invalidate cached MLP VTCM epoch so next MLP reloads cleanly */
+                d->ml_vtcm_epoch++;
+            }
+            uint64_t t_rpc = prof ? npud_now_us() : 0ull;
+
+            if (rc == 0) {
+                for (uint32_t oi = 0u; oi < vslot->num_outputs && rc == 0; ++oi) {
+                    uint32_t sid = ein->num_outputs ? ein->out_surface_ids[oi] : ein->out_surface_id;
+                    if (sid == 0u) { rc = EINVAL; break; }
+                    rc = npud_write_iosurface_fast(d, job->client_id, sid,
+                                                   (const uint8_t *)vslot->out_dma.buf + vslot->out_offsets[oi],
+                                                   vslot->out_sizes[oi],
+                                                   &vslot->surface_local_miss);
+                }
+                if (rc == 0) {
+                    uint64_t t_write = npud_now_us();
+                    comp->result.virt_eval.hw_exec_ns = (t_write - t0) * 1000ull;
+                    if (prof) {
+                        const erhai_ml_stats_t *st = (const erhai_ml_stats_t *)vslot->stats_dma.buf;
+                        prof->sum_lock_us  += (t_lock - t0);
+                        prof->sum_read_us  += (t_read - t_lock);
+                        prof->sum_rpc_us   += (t_rpc - t_read);
+                        prof->sum_write_us += (t_write - t_rpc);
+                        prof->sum_dsp_us   += (st->dsp_hw_ticks * 1000ull) / 19200ull;
+                        prof->sum_cycles   += st->dsp_cycles;
+                        prof->last_hmx      = st->used_hmx;
+                        prof->last_tiles    = st->hmx_tiles;
+                    }
                 }
             }
+            d->active_dsp_ops--;
+            d->last_active_us = npud_now_us();
         }
-        d->active_dsp_ops--;
-        d->last_active_us = npud_now_us();
     }
     pthread_mutex_unlock(&d->dsp_lock);
     comp->status = rc;

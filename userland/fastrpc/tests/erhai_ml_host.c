@@ -1748,6 +1748,193 @@ static void test_unet_fpn_decoder_regression(void)
     free(in); free(out); free(wts); free(scratch);
 }
 
+static void test_apple_intelligence_ops_rms_sdpa_slice_multi_io(void)
+{
+    /* Multi-input (x [1,8,64], attn_mask [1,1,8,8]) + multi-output (y [1,8,64], y_slice [1,4,16])
+     * DAG: RMSNorm -> Transpose([1,8,2,32]->[1,2,8,32]) -> SDPA(with mask) -> Transpose -> Out0 & Slice -> Out1 */
+    const uint32_t S = 8u, D = 64u, H = 2u, Dh = 32u;
+    erhai_ml_vis_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.num_threads = 6u;
+    plan.num_inputs = 2u;
+    plan.num_outputs = 2u;
+
+    /* Input 0: x [H=1, W=S, C=D] packed at byte offset 0 */
+    plan.in_slots[0] = 0u;
+    plan.in_dims[0][0] = 1u; plan.in_dims[0][1] = S; plan.in_dims[0][2] = D;
+    plan.in_is_nchw_arr[0] = 0u;
+    plan.in_row_strides[0] = D; plan.in_plane_strides[0] = S * D;
+    plan.in_byte_offsets[0] = 0u;
+
+    /* Input 1: attn_mask [H=1, W=S, C=S] packed at byte offset 2048 */
+    plan.in_slots[1] = 1u;
+    plan.in_dims[1][0] = 1u; plan.in_dims[1][1] = S; plan.in_dims[1][2] = S;
+    plan.in_is_nchw_arr[1] = 0u;
+    plan.in_row_strides[1] = S; plan.in_plane_strides[1] = S * S;
+    plan.in_byte_offsets[1] = 2048u;
+
+    /* Output 0: sdpa_out [1, S, D] at byte offset 0 */
+    plan.out_slots[0] = 5u;
+    plan.out_dims[0][0] = 1u; plan.out_dims[0][1] = S; plan.out_dims[0][2] = D;
+    plan.out_is_nchw_arr[0] = 0u;
+    plan.out_row_strides[0] = D; plan.out_plane_strides[0] = S * D;
+    plan.out_byte_offsets[0] = 0u;
+
+    /* Output 1: sliced [1, 4, 16] at byte offset 2048 */
+    plan.out_slots[1] = 6u;
+    plan.out_dims[1][0] = 1u; plan.out_dims[1][1] = 4u; plan.out_dims[1][2] = 16u;
+    plan.out_is_nchw_arr[1] = 0u;
+    plan.out_row_strides[1] = 16u; plan.out_plane_strides[1] = 4u * 16u;
+    plan.out_byte_offsets[1] = 2048u;
+
+    /* Legacy fields from IO 0 */
+    plan.in_slot = 0u; plan.out_slot = 5u;
+    plan.in_H = 1u; plan.in_W = S; plan.in_C = D;
+    plan.out_H = 1u; plan.out_W = S; plan.out_C = D;
+    plan.in_row_stride_elems = D; plan.in_plane_stride_elems = S * D;
+    plan.out_row_stride_elems = D; plan.out_plane_stride_elems = S * D;
+
+    plan.num_slots = 7u;
+    for (uint32_t s = 0u; s < 7u; ++s) plan.slot_elems[s] = 1024u;
+
+    /* Op 0: RMSNorm slot 0 -> slot 2 */
+    plan.ops[0].op = ERHAI_ML_VIS_OP_RMS_NORM;
+    plan.ops[0].in0 = 0u; plan.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[0].in2 = ERHAI_ML_VIS_SLOT_NONE; plan.ops[0].in3 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[0].out = 2u;
+    plan.ops[0].in_H = 1u; plan.ops[0].in_W = S; plan.ops[0].in_C = D;
+    plan.ops[0].out_H = 1u; plan.ops[0].out_W = S; plan.ops[0].out_C = D;
+    plan.ops[0].aux = 1u; /* has weight */
+    plan.ops[0].w_off = 64u;
+    plan.ops[0].scalar_val = 1e-5f;
+
+    /* Op 1: Transpose [1, S, H, Dh] -> [1, H, S, Dh] (slot 2 -> slot 3) */
+    plan.ops[1].op = ERHAI_ML_VIS_OP_TRANSPOSE;
+    plan.ops[1].in0 = 2u; plan.ops[1].in1 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[1].in2 = ERHAI_ML_VIS_SLOT_NONE; plan.ops[1].in3 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[1].out = 3u;
+    plan.ops[1].in_H = 1u; plan.ops[1].in_W = S; plan.ops[1].in_C = D;
+    plan.ops[1].out_H = H; plan.ops[1].out_W = S; plan.ops[1].out_C = Dh;
+    plan.ops[1].aux = 4u;
+    plan.ops[1].dim_in[0] = 1u; plan.ops[1].dim_in[1] = S; plan.ops[1].dim_in[2] = H; plan.ops[1].dim_in[3] = Dh;
+    plan.ops[1].perm[0] = 0u; plan.ops[1].perm[1] = 2u; plan.ops[1].perm[2] = 1u; plan.ops[1].perm[3] = 3u;
+
+    /* Op 2: SDPA(q=slot3, k=slot3, v=slot3, mask=slot1) -> slot 4 */
+    plan.ops[2].op = ERHAI_ML_VIS_OP_SDPA;
+    plan.ops[2].in0 = 3u; plan.ops[2].in1 = 3u; plan.ops[2].in2 = 3u; plan.ops[2].in3 = 1u;
+    plan.ops[2].out = 4u;
+    plan.ops[2].in_H = H; plan.ops[2].in_W = S; plan.ops[2].in_C = Dh;
+    plan.ops[2].out_H = H; plan.ops[2].out_W = S; plan.ops[2].out_C = Dh;
+    plan.ops[2].kH = S; plan.ops[2].kW = H;
+    plan.ops[2].stride_h = 1u; plan.ops[2].stride_w = S;
+    plan.ops[2].aux = 1u; /* has_mask */
+    plan.ops[2].scalar_val = 0.0f; /* default 1/sqrt(Dh) */
+
+    /* Op 3: Transpose [1, H, S, Dh] -> [1, S, H, Dh] (slot 4 -> slot 5) */
+    plan.ops[3].op = ERHAI_ML_VIS_OP_TRANSPOSE;
+    plan.ops[3].in0 = 4u; plan.ops[3].in1 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[3].in2 = ERHAI_ML_VIS_SLOT_NONE; plan.ops[3].in3 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[3].out = 5u;
+    plan.ops[3].in_H = H; plan.ops[3].in_W = S; plan.ops[3].in_C = Dh;
+    plan.ops[3].out_H = 1u; plan.ops[3].out_W = S; plan.ops[3].out_C = D;
+    plan.ops[3].aux = 4u;
+    plan.ops[3].dim_in[0] = 1u; plan.ops[3].dim_in[1] = H; plan.ops[3].dim_in[2] = S; plan.ops[3].dim_in[3] = Dh;
+    plan.ops[3].perm[0] = 0u; plan.ops[3].perm[1] = 2u; plan.ops[3].perm[2] = 1u; plan.ops[3].perm[3] = 3u;
+
+    /* Op 4: Slice [1, S, D] begin=[0, 2, 8] size=[1, 4, 16] (slot 5 -> slot 6) */
+    plan.ops[4].op = ERHAI_ML_VIS_OP_SLICE;
+    plan.ops[4].in0 = 5u; plan.ops[4].in1 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[4].in2 = ERHAI_ML_VIS_SLOT_NONE; plan.ops[4].in3 = ERHAI_ML_VIS_SLOT_NONE;
+    plan.ops[4].out = 6u;
+    plan.ops[4].in_H = 1u; plan.ops[4].in_W = S; plan.ops[4].in_C = D;
+    plan.ops[4].out_H = 1u; plan.ops[4].out_W = 4u; plan.ops[4].out_C = 16u;
+    plan.ops[4].aux = 3u;
+    plan.ops[4].dim_in[0] = 1u; plan.ops[4].dim_in[1] = S; plan.ops[4].dim_in[2] = D;
+    plan.ops[4].perm[0] = 0u; plan.ops[4].perm[1] = 2u; plan.ops[4].perm[2] = 8u;
+    plan.ops[4].slice_sz[0] = 1u; plan.ops[4].slice_sz[1] = 4u; plan.ops[4].slice_sz[2] = 16u;
+
+    plan.num_ops = 5u;
+
+    uint8_t *in_buf = (uint8_t *)calloc(1u, 4096u);
+    uint8_t *out_buf = (uint8_t *)calloc(1u, 4096u);
+    uint8_t *wts = (uint8_t *)calloc(1u, 512u);
+    uint8_t *scratch = (uint8_t *)calloc(1u, 65536u);
+    erhai_ml_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    uint16_t *x_fp16 = (uint16_t *)(in_buf + 0u);
+    uint16_t *m_fp16 = (uint16_t *)(in_buf + 2048u);
+    uint16_t *g_fp16 = (uint16_t *)(wts + 64u);
+    for (uint32_t i = 0u; i < S * D; ++i)
+        x_fp16[i] = host_f32_to_fp16(sinf((float)i * 0.13f) * 0.8f);
+    for (uint32_t r = 0u; r < S; ++r)
+        for (uint32_t c = 0u; c < S; ++c)
+            m_fp16[r * S + c] = host_f32_to_fp16((c <= r) ? 0.0f : -1e4f);
+    for (uint32_t c = 0u; c < D; ++c)
+        g_fp16[c] = host_f32_to_fp16(0.75f + 0.01f * (float)c);
+
+    erhai_ml_remote_arg_t bufs[6] = {
+        { .buf = { &plan, (uint32_t)sizeof(plan) } },
+        { .buf = { in_buf, 4096u } },
+        { .buf = { wts, 512u } },
+        { .buf = { scratch, 65536u } },
+        { .buf = { out_buf, 4096u } },
+        { .buf = { &stats, (uint32_t)sizeof(stats) } },
+    };
+    uint32_t sc = erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3u, 3u);
+    assert(erhai_ml_skel_handle_invoke(1u, sc, bufs) == 0);
+
+    /* FP32 reference */
+    float rms_ref[S * D];
+    for (uint32_t s = 0u; s < S; ++s) {
+        float ss = 0.0f;
+        for (uint32_t c = 0u; c < D; ++c) {
+            float v = host_fp16_to_f32(x_fp16[s * D + c]);
+            ss += v * v;
+        }
+        float inv = 1.0f / sqrtf(ss / (float)D + 1e-5f);
+        for (uint32_t c = 0u; c < D; ++c)
+            rms_ref[s * D + c] = host_fp16_to_f32(x_fp16[s * D + c]) * inv * host_fp16_to_f32(g_fp16[c]);
+    }
+    float out0_ref[S * D];
+    float scale = 1.0f / sqrtf((float)Dh);
+    for (uint32_t h = 0u; h < H; ++h) {
+        for (uint32_t q = 0u; q < S; ++q) {
+            float scores[S], mx = -1e30f;
+            for (uint32_t k = 0u; k < S; ++k) {
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < Dh; ++d)
+                    dot += rms_ref[q * D + h * Dh + d] * rms_ref[k * D + h * Dh + d];
+                scores[k] = dot * scale + host_fp16_to_f32(m_fp16[q * S + k]);
+                if (scores[k] > mx) mx = scores[k];
+            }
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < S; ++k) { scores[k] = expf(scores[k] - mx); sum += scores[k]; }
+            for (uint32_t d = 0u; d < Dh; ++d) {
+                float acc = 0.0f;
+                for (uint32_t k = 0u; k < S; ++k)
+                    acc += (scores[k] / sum) * rms_ref[k * D + h * Dh + d];
+                out0_ref[q * D + h * Dh + d] = acc;
+            }
+        }
+    }
+    float out0_got[S * D];
+    const uint16_t *o0 = (const uint16_t *)(out_buf + 0u);
+    for (uint32_t i = 0u; i < S * D; ++i) out0_got[i] = host_fp16_to_f32(o0[i]);
+    assert(host_cosine_f32(out0_ref, out0_got, S * D) >= 0.9999);
+
+    float out1_ref[4u * 16u], out1_got[4u * 16u];
+    const uint16_t *o1 = (const uint16_t *)(out_buf + 2048u);
+    for (uint32_t r = 0u; r < 4u; ++r)
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            out1_ref[r * 16u + c] = out0_ref[(r + 2u) * D + (c + 8u)];
+            out1_got[r * 16u + c] = host_fp16_to_f32(o1[r * 16u + c]);
+        }
+    assert(host_cosine_f32(out1_ref, out1_got, 4u * 16u) >= 0.9999);
+
+    free(in_buf); free(out_buf); free(wts); free(scratch);
+}
+
 int main(void)
 {
     test_open_close_and_errors();
@@ -1769,6 +1956,7 @@ int main(void)
     test_vision_f16_exec();
     test_general_ai_ops_and_dags();
     test_unet_fpn_decoder_regression();
-    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16, GENERAL_AI_OPS, UNET_DECODER bit-exact)\n");
+    test_apple_intelligence_ops_rms_sdpa_slice_multi_io();
+    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16, GENERAL_AI_OPS, UNET_DECODER, APPLE_INTELLIGENCE_OPS bit-exact)\n");
     return 0;
 }

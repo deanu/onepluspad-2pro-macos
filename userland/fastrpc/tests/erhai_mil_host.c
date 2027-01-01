@@ -25,6 +25,18 @@
 #include "../erhai_mil_graph.h"
 #include "../erhai_npud_proto.h"
 
+extern int erhai_ml_skel_handle_invoke(erhai_u64_t h, erhai_u32_t sc, erhai_ml_remote_arg_t *pra);
+
+static uint16_t mil_test_f32_to_fp16(float f) {
+    uint32_t x; memcpy(&x, &f, 4u);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
 static void sleep_ms(uint32_t ms) {
     struct timespec ts;
     ts.tv_sec = (time_t)(ms / 1000u);
@@ -682,6 +694,144 @@ int main(int argc, char **argv) {
                 " } -> (y);\n}\n";
             assert(erhai_mil_parse_mlprogram_vision(mil_bad_perm, strlen(mil_bad_perm), tw, tw_len,
                                                     &vplan, NULL, NULL, &vinfo) == -EINVAL);
+
+            /* PR #9: Apple Intelligence ios18 quantized Transformer Block:
+             * 4-bit constexpr_lut_to_dense + 4-bit constexpr_blockwise_shift_scale +
+             * ios18 decomposed RMSNorm fusion + native SDPA + cast + expand_dims + squeeze +
+             * slice_by_size + 2 inputs (x, attn_mask) + 2 outputs (out, out_slice) */
+            {
+                const size_t qlen = 65536u;
+                uint8_t *qw = (uint8_t *)calloc(1u, qlen);
+                assert(qw != NULL);
+                /* Blob 0 @ 64: LUT indices [32, 32] uint4 -> 512 bytes (data_type=11) */
+                uint8_t *b0 = qw + 64u;
+                *(uint32_t *)(b0 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b0 + 4) = 11u;
+                *(uint64_t *)(b0 + 8) = 512u;
+                *(uint64_t *)(b0 + 16) = 64u + 64u;
+                for (uint32_t i = 0u; i < 512u; ++i) b0[64u + i] = (uint8_t)(((i * 3u) & 0xFu) | ((((i * 5u + 1u) & 0xFu) << 4)));
+                /* Blob 1 @ 1024: LUT table [1, 1, 16, 1] fp16 -> 32 bytes (data_type=1) */
+                uint8_t *b1 = qw + 1024u;
+                *(uint32_t *)(b1 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b1 + 4) = 1u;
+                *(uint64_t *)(b1 + 8) = 32u;
+                *(uint64_t *)(b1 + 16) = 1024u + 64u;
+                uint16_t *lut_tbl = (uint16_t *)(b1 + 64u);
+                for (uint32_t i = 0u; i < 16u; ++i) lut_tbl[i] = mil_test_f32_to_fp16(-0.15f + 0.02f * (float)i);
+                /* Blob 2 @ 2048: Blockwise uint4 data [32, 32] -> 512 bytes (data_type=11) */
+                uint8_t *b2 = qw + 2048u;
+                *(uint32_t *)(b2 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b2 + 4) = 11u;
+                *(uint64_t *)(b2 + 8) = 512u;
+                *(uint64_t *)(b2 + 16) = 2048u + 64u;
+                for (uint32_t i = 0u; i < 512u; ++i) b2[64u + i] = (uint8_t)(((i + 2u) & 0xFu) | ((((i + 7u) & 0xFu) << 4)));
+                /* Blob 3 @ 3072: Blockwise scale [32, 2] fp16 -> 128 bytes */
+                uint8_t *b3 = qw + 3072u;
+                *(uint32_t *)(b3 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b3 + 4) = 1u;
+                *(uint64_t *)(b3 + 8) = 128u;
+                *(uint64_t *)(b3 + 16) = 3072u + 64u;
+                uint16_t *sc_tbl = (uint16_t *)(b3 + 64u);
+                for (uint32_t i = 0u; i < 64u; ++i) sc_tbl[i] = mil_test_f32_to_fp16(0.02f + 0.001f * (float)(i & 7u));
+                /* Blob 4 @ 4096: Blockwise offset [32, 2] uint4 -> 32 bytes */
+                uint8_t *b4 = qw + 4096u;
+                *(uint32_t *)(b4 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b4 + 4) = 11u;
+                *(uint64_t *)(b4 + 8) = 32u;
+                *(uint64_t *)(b4 + 16) = 4096u + 64u;
+                for (uint32_t i = 0u; i < 32u; ++i) b4[64u + i] = 0x88u;
+                /* Blob 5 @ 5120: RMSNorm weight [32] fp16 -> 64 bytes */
+                uint8_t *b5 = qw + 5120u;
+                *(uint32_t *)(b5 + 0) = 0xDEADBEEFu;
+                *(uint32_t *)(b5 + 4) = 1u;
+                *(uint64_t *)(b5 + 8) = 64u;
+                *(uint64_t *)(b5 + 16) = 5120u + 64u;
+                uint16_t *rn_w = (uint16_t *)(b5 + 64u);
+                for (uint32_t i = 0u; i < 32u; ++i) rn_w[i] = mil_test_f32_to_fp16(0.9f + 0.005f * (float)i);
+
+                const char *mil_ai =
+                    "program(1.3)\n"
+                    "{\n"
+                    "    func main<ios18>(tensor<fp16, [1, 8, 32]> x, tensor<fp16, [1, 1, 8, 8]> attn_mask) {\n"
+                    "        tensor<uint4, [32, 32]> lut_idx = const()[val = tensor<uint4, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(64)))];\n"
+                    "        tensor<fp16, [1, 1, 16, 1]> lut_tab = const()[val = tensor<fp16, [1, 1, 16, 1]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(1024)))];\n"
+                    "        tensor<fp16, [32, 32]> w_lut = constexpr_lut_to_dense(indices = lut_idx, lut = lut_tab)[groupId = dict<uint32, uint64>({{2, 0}, {3, 1}}), name = \"w_lut\"];\n"
+                    "        tensor<uint4, [32, 32]> bw_dat = const()[val = tensor<uint4, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(2048)))];\n"
+                    "        tensor<fp16, [32, 2]> bw_sc = const()[val = tensor<fp16, [32, 2]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(3072)))];\n"
+                    "        tensor<uint4, [32, 2]> bw_off = const()[val = tensor<uint4, [32, 2]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(4096)))];\n"
+                    "        tensor<fp16, [32, 32]> w_bw = constexpr_blockwise_shift_scale(data = bw_dat, offset = bw_off, scale = bw_sc)[name = \"w_bw\"];\n"
+                    "        tensor<fp16, [32]> rn_gamma = const()[val = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(5120)))];\n"
+                    "        tensor<fp16, [1, 8, 32]> x_sq = mul(x = x, y = x)[name = \"x_sq\"];\n"
+                    "        tensor<fp16, [1, 8, 1]> x_mean = reduce_mean(axes = [-1], keep_dims = true, x = x_sq)[name = \"x_mean\"];\n"
+                    "        tensor<fp16, [1, 8, 1]> x_rsq = rsqrt(epsilon = fp16(1e-05), x = x_mean)[name = \"x_rsq\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> x_n = mul(x = x, y = x_rsq)[name = \"x_n\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> rn = mul(x = x_n, y = rn_gamma)[name = \"rn\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> qv = linear(weight = w_lut, x = rn)[name = \"qv\"];\n"
+                    "        tensor<fp16, [1, 8, 2, 16]> q4 = reshape(shape = [1, 8, 2, 16], x = qv)[name = \"q4\"];\n"
+                    "        tensor<fp16, [1, 2, 8, 16]> qt = transpose(perm = [0, 2, 1, 3], x = q4)[name = \"qt\"];\n"
+                    "        tensor<fp16, [1, 2, 8, 16]> att = scaled_dot_product_attention(attn_mask = attn_mask, key = qt, query = qt, value = qt)[name = \"att\"];\n"
+                    "        tensor<fp16, [1, 8, 2, 16]> at = transpose(perm = [0, 2, 1, 3], x = att)[name = \"at\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> af = reshape(shape = [1, 8, 32], x = at)[name = \"af\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> proj = linear(weight = w_bw, x = af)[name = \"proj\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> act = silu(x = proj)[name = \"act\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> out = add(x = x, y = act)[name = \"out\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> out_c = cast(dtype = \"fp16\", x = out)[name = \"out_c\"];\n"
+                    "        tensor<fp16, [1, 1, 8, 32]> out_e = expand_dims(axes = [1], x = out_c)[name = \"out_e\"];\n"
+                    "        tensor<fp16, [1, 8, 32]> out_sq = squeeze(axes = [1], x = out_e)[name = \"out_sq\"];\n"
+                    "        tensor<fp16, [1, 4, 16]> out_sl = slice_by_size(begin = [0, 2, 8], size = [1, 4, 16], x = out_sq)[name = \"out_sl\"];\n"
+                    "    } -> (out_sq, out_sl);\n"
+                    "}\n";
+
+                vpacked = NULL; vpacked_len = 0u;
+                assert(erhai_mil_parse_mlprogram_vision(mil_ai, strlen(mil_ai), qw, qlen,
+                                                        &vplan, &vpacked, &vpacked_len, &vinfo) == 0);
+                assert(vpacked != NULL && vpacked_len > 0u);
+                assert(vinfo.num_inputs == 2u && vinfo.num_outputs == 2u);
+                assert(vinfo.num_quant_decompressed == 2u);
+                assert(vinfo.num_rmsnorm_ops == 1u);
+                assert(vinfo.num_sdpa_ops == 1u);
+                assert(vplan.num_inputs == 2u && vplan.num_outputs == 2u);
+                assert(vplan.ops[0].op == ERHAI_ML_VIS_OP_RMS_NORM);
+                assert(vplan.ops[1].op == ERHAI_ML_VIS_OP_LINEAR && vplan.ops[1].w_hmx_off > 0u);
+
+                /* Execute the parsed plan end-to-end on erhai_ml_skel_handle_invoke */
+                vplan.in_row_strides[0] = 32u; vplan.in_plane_strides[0] = 256u; vplan.in_byte_offsets[0] = 0u;
+                vplan.in_row_strides[1] = 8u;  vplan.in_plane_strides[1] = 64u;  vplan.in_byte_offsets[1] = 1024u;
+                vplan.out_row_strides[0] = 32u; vplan.out_plane_strides[0] = 256u; vplan.out_byte_offsets[0] = 0u;
+                vplan.out_row_strides[1] = 16u; vplan.out_plane_strides[1] = 64u;  vplan.out_byte_offsets[1] = 1024u;
+                vplan.in_row_stride_elems = 32u; vplan.in_plane_stride_elems = 256u;
+                vplan.out_row_stride_elems = 32u; vplan.out_plane_stride_elems = 256u;
+
+                uint8_t *in_b = (uint8_t *)calloc(1u, 2048u);
+                uint8_t *out_b = (uint8_t *)calloc(1u, 2048u);
+                uint8_t *scr = (uint8_t *)calloc(1u, 65536u);
+                erhai_ml_stats_t st;
+                memset(&st, 0, sizeof(st));
+                uint16_t *xin = (uint16_t *)in_b;
+                uint16_t *min = (uint16_t *)(in_b + 1024u);
+                for (uint32_t i = 0u; i < 256u; ++i) xin[i] = mil_test_f32_to_fp16(sinf((float)i * 0.17f) * 0.5f);
+                for (uint32_t r = 0u; r < 8u; ++r)
+                    for (uint32_t c = 0u; c < 8u; ++c)
+                        min[r * 8u + c] = mil_test_f32_to_fp16((c <= r) ? 0.0f : -1e4f);
+
+                erhai_ml_remote_arg_t bufs[6] = {
+                    { .buf = { &vplan, (uint32_t)sizeof(vplan) } },
+                    { .buf = { in_b, 2048u } },
+                    { .buf = { vpacked, vpacked_len } },
+                    { .buf = { scr, 65536u } },
+                    { .buf = { out_b, 2048u } },
+                    { .buf = { &st, (uint32_t)sizeof(st) } },
+                };
+                uint32_t sc = erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3u, 3u);
+                assert(erhai_ml_skel_handle_invoke(1u, sc, bufs) == 0);
+                /* Verify out_sl matches slice [0, 2:6, 8:24] of out_sq bit-exact */
+                const uint16_t *o0 = (const uint16_t *)(out_b + 0u);
+                const uint16_t *o1 = (const uint16_t *)(out_b + 1024u);
+                for (uint32_t r = 0u; r < 4u; ++r)
+                    for (uint32_t c = 0u; c < 16u; ++c)
+                        assert(o1[r * 16u + c] == o0[(r + 2u) * 32u + (c + 8u)]);
+                free(in_b); free(out_b); free(scr); free(vpacked); free(qw);
+            }
             free(tw);
         }
         free(wbin);

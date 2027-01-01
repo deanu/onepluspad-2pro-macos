@@ -2379,24 +2379,31 @@ done:
 #define VIS_MAX_RAW_OPS 256u
 
 enum {
-    VIS_CTYPE_BLOB_F16 = 1u,
-    VIS_CTYPE_INT_ARR  = 2u,
-    VIS_CTYPE_FLOAT    = 3u,
-    VIS_CTYPE_STR      = 4u,
-    VIS_CTYPE_BOOL     = 5u,
+    VIS_CTYPE_BLOB_F16    = 1u,
+    VIS_CTYPE_INT_ARR     = 2u,
+    VIS_CTYPE_FLOAT       = 3u,
+    VIS_CTYPE_STR         = 4u,
+    VIS_CTYPE_BOOL        = 5u,
+    VIS_CTYPE_BLOB_QUANT  = 6u,
+    VIS_CTYPE_DEQUANT_F16 = 7u,
+    VIS_CTYPE_BLOB_F32    = 8u,
 };
 
 typedef struct {
-    char     name[ERHAI_MIL_MAX_NAME];
-    uint32_t ctype;
-    uint32_t ndims;
-    uint32_t shape[4];
-    uint64_t blob_offset;
-    int32_t  ivals[8];
-    uint32_t n_ivals;
-    float    fval;
-    int      bval;
-    char     sval[32];
+    char      name[ERHAI_MIL_MAX_NAME];
+    uint32_t  ctype;
+    uint32_t  ndims;
+    uint32_t  shape[4];
+    uint64_t  blob_offset;
+    uint32_t  qbits;        /* 2, 4, 6, 8 for VIS_CTYPE_BLOB_QUANT */
+    int       qsigned;      /* 1 = signed int4/int8, 0 = unsigned uint2/4/6/8 */
+    uint16_t *dequant_f16;  /* heap-owned decompressed FP16 for VIS_CTYPE_DEQUANT_F16 */
+    size_t    dequant_elems;
+    int32_t   ivals[8];
+    uint32_t  n_ivals;
+    float     fval;
+    int       bval;
+    char      sval[32];
 } vis_const_t;
 
 typedef struct {
@@ -2409,6 +2416,11 @@ typedef struct {
     int      producer_op; /* index into raw_ops, -1 for graph input */
     uint32_t refcount;
     int      slot;
+    /* Compile-time decomposed RMSNorm pattern tracking (CoreML ios18) */
+    int      rms_stage;   /* 1=x*x, 2=reduce_mean, 3=+eps, 4=rsqrt */
+    int      rms_src_var;
+    int      rms_sq_op;
+    float    rms_eps;
 } vis_var_t;
 
 typedef struct {
@@ -2416,6 +2428,8 @@ typedef struct {
     int      dead;
     int      in0_var;
     int      in1_var;
+    int      in2_var;
+    int      in3_var;
     int      out_var;
     uint32_t in_H, in_W, in_C;
     uint32_t out_H, out_W, out_C;
@@ -2426,6 +2440,7 @@ typedef struct {
     float    scalar_val;
     uint32_t dim_in[4];
     uint32_t perm[4];
+    uint32_t slice_sz[4];
     int      w_const;
     int      b_const;
     /* Optional compile-time folded BatchNorm */
@@ -2551,7 +2566,6 @@ static int vis_parse_const_val(const char *v, const char *ve, const char *dtype,
 
     const char *bf = strstr(v, "BLOBFILE(");
     if (bf && bf < ve) {
-        if (strcmp(dtype, "fp16") != 0) return -ENOTSUP;
         const char *off_kw = strstr(bf, "offset");
         if (!off_kw || off_kw >= ve) return -EINVAL;
         const char *eq = strchr(off_kw, '=');
@@ -2561,9 +2575,22 @@ static int vis_parse_const_val(const char *v, const char *ve, const char *dtype,
         if (to && to < ve) np = to + 1;
         uint64_t boff = 0;
         if (mil_parse_u64(&np, &boff) != 0) return -EINVAL;
-        out->ctype = VIS_CTYPE_BLOB_F16;
         out->blob_offset = boff;
-        return 0;
+        if (strcmp(dtype, "fp16") == 0) {
+            out->ctype = VIS_CTYPE_BLOB_F16;
+            return 0;
+        }
+        if (strcmp(dtype, "fp32") == 0) {
+            out->ctype = VIS_CTYPE_BLOB_F32;
+            return 0;
+        }
+        if (strcmp(dtype, "uint2") == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 2u; out->qsigned = 0; return 0; }
+        if (strcmp(dtype, "uint4") == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 4u; out->qsigned = 0; return 0; }
+        if (strcmp(dtype, "int4")  == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 4u; out->qsigned = 1; return 0; }
+        if (strcmp(dtype, "uint6") == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 6u; out->qsigned = 0; return 0; }
+        if (strcmp(dtype, "uint8") == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 8u; out->qsigned = 0; return 0; }
+        if (strcmp(dtype, "int8")  == 0) { out->ctype = VIS_CTYPE_BLOB_QUANT; out->qbits = 8u; out->qsigned = 1; return 0; }
+        return -ENOTSUP;
     }
 
     /* Strip leading "tensor<...>(" or scalar type wrapper "int32(" / "fp16(" / "string(" / "bool(" */
@@ -2690,6 +2717,253 @@ static void vis_shape_to_hwc_ex(uint32_t nd, const uint32_t sh[4], int is_nchw,
     }
 }
 
+static int vis_const_is_f16(const vis_const_t *c) {
+    return (c->ctype == VIS_CTYPE_BLOB_F16 || c->ctype == VIS_CTYPE_DEQUANT_F16) ? 1 : 0;
+}
+
+static size_t vis_shape_num_elems(uint32_t nd, const uint32_t sh[4]) {
+    size_t n = 1u;
+    for (uint32_t d = 0u; d < nd && d < 4u; ++d) n *= (size_t)sh[d];
+    return n;
+}
+
+static int32_t vis_read_packed_qval(const uint8_t *buf, size_t idx, uint32_t qbits, int qsigned) {
+    uint32_t v = 0u;
+    if (qbits == 8u) {
+        v = buf[idx];
+        return qsigned ? (int32_t)(int8_t)v : (int32_t)v;
+    } else if (qbits == 4u) {
+        uint8_t b = buf[idx >> 1];
+        v = (idx & 1u) ? ((b >> 4) & 0xFu) : (b & 0xFu);
+        return (qsigned && v >= 8u) ? ((int32_t)v - 16) : (int32_t)v;
+    } else if (qbits == 2u) {
+        uint8_t b = buf[idx >> 2];
+        v = (b >> ((idx & 3u) * 2u)) & 0x3u;
+        return (qsigned && v >= 2u) ? ((int32_t)v - 4) : (int32_t)v;
+    } else if (qbits == 6u) {
+        size_t bit = idx * 6u;
+        size_t byte = bit >> 3;
+        uint32_t shift = (uint32_t)(bit & 7u);
+        uint32_t w = (uint32_t)buf[byte] | ((uint32_t)buf[byte + 1u] << 8);
+        v = (w >> shift) & 0x3Fu;
+        return (qsigned && v >= 32u) ? ((int32_t)v - 64) : (int32_t)v;
+    }
+    return 0;
+}
+
+static int vis_dequant_lut(const vis_const_t *idx_c, const vis_const_t *lut_c,
+                           uint32_t out_nd, const uint32_t out_sh[4],
+                           const uint8_t *wbin, size_t wbin_len,
+                           uint16_t **out_f16, size_t *out_elems) {
+    if (idx_c->ctype != VIS_CTYPE_BLOB_QUANT || lut_c->ctype != VIS_CTYPE_BLOB_F16) return -ENOTSUP;
+    if (idx_c->qbits != 2u && idx_c->qbits != 4u && idx_c->qbits != 6u && idx_c->qbits != 8u) return -ENOTSUP;
+    if (out_nd == 0u || out_nd > 4u || idx_c->ndims != out_nd) return -ENOTSUP;
+    for (uint32_t d = 0u; d < out_nd; ++d) {
+        if (idx_c->shape[d] != out_sh[d]) return -ENOTSUP;
+    }
+    const size_t n_elems = vis_shape_num_elems(out_nd, out_sh);
+    if (n_elems == 0u || n_elems > 64u * 1024u * 1024u) return -ENOTSUP;
+    const uint32_t lut_entries = 1u << idx_c->qbits;
+    /* Support lut shapes: [g0, ..., g_{nd-1}, 2^b, 1] or [g0, ..., g_{nd-1}, 2^b] or [2^b] */
+    uint32_t g_sh[4] = {1u, 1u, 1u, 1u};
+    uint32_t vec_len = 1u;
+    if (lut_c->ndims == out_nd + 2u && lut_c->shape[out_nd] == lut_entries) {
+        for (uint32_t d = 0u; d < out_nd; ++d) g_sh[d] = lut_c->shape[d];
+        vec_len = lut_c->shape[out_nd + 1u];
+    } else if (lut_c->ndims == out_nd + 1u && lut_c->shape[out_nd] == lut_entries) {
+        for (uint32_t d = 0u; d < out_nd; ++d) g_sh[d] = lut_c->shape[d];
+    } else if (lut_c->ndims == 1u && lut_c->shape[0] == lut_entries) {
+        /* per-tensor 1D LUT */
+    } else if (lut_c->ndims == 4u && out_nd == 2u && lut_c->shape[2] == lut_entries && lut_c->shape[3] == 1u) {
+        g_sh[0] = lut_c->shape[0]; g_sh[1] = lut_c->shape[1];
+    } else {
+        return -ENOTSUP;
+    }
+    if (vec_len != 1u) return -ENOTSUP;
+    uint32_t blk_sz[4] = {1u, 1u, 1u, 1u};
+    for (uint32_t d = 0u; d < out_nd; ++d) {
+        if (g_sh[d] == 0u || (out_sh[d] % g_sh[d]) != 0u) return -ENOTSUP;
+        blk_sz[d] = out_sh[d] / g_sh[d];
+    }
+    *out_elems = n_elems;
+    if (!wbin) { *out_f16 = NULL; return 0; }
+
+    const size_t idx_bytes = (n_elems * (size_t)idx_c->qbits + 7u) / 8u;
+    const size_t lut_elems = vis_shape_num_elems(lut_c->ndims, lut_c->shape);
+    const uint8_t *idx_ptr = NULL, *lut_ptr = NULL;
+    int rc = mil_resolve_blobfile(wbin, wbin_len, idx_c->blob_offset, idx_bytes, &idx_ptr);
+    if (rc != 0) return rc;
+    rc = mil_resolve_blobfile(wbin, wbin_len, lut_c->blob_offset, lut_elems * 2u, &lut_ptr);
+    if (rc != 0) return rc;
+    const uint16_t *lut16 = (const uint16_t *)lut_ptr;
+
+    uint16_t *dst = (uint16_t *)malloc(n_elems * 2u);
+    if (!dst) return -ENOMEM;
+    for (size_t i = 0u; i < n_elems; ++i) {
+        size_t rem = i;
+        size_t g_idx = 0u;
+        size_t g_stride = 1u;
+        for (int d = (int)out_nd - 1; d >= 0; --d) {
+            uint32_t coord = (uint32_t)(rem % out_sh[d]);
+            rem /= out_sh[d];
+            uint32_t gc = coord / blk_sz[d];
+            g_idx += (size_t)gc * g_stride;
+            g_stride *= (size_t)g_sh[d];
+        }
+        uint32_t qv = (uint32_t)vis_read_packed_qval(idx_ptr, i, idx_c->qbits, 0);
+        if (qv >= lut_entries) qv = lut_entries - 1u;
+        dst[i] = lut16[g_idx * (size_t)lut_entries + qv];
+    }
+    *out_f16 = dst;
+    return 0;
+}
+
+static int vis_dequant_blockwise(const vis_const_t *data_c, const vis_const_t *scale_c,
+                                 const vis_const_t *off_c,
+                                 uint32_t out_nd, const uint32_t out_sh[4],
+                                 const uint8_t *wbin, size_t wbin_len,
+                                 uint16_t **out_f16, size_t *out_elems) {
+    if (data_c->ctype != VIS_CTYPE_BLOB_QUANT) return -ENOTSUP;
+    if (data_c->qbits != 4u && data_c->qbits != 8u) return -ENOTSUP;
+    if (scale_c->ctype != VIS_CTYPE_BLOB_F16 && scale_c->ctype != VIS_CTYPE_BLOB_F32 && scale_c->ctype != VIS_CTYPE_FLOAT) return -ENOTSUP;
+    if (out_nd == 0u || out_nd > 4u || data_c->ndims != out_nd) return -ENOTSUP;
+    for (uint32_t d = 0u; d < out_nd; ++d) {
+        if (data_c->shape[d] != out_sh[d]) return -ENOTSUP;
+    }
+    uint32_t s_sh[4] = {1u, 1u, 1u, 1u};
+    if (scale_c->ndims == out_nd) {
+        for (uint32_t d = 0u; d < out_nd; ++d) s_sh[d] = scale_c->shape[d];
+    } else if (scale_c->ndims != 0u) {
+        return -ENOTSUP;
+    }
+    uint32_t blk_sz[4] = {1u, 1u, 1u, 1u};
+    for (uint32_t d = 0u; d < out_nd; ++d) {
+        if (s_sh[d] == 0u || (out_sh[d] % s_sh[d]) != 0u) return -ENOTSUP;
+        blk_sz[d] = out_sh[d] / s_sh[d];
+    }
+    const size_t n_elems = vis_shape_num_elems(out_nd, out_sh);
+    if (n_elems == 0u || n_elems > 64u * 1024u * 1024u) return -ENOTSUP;
+    *out_elems = n_elems;
+    if (!wbin) { *out_f16 = NULL; return 0; }
+
+    const size_t d_bytes = (n_elems * (size_t)data_c->qbits + 7u) / 8u;
+    const uint8_t *d_ptr = NULL;
+    int rc = mil_resolve_blobfile(wbin, wbin_len, data_c->blob_offset, d_bytes, &d_ptr);
+    if (rc != 0) return rc;
+
+    const size_t s_elems = vis_shape_num_elems(out_nd, s_sh);
+    const uint8_t *s_ptr = NULL;
+    if (scale_c->ctype == VIS_CTYPE_BLOB_F16) {
+        rc = mil_resolve_blobfile(wbin, wbin_len, scale_c->blob_offset, s_elems * 2u, &s_ptr);
+        if (rc != 0) return rc;
+    } else if (scale_c->ctype == VIS_CTYPE_BLOB_F32) {
+        rc = mil_resolve_blobfile(wbin, wbin_len, scale_c->blob_offset, s_elems * 4u, &s_ptr);
+        if (rc != 0) return rc;
+    }
+
+    const uint8_t *o_ptr = NULL;
+    if (off_c) {
+        if (off_c->ctype == VIS_CTYPE_BLOB_QUANT) {
+            size_t ob = (s_elems * (size_t)off_c->qbits + 7u) / 8u;
+            rc = mil_resolve_blobfile(wbin, wbin_len, off_c->blob_offset, ob, &o_ptr);
+            if (rc != 0) return rc;
+        } else if (off_c->ctype == VIS_CTYPE_BLOB_F16) {
+            rc = mil_resolve_blobfile(wbin, wbin_len, off_c->blob_offset, s_elems * 2u, &o_ptr);
+            if (rc != 0) return rc;
+        } else if (off_c->ctype != VIS_CTYPE_INT_ARR && off_c->ctype != VIS_CTYPE_FLOAT) {
+            return -ENOTSUP;
+        }
+    }
+
+    uint16_t *dst = (uint16_t *)malloc(n_elems * 2u);
+    if (!dst) return -ENOMEM;
+    for (size_t i = 0u; i < n_elems; ++i) {
+        size_t rem = i;
+        size_t b_idx = 0u;
+        size_t b_stride = 1u;
+        for (int d = (int)out_nd - 1; d >= 0; --d) {
+            uint32_t coord = (uint32_t)(rem % out_sh[d]);
+            rem /= out_sh[d];
+            uint32_t bc = coord / blk_sz[d];
+            b_idx += (size_t)bc * b_stride;
+            b_stride *= (size_t)s_sh[d];
+        }
+        float qv = (float)vis_read_packed_qval(d_ptr, i, data_c->qbits, data_c->qsigned);
+        float sc = 1.0f;
+        if (scale_c->ctype == VIS_CTYPE_BLOB_F16) sc = vis_fp16_to_f32(((const uint16_t *)s_ptr)[b_idx]);
+        else if (scale_c->ctype == VIS_CTYPE_BLOB_F32) memcpy(&sc, s_ptr + b_idx * 4u, 4u);
+        else sc = scale_c->fval;
+        float zp = 0.0f;
+        if (off_c) {
+            if (off_c->ctype == VIS_CTYPE_BLOB_QUANT) zp = (float)vis_read_packed_qval(o_ptr, b_idx, off_c->qbits, off_c->qsigned);
+            else if (off_c->ctype == VIS_CTYPE_BLOB_F16) zp = vis_fp16_to_f32(((const uint16_t *)o_ptr)[b_idx]);
+            else if (off_c->ctype == VIS_CTYPE_INT_ARR) zp = (float)off_c->ivals[0];
+            else if (off_c->ctype == VIS_CTYPE_FLOAT) zp = off_c->fval;
+        }
+        dst[i] = vis_f32_to_fp16((qv - zp) * sc);
+    }
+    *out_f16 = dst;
+    return 0;
+}
+
+static int vis_dequant_affine(const vis_const_t *data_c, const vis_const_t *scale_c,
+                              const vis_const_t *zp_c, int32_t axis,
+                              uint32_t out_nd, const uint32_t out_sh[4],
+                              const uint8_t *wbin, size_t wbin_len,
+                              uint16_t **out_f16, size_t *out_elems) {
+    if (data_c->ctype != VIS_CTYPE_BLOB_QUANT || data_c->qbits != 8u) return -ENOTSUP;
+    if (out_nd == 0u || out_nd > 4u || data_c->ndims != out_nd) return -ENOTSUP;
+    if (axis < 0) axis += (int32_t)out_nd;
+    if (axis < 0 || axis >= (int32_t)out_nd) return -ENOTSUP;
+    const size_t n_elems = vis_shape_num_elems(out_nd, out_sh);
+    if (n_elems == 0u || n_elems > 64u * 1024u * 1024u) return -ENOTSUP;
+    *out_elems = n_elems;
+    if (!wbin) { *out_f16 = NULL; return 0; }
+
+    const uint8_t *d_ptr = NULL;
+    int rc = mil_resolve_blobfile(wbin, wbin_len, data_c->blob_offset, n_elems, &d_ptr);
+    if (rc != 0) return rc;
+    const uint32_t ax_len = out_sh[axis];
+    const int s_per_ax = (scale_c->ndims == 1u && scale_c->shape[0] == ax_len);
+    const uint8_t *s_ptr = NULL;
+    if (scale_c->ctype == VIS_CTYPE_BLOB_F16) {
+        rc = mil_resolve_blobfile(wbin, wbin_len, scale_c->blob_offset, (s_per_ax ? ax_len : 1u) * 2u, &s_ptr);
+        if (rc != 0) return rc;
+    } else if (scale_c->ctype == VIS_CTYPE_BLOB_F32) {
+        rc = mil_resolve_blobfile(wbin, wbin_len, scale_c->blob_offset, (s_per_ax ? ax_len : 1u) * 4u, &s_ptr);
+        if (rc != 0) return rc;
+    } else if (scale_c->ctype != VIS_CTYPE_FLOAT) {
+        return -ENOTSUP;
+    }
+    const uint8_t *z_ptr = NULL;
+    const int z_per_ax = (zp_c && zp_c->ndims == 1u && zp_c->shape[0] == ax_len);
+    if (zp_c && zp_c->ctype == VIS_CTYPE_BLOB_QUANT) {
+        rc = mil_resolve_blobfile(wbin, wbin_len, zp_c->blob_offset, z_per_ax ? ax_len : 1u, &z_ptr);
+        if (rc != 0) return rc;
+    }
+
+    uint16_t *dst = (uint16_t *)malloc(n_elems * 2u);
+    if (!dst) return -ENOMEM;
+    size_t inner = 1u;
+    for (uint32_t d = (uint32_t)axis + 1u; d < out_nd; ++d) inner *= out_sh[d];
+    for (size_t i = 0u; i < n_elems; ++i) {
+        uint32_t ai = (uint32_t)((i / inner) % ax_len);
+        float qv = (float)vis_read_packed_qval(d_ptr, i, 8u, data_c->qsigned);
+        float sc = 1.0f;
+        if (scale_c->ctype == VIS_CTYPE_BLOB_F16) sc = vis_fp16_to_f32(((const uint16_t *)s_ptr)[s_per_ax ? ai : 0u]);
+        else if (scale_c->ctype == VIS_CTYPE_BLOB_F32) memcpy(&sc, s_ptr + (s_per_ax ? ai : 0u) * 4u, 4u);
+        else sc = scale_c->fval;
+        float zp = 0.0f;
+        if (zp_c) {
+            if (zp_c->ctype == VIS_CTYPE_BLOB_QUANT) zp = (float)vis_read_packed_qval(z_ptr, z_per_ax ? ai : 0u, 8u, zp_c->qsigned);
+            else if (zp_c->ctype == VIS_CTYPE_INT_ARR) zp = (float)zp_c->ivals[0];
+        }
+        dst[i] = vis_f32_to_fp16((qv - zp) * sc);
+    }
+    *out_f16 = dst;
+    return 0;
+}
+
 int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                                      const uint8_t *weight_bin, size_t weight_bin_len,
                                      erhai_ml_vis_plan_t *out_plan,
@@ -2725,22 +2999,46 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
     if (!lp) goto done;
     const char *p = lp + 1;
 
-    char in_dt[16];
-    uint32_t in_nd = 0u, in_sh[4] = {1u, 1u, 1u, 1u};
-    if (vis_parse_tensor_type(&p, in_dt, sizeof(in_dt), &in_nd, in_sh) != 0) { rc = -ENOTSUP; goto done; }
-    if (strcmp(in_dt, "fp16") != 0 || (in_nd != 4u && in_nd != 3u && in_nd != 2u)) { rc = -ENOTSUP; goto done; }
-    if (in_nd == 4u && in_sh[0] != 1u) { rc = -ENOTSUP; goto done; }
-    if (mil_parse_ident(&p, info.in_name, sizeof(info.in_name)) != 0) goto done;
-    p = mil_skip_ws(p);
-    if (*p != ')') { rc = -ENOTSUP; goto done; }
+    uint32_t num_inputs = 0u;
+    while (num_inputs < ERHAI_ML_VIS_MAX_IO) {
+        char in_dt[16];
+        uint32_t in_nd = 0u, in_sh[4] = {1u, 1u, 1u, 1u};
+        if (vis_parse_tensor_type(&p, in_dt, sizeof(in_dt), &in_nd, in_sh) != 0) { rc = -ENOTSUP; goto done; }
+        if (strcmp(in_dt, "fp16") != 0 || (in_nd != 4u && in_nd != 3u && in_nd != 2u)) { rc = -ENOTSUP; goto done; }
+        if (in_nd == 4u && in_sh[0] != 1u) { rc = -ENOTSUP; goto done; }
+        if (mil_parse_ident(&p, info.in_names[num_inputs], sizeof(info.in_names[num_inputs])) != 0) goto done;
+        info.in_ndims_arr[num_inputs] = in_nd;
+        for (uint32_t i = 0; i < 4u; ++i) info.in_shapes[num_inputs][i] = in_sh[i];
+        num_inputs++;
+        p = mil_skip_ws(p);
+        if (*p == ',') { p = mil_skip_ws(p + 1); continue; }
+        break;
+    }
+    if (num_inputs == 0u || *p != ')') { rc = -ENOTSUP; goto done; }
+    info.num_inputs = num_inputs;
+    snprintf(info.in_name, sizeof(info.in_name), "%s", info.in_names[0]);
+    info.in_ndims = info.in_ndims_arr[0];
+    for (uint32_t i = 0; i < 4u; ++i) info.in_shape[i] = info.in_shapes[0][i];
 
     const char *body_start = strchr(p, '{');
     if (!body_start) goto done;
-    const char *body_end = strchr(body_start + 1, '}');
+    const char *body_end = NULL;
+    {
+        int depth = 0, in_str = 0;
+        for (const char *t = body_start; *t; ++t) {
+            if (in_str) {
+                if (*t == '\\' && t[1]) { ++t; continue; }
+                if (*t == '"') in_str = 0;
+                continue;
+            }
+            if (*t == '"') { in_str = 1; continue; }
+            if (*t == '{') depth++;
+            else if (*t == '}') {
+                if (--depth == 0) { body_end = t; break; }
+            }
+        }
+    }
     if (!body_end) goto done;
-
-    info.in_ndims = in_nd;
-    for (uint32_t i = 0; i < 4u; ++i) info.in_shape[i] = in_sh[i];
 
     const int has_spatial_ops = (strstr(body_start, "conv(") != NULL ||
                                  strstr(body_start, "conv_transpose(") != NULL ||
@@ -2748,19 +3046,19 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                                  strstr(body_start, "max_pool(") != NULL ||
                                  strstr(body_start, "resize_") != NULL ||
                                  strstr(body_start, "upsample_") != NULL);
-    const int in_is_nchw = (in_nd == 4u && has_spatial_ops) ? 1 : 0;
+    const int in_is_nchw = (info.in_ndims_arr[0] == 4u && has_spatial_ops) ? 1 : 0;
 
-    /* Register input var 0 */
-    {
-        vis_var_t *v0 = &vars[n_vars++];
-        snprintf(v0->name, sizeof(v0->name), "%s", info.in_name);
-        v0->ndims = in_nd;
-        for (uint32_t i = 0; i < 4u; ++i) v0->shape[i] = in_sh[i];
-        v0->is_nchw = in_is_nchw;
-        vis_shape_to_hwc_ex(in_nd, in_sh, in_is_nchw, &v0->H, &v0->W, &v0->C);
-        v0->alias_of = -1;
-        v0->producer_op = -1;
-        v0->slot = -1;
+    /* Register input vars 0..num_inputs-1 */
+    for (uint32_t ii = 0u; ii < num_inputs; ++ii) {
+        vis_var_t *vi = &vars[n_vars++];
+        snprintf(vi->name, sizeof(vi->name), "%s", info.in_names[ii]);
+        vi->ndims = info.in_ndims_arr[ii];
+        for (uint32_t i = 0; i < 4u; ++i) vi->shape[i] = info.in_shapes[ii][i];
+        vi->is_nchw = (vi->ndims == 4u && has_spatial_ops) ? 1 : 0;
+        vis_shape_to_hwc_ex(vi->ndims, vi->shape, vi->is_nchw, &vi->H, &vi->W, &vi->C);
+        vi->alias_of = -1;
+        vi->producer_op = -1;
+        vi->slot = -1;
     }
 
     /* Pass 1: parse all statements */
@@ -2816,6 +3114,63 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             continue;
         }
 
+        /* Apple Intelligence / ios18 compile-time quantized weight decompression ops */
+        if (strcmp(op_name, "constexpr_lut_to_dense") == 0 ||
+            strcmp(op_name, "constexpr_blockwise_shift_scale") == 0 ||
+            strcmp(op_name, "constexpr_affine_dequantize") == 0) {
+            if (strcmp(dt, "fp16") != 0 || n_consts >= VIS_MAX_CONSTS) { rc = -ENOTSUP; goto done; }
+            uint16_t *dq_buf = NULL;
+            size_t dq_elems = 0u;
+            if (strcmp(op_name, "constexpr_lut_to_dense") == 0) {
+                int ic = -1, lc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "indices", consts, &n_consts, &ic) != 0 ||
+                    vis_resolve_arg_const(args_start, args_end, "lut", consts, &n_consts, &lc) != 0) {
+                    rc = -ENOTSUP; goto done;
+                }
+                rc = vis_dequant_lut(&consts[ic], &consts[lc], nd, sh, weight_bin, weight_bin_len, &dq_buf, &dq_elems);
+                if (rc != 0) goto done;
+            } else if (strcmp(op_name, "constexpr_blockwise_shift_scale") == 0) {
+                int dc = -1, sc = -1, oc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "data", consts, &n_consts, &dc) != 0 ||
+                    vis_resolve_arg_const(args_start, args_end, "scale", consts, &n_consts, &sc) != 0) {
+                    rc = -ENOTSUP; goto done;
+                }
+                (void)vis_resolve_arg_const(args_start, args_end, "offset", consts, &n_consts, &oc);
+                rc = vis_dequant_blockwise(&consts[dc], &consts[sc], (oc >= 0) ? &consts[oc] : NULL,
+                                           nd, sh, weight_bin, weight_bin_len, &dq_buf, &dq_elems);
+                if (rc != 0) goto done;
+            } else {
+                int dc = -1, sc = -1, zc = -1, axc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "quantized_data", consts, &n_consts, &dc) != 0 ||
+                    vis_resolve_arg_const(args_start, args_end, "scale", consts, &n_consts, &sc) != 0) {
+                    rc = -ENOTSUP; goto done;
+                }
+                (void)vis_resolve_arg_const(args_start, args_end, "zero_point", consts, &n_consts, &zc);
+                int32_t ax = 0;
+                if (vis_resolve_arg_const(args_start, args_end, "axis", consts, &n_consts, &axc) == 0 &&
+                    consts[axc].ctype == VIS_CTYPE_INT_ARR && consts[axc].n_ivals >= 1u) {
+                    ax = consts[axc].ivals[0];
+                }
+                rc = vis_dequant_affine(&consts[dc], &consts[sc], (zc >= 0) ? &consts[zc] : NULL, ax,
+                                        nd, sh, weight_bin, weight_bin_len, &dq_buf, &dq_elems);
+                if (rc != 0) goto done;
+            }
+            if (n_consts >= VIS_MAX_CONSTS) { free(dq_buf); rc = -ENOTSUP; goto done; }
+            vis_const_t *c = &consts[n_consts++];
+            memset(c, 0, sizeof(*c));
+            snprintf(c->name, sizeof(c->name), "%s", dst_name);
+            c->ctype = VIS_CTYPE_DEQUANT_F16;
+            c->ndims = nd;
+            for (uint32_t d = 0u; d < 4u; ++d) c->shape[d] = sh[d];
+            c->dequant_f16 = dq_buf;
+            c->dequant_elems = dq_elems;
+            info.num_consts++;
+            info.num_quant_decompressed++;
+            info.num_total_ops++;
+            p = semi + 1;
+            continue;
+        }
+
         if (strcmp(dt, "fp16") != 0) { rc = -ENOTSUP; goto done; }
         if (n_vars >= VIS_MAX_VARS || n_rops >= VIS_MAX_RAW_OPS) { rc = -ENOTSUP; goto done; }
 
@@ -2834,8 +3189,16 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
 
         /* Pure view/no-op aliases or pad32 reshape repack */
         if (strcmp(op_name, "reshape") == 0 || strcmp(op_name, "squeeze") == 0 ||
-            strcmp(op_name, "flatten") == 0 || strcmp(op_name, "cast") == 0 ||
+            strcmp(op_name, "expand_dims") == 0 || strcmp(op_name, "flatten") == 0 ||
+            strcmp(op_name, "cast") == 0 ||
             strcmp(op_name, "tensor_buffer_to_tensor") == 0 || strcmp(op_name, "tensor_to_tensor_buffer") == 0) {
+            if (strcmp(op_name, "cast") == 0) {
+                int dtc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "dtype", consts, &n_consts, &dtc) == 0 &&
+                    (consts[dtc].ctype != VIS_CTYPE_STR || strcmp(consts[dtc].sval, "fp16") != 0)) {
+                    rc = -ENOTSUP; goto done;
+                }
+            }
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0 &&
                 mil_find_named_ident(args_start, args_end, "input", xn, sizeof(xn)) != 0) {
@@ -2863,7 +3226,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             vis_raw_op_t *ro = &rops[n_rops];
             memset(ro, 0, sizeof(*ro));
             ro->op = ERHAI_ML_VIS_OP_RESHAPE;
-            ro->in0_var = xvi; ro->in1_var = -1; ro->out_var = out_vi;
+            ro->in0_var = xvi; ro->in1_var = -1; ro->in2_var = -1; ro->in3_var = -1; ro->out_var = out_vi;
             ro->w_const = -1; ro->b_const = -1;
             ro->bn_mean_c = -1; ro->bn_var_c = -1; ro->bn_gamma_c = -1; ro->bn_beta_c = -1;
             ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
@@ -2912,7 +3275,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
 
         vis_raw_op_t *ro = &rops[n_rops];
         memset(ro, 0, sizeof(*ro));
-        ro->in0_var = -1; ro->in1_var = -1; ro->out_var = out_vi;
+        ro->in0_var = -1; ro->in1_var = -1; ro->in2_var = -1; ro->in3_var = -1; ro->out_var = out_vi;
         ro->w_const = -1; ro->b_const = -1;
         ro->bn_mean_c = -1; ro->bn_var_c = -1; ro->bn_gamma_c = -1; ro->bn_beta_c = -1;
 
@@ -2924,11 +3287,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (xvi < 0) { rc = -EINVAL; goto done; }
             int wc = -1, bc = -1, sc = -1, gc = -1, ptc = -1, pc = -1, dc = -1;
             if (vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc) != 0 ||
-                consts[wc].ctype != VIS_CTYPE_BLOB_F16 || consts[wc].ndims != 4u) {
+                !vis_const_is_f16(&consts[wc]) || consts[wc].ndims != 4u) {
                 rc = -ENOTSUP; goto done;
             }
             (void)vis_resolve_arg_const(args_start, args_end, "bias", consts, &n_consts, &bc);
-            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            if (bc >= 0 && !vis_const_is_f16(&consts[bc]) && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
 
             uint32_t sh_v = 1u, sw_v = 1u, groups = 1u;
             if (vis_resolve_arg_const(args_start, args_end, "strides", consts, &n_consts, &sc) == 0 &&
@@ -2990,11 +3353,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (xvi < 0 || !vars[xvi].is_nchw) { rc = -ENOTSUP; goto done; }
             int wc = -1, bc = -1, sc = -1, gc = -1, ptc = -1, pc = -1, dc = -1;
             if (vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc) != 0 ||
-                consts[wc].ctype != VIS_CTYPE_BLOB_F16 || consts[wc].ndims != 4u) {
+                !vis_const_is_f16(&consts[wc]) || consts[wc].ndims != 4u) {
                 rc = -ENOTSUP; goto done;
             }
             (void)vis_resolve_arg_const(args_start, args_end, "bias", consts, &n_consts, &bc);
-            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            if (bc >= 0 && !vis_const_is_f16(&consts[bc]) && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
             uint32_t sh_v = 1u, sw_v = 1u, groups = 1u;
             if (vis_resolve_arg_const(args_start, args_end, "strides", consts, &n_consts, &sc) == 0 &&
                 consts[sc].ctype == VIS_CTYPE_INT_ARR && consts[sc].n_ivals >= 2u) {
@@ -3097,9 +3460,9 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             ov->is_nchw = 0;
             vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
             (void)vis_resolve_arg_const(args_start, args_end, "gamma", consts, &n_consts, &gc);
-            if (gc >= 0 && consts[gc].ctype != VIS_CTYPE_BLOB_F16 && consts[gc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            if (gc >= 0 && !vis_const_is_f16(&consts[gc]) && consts[gc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
             (void)vis_resolve_arg_const(args_start, args_end, "beta", consts, &n_consts, &bc);
-            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            if (bc >= 0 && !vis_const_is_f16(&consts[bc]) && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
             float eps = 1e-5f;
             if (vis_resolve_arg_const(args_start, args_end, "epsilon", consts, &n_consts, &ec) == 0 &&
                 consts[ec].ctype == VIS_CTYPE_FLOAT) {
@@ -3197,17 +3560,53 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             int yvi = has_y ? vis_find_var(vars, n_vars - 1u, yn) : -1;
             ro->op = (strcmp(op_name, "add") == 0) ? ERHAI_ML_VIS_OP_ADD
                    : (strcmp(op_name, "mul") == 0) ? ERHAI_ML_VIS_OP_MUL : ERHAI_ML_VIS_OP_SUB;
-            if (xvi >= 0 && yvi >= 0) {
+            if (ro->op == ERHAI_ML_VIS_OP_MUL && xvi >= 0 && yvi >= 0 &&
+                ((vars[yvi].rms_stage == 4 && vars[yvi].rms_src_var == xvi) ||
+                 (vars[xvi].rms_stage == 4 && vars[xvi].rms_src_var == yvi))) {
+                /* Fuse CoreML ios18 decomposed RMSNorm into single ERHAI_ML_VIS_OP_RMS_NORM */
+                int src_v = (vars[yvi].rms_stage == 4) ? xvi : yvi;
+                int inv_v = (vars[yvi].rms_stage == 4) ? yvi : xvi;
+                if (vars[inv_v].rms_sq_op >= 0) rops[vars[inv_v].rms_sq_op].dead = 1;
+                ov->is_nchw = 0;
+                vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+                ro->op = ERHAI_ML_VIS_OP_RMS_NORM;
+                ro->in0_var = src_v;
+                ro->in_H = vars[src_v].H; ro->in_W = vars[src_v].W; ro->in_C = vars[src_v].C;
+                ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+                ro->aux = 0u;
+                ro->scalar_val = (vars[inv_v].rms_eps > 0.0f) ? vars[inv_v].rms_eps : 1e-5f;
+                info.num_rmsnorm_ops++;
+            } else if (xvi >= 0 && yvi >= 0) {
                 ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
                 vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
                 ro->in0_var = xvi; ro->in1_var = yvi;
                 ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
                 ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
                 if (vars[yvi].H == 1u && vars[yvi].W == 1u && (ov->H > 1u || ov->W > 1u)) ro->aux = 1u;
+                if (ro->op == ERHAI_ML_VIS_OP_MUL && xvi == yvi && !ov->is_nchw) {
+                    ov->rms_stage = 1; ov->rms_src_var = xvi; ov->rms_sq_op = (int)n_rops;
+                }
             } else if (xvi >= 0 && yvi < 0) {
                 int yc = -1;
-                if (vis_resolve_arg_const(args_start, args_end, "y", consts, &n_consts, &yc) != 0 ||
-                    consts[yc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                if (vis_resolve_arg_const(args_start, args_end, "y", consts, &n_consts, &yc) != 0) { rc = -ENOTSUP; goto done; }
+                /* Fold trailing weight multiply into fused RMSNorm */
+                if (ro->op == ERHAI_ML_VIS_OP_MUL && vars[xvi].producer_op >= 0 &&
+                    rops[vars[xvi].producer_op].op == ERHAI_ML_VIS_OP_RMS_NORM &&
+                    rops[vars[xvi].producer_op].w_const < 0 && vis_const_is_f16(&consts[yc]) &&
+                    vis_shape_num_elems(consts[yc].ndims, consts[yc].shape) == vars[xvi].C) {
+                    rops[vars[xvi].producer_op].w_const = yc;
+                    rops[vars[xvi].producer_op].aux |= 1u;
+                    ov->alias_of = xvi;
+                    p = semi + 1;
+                    continue;
+                }
+                if (consts[yc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                if (ro->op == ERHAI_ML_VIS_OP_ADD && vars[xvi].rms_stage == 2) {
+                    ov->rms_stage = 3; ov->rms_src_var = vars[xvi].rms_src_var;
+                    ov->rms_sq_op = vars[xvi].rms_sq_op; ov->rms_eps = consts[yc].fval;
+                    p = semi + 1;
+                    continue;
+                }
                 ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
                 vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
                 ro->in0_var = xvi; ro->in1_var = -1;
@@ -3216,8 +3615,24 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 ro->aux = 2u; ro->scalar_val = consts[yc].fval;
             } else if (yvi >= 0 && xvi < 0 && ro->op != ERHAI_ML_VIS_OP_SUB) {
                 int xc = -1;
-                if (vis_resolve_arg_const(args_start, args_end, "x", consts, &n_consts, &xc) != 0 ||
-                    consts[xc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                if (vis_resolve_arg_const(args_start, args_end, "x", consts, &n_consts, &xc) != 0) { rc = -ENOTSUP; goto done; }
+                if (ro->op == ERHAI_ML_VIS_OP_MUL && vars[yvi].producer_op >= 0 &&
+                    rops[vars[yvi].producer_op].op == ERHAI_ML_VIS_OP_RMS_NORM &&
+                    rops[vars[yvi].producer_op].w_const < 0 && vis_const_is_f16(&consts[xc]) &&
+                    vis_shape_num_elems(consts[xc].ndims, consts[xc].shape) == vars[yvi].C) {
+                    rops[vars[yvi].producer_op].w_const = xc;
+                    rops[vars[yvi].producer_op].aux |= 1u;
+                    ov->alias_of = yvi;
+                    p = semi + 1;
+                    continue;
+                }
+                if (consts[xc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                if (ro->op == ERHAI_ML_VIS_OP_ADD && vars[yvi].rms_stage == 2) {
+                    ov->rms_stage = 3; ov->rms_src_var = vars[yvi].rms_src_var;
+                    ov->rms_sq_op = vars[yvi].rms_sq_op; ov->rms_eps = consts[xc].fval;
+                    p = semi + 1;
+                    continue;
+                }
                 ov->is_nchw = (nd == 4u) ? vars[yvi_raw].is_nchw : 0;
                 vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
                 ro->in0_var = yvi; ro->in1_var = -1;
@@ -3234,7 +3649,16 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (xvi < 0) { rc = -EINVAL; goto done; }
             int axc = -1;
             if (vis_resolve_arg_const(args_start, args_end, "axes", consts, &n_consts, &axc) != 0 ||
-                consts[axc].ctype != VIS_CTYPE_INT_ARR || consts[axc].n_ivals != 2u ||
+                consts[axc].ctype != VIS_CTYPE_INT_ARR) { rc = -ENOTSUP; goto done; }
+            if (consts[axc].n_ivals == 1u &&
+                (consts[axc].ivals[0] == -1 || consts[axc].ivals[0] == (int32_t)nd - 1) &&
+                vars[xvi].rms_stage == 1) {
+                ov->rms_stage = 2; ov->rms_src_var = vars[xvi].rms_src_var;
+                ov->rms_sq_op = vars[xvi].rms_sq_op; ov->rms_eps = 0.0f;
+                p = semi + 1;
+                continue;
+            }
+            if (consts[axc].n_ivals != 2u ||
                 !((consts[axc].ivals[0] == 2 && consts[axc].ivals[1] == 3) ||
                   (consts[axc].ivals[0] == -2 && consts[axc].ivals[1] == -1))) {
                 rc = -ENOTSUP; goto done;
@@ -3244,6 +3668,125 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
             ro->out_H = 1u; ro->out_W = 1u; ro->out_C = vars[xvi].C;
             ov->H = 1u; ov->W = 1u; ov->C = vars[xvi].C;
+        } else if (strcmp(op_name, "rsqrt") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || (vars[xvi].rms_stage != 2 && vars[xvi].rms_stage != 3)) { rc = -ENOTSUP; goto done; }
+            float eps = 0.0f;
+            int ec = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "epsilon", consts, &n_consts, &ec) == 0 &&
+                consts[ec].ctype == VIS_CTYPE_FLOAT) eps = consts[ec].fval;
+            ov->rms_stage = 4; ov->rms_src_var = vars[xvi].rms_src_var;
+            ov->rms_sq_op = vars[xvi].rms_sq_op;
+            ov->rms_eps = vars[xvi].rms_eps + eps;
+            p = semi + 1;
+            continue;
+        } else if (strcmp(op_name, "rms_norm") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || xvi_raw < 0 || vars[xvi_raw].is_nchw) { rc = -ENOTSUP; goto done; }
+            int axc = -1, wc = -1, ec = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "axes", consts, &n_consts, &axc) == 0) {
+                if (consts[axc].ctype != VIS_CTYPE_INT_ARR || consts[axc].n_ivals != 1u ||
+                    (consts[axc].ivals[0] != -1 && consts[axc].ivals[0] != (int32_t)nd - 1)) {
+                    rc = -ENOTSUP; goto done;
+                }
+            }
+            (void)vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc);
+            if (wc < 0) (void)vis_resolve_arg_const(args_start, args_end, "gamma", consts, &n_consts, &wc);
+            if (wc >= 0 && !vis_const_is_f16(&consts[wc]) && consts[wc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            float eps = 1e-5f;
+            if (vis_resolve_arg_const(args_start, args_end, "epsilon", consts, &n_consts, &ec) == 0 &&
+                consts[ec].ctype == VIS_CTYPE_FLOAT) eps = consts[ec].fval;
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_RMS_NORM;
+            ro->in0_var = xvi;
+            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ro->w_const = wc;
+            ro->aux = (wc >= 0) ? 1u : 0u;
+            ro->scalar_val = eps;
+            info.num_rmsnorm_ops++;
+        } else if (strcmp(op_name, "scaled_dot_product_attention") == 0) {
+            char qn[ERHAI_MIL_MAX_NAME], kn[ERHAI_MIL_MAX_NAME], vn[ERHAI_MIL_MAX_NAME], mn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "query", qn, sizeof(qn)) != 0 ||
+                mil_find_named_ident(args_start, args_end, "key", kn, sizeof(kn)) != 0 ||
+                mil_find_named_ident(args_start, args_end, "value", vn, sizeof(vn)) != 0) {
+                rc = -ENOTSUP; goto done;
+            }
+            int qvi_raw = vis_find_var_raw(vars, n_vars - 1u, qn);
+            int kvi_raw = vis_find_var_raw(vars, n_vars - 1u, kn);
+            int qvi = vis_find_var(vars, n_vars - 1u, qn);
+            int kvi = vis_find_var(vars, n_vars - 1u, kn);
+            int vvi = vis_find_var(vars, n_vars - 1u, vn);
+            if (qvi < 0 || kvi < 0 || vvi < 0 || qvi_raw < 0 || kvi_raw < 0) { rc = -ENOTSUP; goto done; }
+            if (vars[qvi_raw].is_nchw || vars[kvi_raw].is_nchw) { rc = -ENOTSUP; goto done; }
+            if (vars[qvi].C > 256u || vars[qvi].C != vars[kvi].C || vars[qvi].C != vars[vvi].C) { rc = -ENOTSUP; goto done; }
+            if (vars[kvi].W != vars[vvi].W || vars[kvi].H != vars[vvi].H) { rc = -ENOTSUP; goto done; }
+            if (vars[kvi].H == 0u || (vars[qvi].H % vars[kvi].H) != 0u) { rc = -ENOTSUP; goto done; }
+            int mvi = -1;
+            uint32_t m_heads = 1u, m_qrows = vars[qvi].W;
+            if (mil_find_named_ident(args_start, args_end, "attn_mask", mn, sizeof(mn)) == 0) {
+                int mvi_raw = vis_find_var_raw(vars, n_vars - 1u, mn);
+                mvi = vis_find_var(vars, n_vars - 1u, mn);
+                if (mvi < 0 || mvi_raw < 0 || vars[mvi_raw].is_nchw) { rc = -ENOTSUP; goto done; }
+                if (vars[mvi].C != vars[kvi].W) { rc = -ENOTSUP; goto done; }
+                m_heads = vars[mvi].H;
+                m_qrows = vars[mvi].W;
+            }
+            float scale_v = 0.0f;
+            int sc_c = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "scale", consts, &n_consts, &sc_c) == 0 &&
+                consts[sc_c].ctype == VIS_CTYPE_FLOAT) scale_v = consts[sc_c].fval;
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_SDPA;
+            ro->in0_var = qvi; ro->in1_var = kvi; ro->in2_var = vvi; ro->in3_var = mvi;
+            ro->in_H = vars[qvi].H; ro->in_W = vars[qvi].W; ro->in_C = vars[qvi].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ro->kH = vars[kvi].W; ro->kW = vars[kvi].H;
+            ro->stride_h = m_heads; ro->stride_w = m_qrows;
+            ro->aux = (mvi >= 0) ? 1u : 0u;
+            ro->scalar_val = scale_v;
+            info.num_sdpa_ops++;
+        } else if (strcmp(op_name, "slice_by_size") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || xvi_raw < 0 || vars[xvi_raw].is_nchw || nd < 2u || nd > 4u || vars[xvi_raw].ndims != nd) {
+                rc = -ENOTSUP; goto done;
+            }
+            int bc_i = -1, sc_i = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "begin", consts, &n_consts, &bc_i) != 0 ||
+                vis_resolve_arg_const(args_start, args_end, "size", consts, &n_consts, &sc_i) != 0 ||
+                consts[bc_i].ctype != VIS_CTYPE_INT_ARR || consts[bc_i].n_ivals != nd ||
+                consts[sc_i].ctype != VIS_CTYPE_INT_ARR || consts[sc_i].n_ivals != nd) {
+                rc = -ENOTSUP; goto done;
+            }
+            for (uint32_t d = 0u; d < nd; ++d) {
+                int32_t bg = consts[bc_i].ivals[d];
+                int32_t sz = consts[sc_i].ivals[d];
+                if (bg < 0) bg += (int32_t)vars[xvi_raw].shape[d];
+                if (sz == -1) sz = (int32_t)vars[xvi_raw].shape[d] - bg;
+                if (bg < 0 || sz <= 0 || (uint32_t)(bg + sz) > vars[xvi_raw].shape[d] || (uint32_t)sz != sh[d]) {
+                    rc = -EINVAL; goto done;
+                }
+                ro->dim_in[d] = vars[xvi_raw].shape[d];
+                ro->perm[d] = (uint32_t)bg;
+                ro->slice_sz[d] = (uint32_t)sz;
+            }
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_SLICE;
+            ro->in0_var = xvi;
+            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ro->aux = nd;
         } else if (strcmp(op_name, "avg_pool") == 0 || strcmp(op_name, "max_pool") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
@@ -3278,11 +3821,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
             int wc = -1, bc = -1;
             if (vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc) != 0 ||
-                consts[wc].ctype != VIS_CTYPE_BLOB_F16 || consts[wc].ndims != 2u) {
+                !vis_const_is_f16(&consts[wc]) || consts[wc].ndims != 2u) {
                 rc = -ENOTSUP; goto done;
             }
             (void)vis_resolve_arg_const(args_start, args_end, "bias", consts, &n_consts, &bc);
-            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            if (bc >= 0 && !vis_const_is_f16(&consts[bc]) && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
             ro->op = ERHAI_ML_VIS_OP_LINEAR;
             ro->in0_var = xvi;
             ro->in_H = vars[xvi_raw].H; ro->in_W = vars[xvi_raw].W; ro->in_C = vars[xvi_raw].C;
@@ -3370,33 +3913,54 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
 
     if (n_rops == 0u) { rc = -ENOTSUP; goto done; }
 
-    /* Identify return variable */
-    int out_var_idx = -1;
+    /* Identify return variable(s): -> (out0[, out1, ...]) */
+    uint32_t num_outputs = 0u;
+    int out_var_idxs[ERHAI_ML_VIS_MAX_IO];
+    for (uint32_t oi = 0u; oi < ERHAI_ML_VIS_MAX_IO; ++oi) out_var_idxs[oi] = -1;
     const char *arrow = strstr(body_end, "->");
     if (arrow) {
         const char *op = strchr(arrow, '(');
         if (op) {
             const char *r = op + 1;
-            if (mil_parse_ident(&r, info.out_name, sizeof(info.out_name)) != 0) { rc = -ENOTSUP; goto done; }
-            out_var_idx = vis_find_var(vars, n_vars, info.out_name);
+            while (num_outputs < ERHAI_ML_VIS_MAX_IO) {
+                if (mil_parse_ident(&r, info.out_names[num_outputs], sizeof(info.out_names[num_outputs])) != 0) {
+                    rc = -ENOTSUP; goto done;
+                }
+                out_var_idxs[num_outputs] = vis_find_var(vars, n_vars, info.out_names[num_outputs]);
+                if (out_var_idxs[num_outputs] < 0) { rc = -ENOTSUP; goto done; }
+                num_outputs++;
+                r = mil_skip_ws(r);
+                if (*r == ',') { r = mil_skip_ws(r + 1); continue; }
+                break;
+            }
+            if (*r != ')') { rc = -ENOTSUP; goto done; }
         }
     }
-    if (out_var_idx < 0) { rc = -ENOTSUP; goto done; }
-    /* Find the original un-aliased var for output shape metadata */
-    for (uint32_t i = 0; i < n_vars; ++i) {
-        if (strcmp(vars[i].name, info.out_name) == 0) {
-            info.out_ndims = vars[i].ndims;
-            for (uint32_t d = 0; d < 4u; ++d) info.out_shape[d] = vars[i].shape[d];
-            break;
+    if (num_outputs == 0u) { rc = -ENOTSUP; goto done; }
+    info.num_outputs = num_outputs;
+    snprintf(info.out_name, sizeof(info.out_name), "%s", info.out_names[0]);
+    /* Find the original un-aliased var for each output shape metadata */
+    for (uint32_t oi = 0u; oi < num_outputs; ++oi) {
+        for (uint32_t i = 0; i < n_vars; ++i) {
+            if (strcmp(vars[i].name, info.out_names[oi]) == 0) {
+                info.out_ndims_arr[oi] = vars[i].ndims;
+                for (uint32_t d = 0; d < 4u; ++d) info.out_shapes[oi][d] = vars[i].shape[d];
+                break;
+            }
         }
     }
+    info.out_ndims = info.out_ndims_arr[0];
+    for (uint32_t d = 0; d < 4u; ++d) info.out_shape[d] = info.out_shapes[0][d];
 
     /* Pass 2a: compute var refcounts and fuse single-consumer activations into preceding conv/add/linear */
     for (uint32_t i = 0; i < n_rops; ++i) {
+        if (rops[i].dead) continue;
         if (rops[i].in0_var >= 0) vars[rops[i].in0_var].refcount++;
         if (rops[i].in1_var >= 0) vars[rops[i].in1_var].refcount++;
+        if (rops[i].in2_var >= 0) vars[rops[i].in2_var].refcount++;
+        if (rops[i].in3_var >= 0) vars[rops[i].in3_var].refcount++;
     }
-    vars[out_var_idx].refcount++;
+    for (uint32_t oi = 0u; oi < num_outputs; ++oi) vars[out_var_idxs[oi]].refcount++;
 
     for (uint32_t i = 0; i < n_rops; ++i) {
         vis_raw_op_t *ro = &rops[i];
@@ -3418,8 +3982,12 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             for (uint32_t j = i + 1u; j < n_rops; ++j) {
                 if (rops[j].in0_var == dead_v) rops[j].in0_var = pv;
                 if (rops[j].in1_var == dead_v) rops[j].in1_var = pv;
+                if (rops[j].in2_var == dead_v) rops[j].in2_var = pv;
+                if (rops[j].in3_var == dead_v) rops[j].in3_var = pv;
             }
-            if (out_var_idx == dead_v) out_var_idx = pv;
+            for (uint32_t oi = 0u; oi < num_outputs; ++oi) {
+                if (out_var_idxs[oi] == dead_v) out_var_idxs[oi] = pv;
+            }
         }
     }
 
@@ -3443,18 +4011,20 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         vis_raw_op_t *ro = &rops[live_map[k]];
         if (ro->in0_var >= 0) last_use[ro->in0_var] = (int)k;
         if (ro->in1_var >= 0) last_use[ro->in1_var] = (int)k;
+        if (ro->in2_var >= 0) last_use[ro->in2_var] = (int)k;
+        if (ro->in3_var >= 0) last_use[ro->in3_var] = (int)k;
     }
-    last_use[out_var_idx] = (int)live_ops;
+    for (uint32_t oi = 0u; oi < num_outputs; ++oi) last_use[out_var_idxs[oi]] = (int)live_ops;
 
     int slot_owner[ERHAI_ML_VIS_MAX_TENSORS];
     for (uint32_t s = 0; s < ERHAI_ML_VIS_MAX_TENSORS; ++s) slot_owner[s] = -1;
-    vars[0].slot = 0;
-    slot_owner[0] = 0;
-    uint32_t max_slot_used = 1u;
-    {
-        uint32_t cp0 = (vars[0].C + 31u) & ~31u;
-        plan->slot_elems[0] = vars[0].H * vars[0].W * cp0;
+    for (uint32_t ii = 0u; ii < num_inputs; ++ii) {
+        vars[ii].slot = (int)ii;
+        slot_owner[ii] = (int)ii;
+        uint32_t cpi = (vars[ii].C + 31u) & ~31u;
+        plan->slot_elems[ii] = vars[ii].H * vars[ii].W * cpi;
     }
+    uint32_t max_slot_used = num_inputs;
 
     for (uint32_t k = 0; k < live_ops; ++k) {
         vis_raw_op_t *ro = &rops[live_map[k]];
@@ -3463,12 +4033,15 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             int ow = slot_owner[s];
             if (ow >= 0 && last_use[ow] < (int)k) slot_owner[s] = -1;
         }
-        /* Pick a free slot distinct from in0/in1 */
+        /* Pick a free slot distinct from in0/in1/in2/in3 */
         int in0_s = (ro->in0_var >= 0) ? vars[ro->in0_var].slot : -1;
         int in1_s = (ro->in1_var >= 0) ? vars[ro->in1_var].slot : -1;
+        int in2_s = (ro->in2_var >= 0) ? vars[ro->in2_var].slot : -1;
+        int in3_s = (ro->in3_var >= 0) ? vars[ro->in3_var].slot : -1;
         int chosen = -1;
         for (uint32_t s = 0; s < ERHAI_ML_VIS_MAX_TENSORS; ++s) {
-            if (slot_owner[s] < 0 && (int)s != in0_s && (int)s != in1_s) {
+            if (slot_owner[s] < 0 && (int)s != in0_s && (int)s != in1_s &&
+                (int)s != in2_s && (int)s != in3_s) {
                 chosen = (int)s;
                 break;
             }
@@ -3484,12 +4057,29 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
 
     plan->num_ops = live_ops;
     plan->num_slots = max_slot_used;
-    plan->in_slot = (uint32_t)vars[0].slot;
-    plan->out_slot = (uint32_t)vars[out_var_idx].slot;
-    plan->in_H = vars[0].H; plan->in_W = vars[0].W; plan->in_C = vars[0].C;
-    plan->in_is_nchw = vars[0].is_nchw ? 1u : 0u;
-    plan->out_H = vars[out_var_idx].H; plan->out_W = vars[out_var_idx].W; plan->out_C = vars[out_var_idx].C;
-    plan->out_is_nchw = vars[out_var_idx].is_nchw ? 1u : 0u;
+    plan->num_inputs = num_inputs;
+    plan->num_outputs = num_outputs;
+    for (uint32_t ii = 0u; ii < num_inputs; ++ii) {
+        plan->in_slots[ii] = (uint32_t)vars[ii].slot;
+        plan->in_dims[ii][0] = vars[ii].H;
+        plan->in_dims[ii][1] = vars[ii].W;
+        plan->in_dims[ii][2] = vars[ii].C;
+        plan->in_is_nchw_arr[ii] = vars[ii].is_nchw ? 1u : 0u;
+    }
+    for (uint32_t oi = 0u; oi < num_outputs; ++oi) {
+        int ov_idx = out_var_idxs[oi];
+        plan->out_slots[oi] = (uint32_t)vars[ov_idx].slot;
+        plan->out_dims[oi][0] = vars[ov_idx].H;
+        plan->out_dims[oi][1] = vars[ov_idx].W;
+        plan->out_dims[oi][2] = vars[ov_idx].C;
+        plan->out_is_nchw_arr[oi] = vars[ov_idx].is_nchw ? 1u : 0u;
+    }
+    plan->in_slot = plan->in_slots[0];
+    plan->out_slot = plan->out_slots[0];
+    plan->in_H = plan->in_dims[0][0]; plan->in_W = plan->in_dims[0][1]; plan->in_C = plan->in_dims[0][2];
+    plan->in_is_nchw = plan->in_is_nchw_arr[0];
+    plan->out_H = plan->out_dims[0][0]; plan->out_W = plan->out_dims[0][1]; plan->out_C = plan->out_dims[0][2];
+    plan->out_is_nchw = plan->out_is_nchw_arr[0];
     plan->num_threads = ERHAI_ML_MAX_THREADS;
 
     info.num_slots = max_slot_used;
@@ -3501,6 +4091,8 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         po->op = ro->op;
         po->in0 = (uint32_t)vars[ro->in0_var].slot;
         po->in1 = (ro->in1_var >= 0) ? (uint32_t)vars[ro->in1_var].slot : ERHAI_ML_VIS_SLOT_NONE;
+        po->in2 = (ro->in2_var >= 0) ? (uint32_t)vars[ro->in2_var].slot : ERHAI_ML_VIS_SLOT_NONE;
+        po->in3 = (ro->in3_var >= 0) ? (uint32_t)vars[ro->in3_var].slot : ERHAI_ML_VIS_SLOT_NONE;
         po->out = (uint32_t)vars[ro->out_var].slot;
         po->in_H = ro->in_H; po->in_W = ro->in_W; po->in_C = ro->in_C;
         po->out_H = ro->out_H; po->out_W = ro->out_W; po->out_C = ro->out_C;
@@ -3515,6 +4107,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         for (uint32_t d = 0u; d < 4u; ++d) {
             po->dim_in[d] = ro->dim_in[d];
             po->perm[d] = ro->perm[d];
+            po->slice_sz[d] = ro->slice_sz[d];
         }
     }
 
@@ -3546,7 +4139,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                     total_packed = (total_packed + 63u) & ~63u;
                     total_packed += (size_t)erhai_ml_conv_transpose2x2_hmx_weight_bytes(po->in_C, po->out_C);
                 }
-            } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM && ro->w_const >= 0) {
+            } else if ((ro->op == ERHAI_ML_VIS_OP_LAYER_NORM || ro->op == ERHAI_ML_VIS_OP_RMS_NORM) && ro->w_const >= 0) {
                 total_packed = (total_packed + 63u) & ~63u;
                 total_packed += (size_t)((po->in_C + 63u) & ~63u) * 2u;
             }
@@ -3578,13 +4171,17 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                     w_elems = (size_t)po->in_C * 9u;
                 } else if (ro->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
                     w_elems = (size_t)po->in_C * po->out_C * po->kH * po->kW;
-                } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM) {
+                } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM || ro->op == ERHAI_ML_VIS_OP_RMS_NORM) {
                     w_elems = (size_t)po->in_C;
                 }
                 if (wc->ctype == VIS_CTYPE_BLOB_F16) {
                     rc = mil_resolve_blobfile(weight_bin, weight_bin_len, wc->blob_offset, w_elems * 2u, &w_raw_ptr);
                     if (rc != 0) goto done;
-                } else if (wc->ctype == VIS_CTYPE_FLOAT && ro->op == ERHAI_ML_VIS_OP_LAYER_NORM) {
+                } else if (wc->ctype == VIS_CTYPE_DEQUANT_F16) {
+                    if (!wc->dequant_f16 || wc->dequant_elems != w_elems) { rc = -EINVAL; goto done; }
+                    w_raw_ptr = (const uint8_t *)wc->dequant_f16;
+                } else if (wc->ctype == VIS_CTYPE_FLOAT &&
+                           (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM || ro->op == ERHAI_ML_VIS_OP_RMS_NORM)) {
                     w_inline = (uint16_t *)malloc(w_elems * 2u);
                     if (!w_inline) { rc = -ENOMEM; goto done; }
                     uint16_t gv16 = vis_f32_to_fp16(wc->fval);
@@ -3602,6 +4199,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                     rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->b_const].blob_offset,
                                               (size_t)po->out_C * 2u, &b_raw_ptr);
                     if (rc != 0) { free(w_inline); goto done; }
+                } else if (consts[ro->b_const].ctype == VIS_CTYPE_DEQUANT_F16) {
+                    if (!consts[ro->b_const].dequant_f16 || consts[ro->b_const].dequant_elems != (size_t)po->out_C) {
+                        free(w_inline); rc = -EINVAL; goto done;
+                    }
+                    b_raw_ptr = (const uint8_t *)consts[ro->b_const].dequant_f16;
                 } else if (consts[ro->b_const].ctype == VIS_CTYPE_FLOAT) {
                     b_inline = (uint16_t *)malloc((size_t)po->out_C * 2u);
                     if (!b_inline) { free(w_inline); rc = -ENOMEM; goto done; }
@@ -3713,7 +4315,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                     erhai_ml_pack_conv_transpose2x2_hmx_weights((erhai_u16_t *)(packed + off), w_use, po->in_C, po->out_C);
                     off += (size_t)erhai_ml_conv_transpose2x2_hmx_weight_bytes(po->in_C, po->out_C);
                 }
-            } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM && w_use) {
+            } else if ((ro->op == ERHAI_ML_VIS_OP_LAYER_NORM || ro->op == ERHAI_ML_VIS_OP_RMS_NORM) && w_use) {
                 off = (off + 63u) & ~63u;
                 po->w_off = (uint32_t)off;
                 memcpy(packed + off, w_use, w_elems * 2u);
@@ -3744,6 +4346,9 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
     rc = 0;
 
 done:
+    if (consts) {
+        for (uint32_t ci = 0u; ci < n_consts; ++ci) free(consts[ci].dequant_f16);
+    }
     free(packed);
     free(plan);
     free(rops);
