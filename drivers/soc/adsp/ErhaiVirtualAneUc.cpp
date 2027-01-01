@@ -464,21 +464,6 @@ void publishDeviceTreeAneType() {
         }
         armIo->release();
     }
-
-    /*
-     * Align /chosen/chip-id to H16G (0x8132) matching ane-type=0xd0 and
-     * soc-generation=16 so CoreML/Espresso E5RT uses its H16G BNNS+ANE
-     * decision-tree cost model instead of falling back to uncalibrated
-     * H17C roofline estimates.
-     */
-    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("IODeviceTree:/chosen")) {
-        uint32_t chipIdH16G = 0x8132u;
-        if (OSData *chipData = OSData::withBytes(&chipIdH16G, sizeof(chipIdH16G))) {
-            chosen->setProperty("chip-id", chipData);
-            chipData->release();
-        }
-        chosen->release();
-    }
 }
 
 } // namespace
