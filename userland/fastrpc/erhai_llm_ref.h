@@ -149,11 +149,13 @@ static inline void erhai_llm_repack_q4_0_planar_to_v128(const uint8_t *src_plana
                                                         uint8_t *dst_v128,
                                                         uint32_t N, uint32_t K) {
     uint32_t nb = K / ERHAI_QK4_0;
+    uint32_t nb_full = nb & ~31u;
+    uint32_t tail_sub = (nb & 31u) >> 3; /* 0..3 sub-groups of 8 blocks (256 elems) */
     size_t qs_bytes = (size_t)nb * 16u;
     size_t row_bytes = qs_bytes + (size_t)nb * sizeof(uint16_t);
     uint8_t *out = dst_v128;
     for (uint32_t r = 0; r < N; r += 4u) {
-        for (uint32_t b = 0; b < nb; b += 32u) {
+        for (uint32_t b = 0; b < nb_full; b += 32u) {
             /* 4 rows x 32 fp16 scales = 256 B */
             for (uint32_t rr = 0; rr < 4u; ++rr) {
                 const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
@@ -171,6 +173,74 @@ static inline void erhai_llm_repack_q4_0_planar_to_v128(const uint8_t *src_plana
                 }
             }
         }
+        if (tail_sub > 0u) {
+            uint32_t tail_blks = tail_sub * 8u;
+            size_t copy_d = (size_t)tail_blks * sizeof(uint16_t);
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                const uint16_t *row_d = (const uint16_t *)(row_qs + qs_bytes);
+                memcpy(out, row_d + nb_full, copy_d);
+                memset(out + copy_d, 0, 64u - copy_d);
+                out += 64u;
+            }
+            for (uint32_t g = 0; g < tail_sub; ++g) {
+                size_t boff = (size_t)(nb_full + g * 8u) * 16u;
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                    memcpy(out, row_qs + boff, 128u);
+                    out += 128u;
+                }
+            }
+        }
+    }
+}
+
+/* Direct GGML Q4_0 -> V128_4ROW repacker (supports any N%4==0, K%256==0 without planar temp). */
+static inline void erhai_llm_repack_ggml_q4_0_to_v128(const uint8_t *src_ggml,
+                                                      uint8_t *dst_v128,
+                                                      uint32_t N, uint32_t K) {
+    uint32_t nb = K / ERHAI_QK4_0;
+    uint32_t nb_full = nb & ~31u;
+    uint32_t tail_sub = (nb & 31u) >> 3;
+    size_t row_bytes = (size_t)nb * sizeof(erhai_block_q4_0_t);
+    uint8_t *out = dst_v128;
+    for (uint32_t r = 0; r < N; r += 4u) {
+        for (uint32_t b = 0; b < nb_full; b += 32u) {
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const erhai_block_q4_0_t *blks = (const erhai_block_q4_0_t *)(src_ggml + (size_t)(r + rr) * row_bytes) + b;
+                uint16_t *dout = (uint16_t *)out;
+                for (uint32_t i = 0; i < 32u; ++i) dout[i] = blks[i].d;
+                out += 64u;
+            }
+            for (uint32_t g = 0; g < 4u; ++g) {
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const erhai_block_q4_0_t *blks = (const erhai_block_q4_0_t *)(src_ggml + (size_t)(r + rr) * row_bytes) + b + g * 8u;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        memcpy(out + (size_t)i * 16u, blks[i].qs, 16u);
+                    }
+                    out += 128u;
+                }
+            }
+        }
+        if (tail_sub > 0u) {
+            uint32_t tail_blks = tail_sub * 8u;
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const erhai_block_q4_0_t *blks = (const erhai_block_q4_0_t *)(src_ggml + (size_t)(r + rr) * row_bytes) + nb_full;
+                uint16_t *dout = (uint16_t *)out;
+                for (uint32_t i = 0; i < tail_blks; ++i) dout[i] = blks[i].d;
+                for (uint32_t i = tail_blks; i < 32u; ++i) dout[i] = 0u;
+                out += 64u;
+            }
+            for (uint32_t g = 0; g < tail_sub; ++g) {
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const erhai_block_q4_0_t *blks = (const erhai_block_q4_0_t *)(src_ggml + (size_t)(r + rr) * row_bytes) + nb_full + g * 8u;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        memcpy(out + (size_t)i * 16u, blks[i].qs, 16u);
+                    }
+                    out += 128u;
+                }
+            }
+        }
     }
 }
 
@@ -178,11 +248,13 @@ static inline void erhai_llm_repack_q8_0_planar_to_v128(const uint8_t *src_plana
                                                         uint8_t *dst_v128,
                                                         uint32_t N, uint32_t K) {
     uint32_t nb = K / ERHAI_QK8_0;
+    uint32_t nb_full = nb & ~31u;
+    uint32_t tail_sub = (nb & 31u) >> 3; /* 0..3 sub-groups of 8 blocks (256 elems) */
     size_t qs_bytes = (size_t)nb * 32u;
     size_t row_bytes = qs_bytes + (size_t)nb * sizeof(uint16_t);
     uint8_t *out = dst_v128;
     for (uint32_t r = 0; r < N; r += 4u) {
-        for (uint32_t b = 0; b < nb; b += 32u) {
+        for (uint32_t b = 0; b < nb_full; b += 32u) {
             /* 4 rows x 32 fp16 scales = 256 B */
             for (uint32_t rr = 0; rr < 4u; ++rr) {
                 const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
@@ -193,6 +265,25 @@ static inline void erhai_llm_repack_q8_0_planar_to_v128(const uint8_t *src_plana
             /* 8 groups x 4 rows x 128 B qs = 4096 B */
             for (uint32_t g = 0; g < 8u; ++g) {
                 size_t boff = (size_t)(b + g * 4u) * 32u;
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                    memcpy(out, row_qs + boff, 128u);
+                    out += 128u;
+                }
+            }
+        }
+        if (tail_sub > 0u) {
+            uint32_t tail_blks = tail_sub * 8u;
+            size_t copy_d = (size_t)tail_blks * sizeof(uint16_t);
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                const uint16_t *row_d = (const uint16_t *)(row_qs + qs_bytes);
+                memcpy(out, row_d + nb_full, copy_d);
+                memset(out + copy_d, 0, 64u - copy_d);
+                out += 64u;
+            }
+            for (uint32_t g = 0; g < tail_sub * 2u; ++g) {
+                size_t boff = (size_t)(nb_full + g * 4u) * 32u;
                 for (uint32_t rr = 0; rr < 4u; ++rr) {
                     const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
                     memcpy(out, row_qs + boff, 128u);
@@ -245,11 +336,13 @@ static inline void erhai_llm_repack_q4_128_planar_to_v128(const uint8_t *src_pla
                                                           uint8_t *dst_v128,
                                                           uint32_t N, uint32_t K) {
     uint32_t nb128 = K / ERHAI_QK4_128;
+    uint32_t sb_full = nb128 & ~7u;
+    uint32_t tail_sub = (nb128 & 7u) >> 1; /* 0..3 sub-groups of 2x128 (256 elems) */
     size_t qs_bytes = (size_t)nb128 * 64u;
     size_t row_bytes = qs_bytes + (size_t)nb128 * sizeof(uint16_t);
     uint8_t *out = dst_v128;
     for (uint32_t r = 0; r < N; r += 4u) {
-        for (uint32_t sb = 0; sb < nb128; sb += 8u) {
+        for (uint32_t sb = 0; sb < sb_full; sb += 8u) {
             /* 4 rows x 8 fp16 scales = 64 B + 64 B zero pad = 128 B */
             for (uint32_t rr = 0; rr < 4u; ++rr) {
                 const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
@@ -262,6 +355,26 @@ static inline void erhai_llm_repack_q4_128_planar_to_v128(const uint8_t *src_pla
             /* 4 groups x 4 rows x 128 B qs = 2048 B */
             for (uint32_t g = 0; g < 4u; ++g) {
                 size_t boff = (size_t)(sb + g * 2u) * 64u;
+                for (uint32_t rr = 0; rr < 4u; ++rr) {
+                    const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                    memcpy(out, row_qs + boff, 128u);
+                    out += 128u;
+                }
+            }
+        }
+        if (tail_sub > 0u) {
+            size_t copy_d = (size_t)(tail_sub * 2u) * sizeof(uint16_t);
+            for (uint32_t rr = 0; rr < 4u; ++rr) {
+                const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
+                const uint16_t *row_d = (const uint16_t *)(row_qs + qs_bytes);
+                memcpy(out, row_d + sb_full, copy_d);
+                memset(out + copy_d, 0, 16u - copy_d);
+                out += 16u;
+            }
+            memset(out, 0, 64u);
+            out += 64u;
+            for (uint32_t g = 0; g < tail_sub; ++g) {
+                size_t boff = (size_t)(sb_full + g * 2u) * 64u;
                 for (uint32_t rr = 0; rr < 4u; ++rr) {
                     const uint8_t *row_qs = src_planar + (size_t)(r + rr) * row_bytes;
                     memcpy(out, row_qs + boff, 128u);
@@ -872,6 +985,11 @@ static inline int erhai_llm_ref_transformer_step(
     const float *rms_ffn_all = rms_att_all + (size_t)cfg->n_layers * dim;
     const float *rope_cos = rms_ffn_all + (size_t)cfg->n_layers * dim;
     const float *rope_sin = rope_cos + (size_t)max_seq * half_hd;
+    int has_qkv_bias = (cfg->phase_mask & ERHAI_LLM_PHASE_QKV_BIAS) != 0u;
+    int rope_neox    = (cfg->phase_mask & ERHAI_LLM_PHASE_ROPE_NEOX) != 0u;
+    const float *q_bias_all = has_qkv_bias ? (rope_sin + (size_t)max_seq * half_hd) : NULL;
+    const float *k_bias_all = has_qkv_bias ? (q_bias_all + (size_t)cfg->n_layers * dim) : NULL;
+    const float *v_bias_all = has_qkv_bias ? (k_bias_all + (size_t)cfg->n_layers * kv_dim) : NULL;
 
     float *x_norm = (float *)malloc((size_t)dim * sizeof(float));
     float *q = (float *)malloc((size_t)dim * sizeof(float));
@@ -913,21 +1031,48 @@ static inline int erhai_llm_ref_transformer_step(
                 erhai_llm_ref_gemv(attn_w + a_base + cfg->off_wk, x_norm, k, kv_dim, dim, cfg->weight_quant);
                 erhai_llm_ref_gemv(attn_w + a_base + cfg->off_wv, x_norm, v, kv_dim, dim, cfg->weight_quant);
 
-                /* RoPE on Q and K */
-                for (uint32_t h = 0; h < n_heads; ++h) {
-                    float *qh = q + (size_t)h * hd;
-                    for (uint32_t i = 0; i < half_hd; ++i) {
-                        float q0 = qh[2u * i], q1 = qh[2u * i + 1u];
-                        qh[2u * i]      = q0 * rcos[i] - q1 * rsin[i];
-                        qh[2u * i + 1u] = q0 * rsin[i] + q1 * rcos[i];
-                    }
+                if (has_qkv_bias) {
+                    const float *qb = q_bias_all + (size_t)layer * dim;
+                    const float *kb = k_bias_all + (size_t)layer * kv_dim;
+                    const float *vb = v_bias_all + (size_t)layer * kv_dim;
+                    for (uint32_t i = 0; i < dim; ++i) q[i] += qb[i];
+                    for (uint32_t i = 0; i < kv_dim; ++i) { k[i] += kb[i]; v[i] += vb[i]; }
                 }
-                for (uint32_t h = 0; h < n_kv; ++h) {
-                    float *kh = k + (size_t)h * hd;
-                    for (uint32_t i = 0; i < half_hd; ++i) {
-                        float k0 = kh[2u * i], k1 = kh[2u * i + 1u];
-                        kh[2u * i]      = k0 * rcos[i] - k1 * rsin[i];
-                        kh[2u * i + 1u] = k0 * rsin[i] + k1 * rcos[i];
+
+                /* RoPE on Q and K (NeoX half-split or Llama interleaved) */
+                if (rope_neox) {
+                    for (uint32_t h = 0; h < n_heads; ++h) {
+                        float *qh = q + (size_t)h * hd;
+                        for (uint32_t i = 0; i < half_hd; ++i) {
+                            float q0 = qh[i], q1 = qh[i + half_hd];
+                            qh[i]           = q0 * rcos[i] - q1 * rsin[i];
+                            qh[i + half_hd] = q0 * rsin[i] + q1 * rcos[i];
+                        }
+                    }
+                    for (uint32_t h = 0; h < n_kv; ++h) {
+                        float *kh = k + (size_t)h * hd;
+                        for (uint32_t i = 0; i < half_hd; ++i) {
+                            float k0 = kh[i], k1 = kh[i + half_hd];
+                            kh[i]           = k0 * rcos[i] - k1 * rsin[i];
+                            kh[i + half_hd] = k0 * rsin[i] + k1 * rcos[i];
+                        }
+                    }
+                } else {
+                    for (uint32_t h = 0; h < n_heads; ++h) {
+                        float *qh = q + (size_t)h * hd;
+                        for (uint32_t i = 0; i < half_hd; ++i) {
+                            float q0 = qh[2u * i], q1 = qh[2u * i + 1u];
+                            qh[2u * i]      = q0 * rcos[i] - q1 * rsin[i];
+                            qh[2u * i + 1u] = q0 * rsin[i] + q1 * rcos[i];
+                        }
+                    }
+                    for (uint32_t h = 0; h < n_kv; ++h) {
+                        float *kh = k + (size_t)h * hd;
+                        for (uint32_t i = 0; i < half_hd; ++i) {
+                            float k0 = kh[2u * i], k1 = kh[2u * i + 1u];
+                            kh[2u * i]      = k0 * rcos[i] - k1 * rsin[i];
+                            kh[2u * i + 1u] = k0 * rsin[i] + k1 * rcos[i];
+                        }
                     }
                 }
 

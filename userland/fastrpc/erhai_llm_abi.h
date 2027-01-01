@@ -64,6 +64,8 @@ enum {
 #define ERHAI_LLM_PHASE_DISABLE_HMX (1u << 3) /* Force HVX-only path for A/B testing */
 #define ERHAI_LLM_PHASE_PAGED_KV    (1u << 4) /* KV buffer uses erhai_kv_paged_hdr_t page table */
 #define ERHAI_LLM_PHASE_FORCE_TOK1  (1u << 5) /* Force per-token HVX path (bypass HMX & 4-tok batch) */
+#define ERHAI_LLM_PHASE_ROPE_NEOX   (1u << 6) /* Half-split NeoX RoPE (Qwen2/Qwen2.5) instead of interleaved */
+#define ERHAI_LLM_PHASE_QKV_BIAS    (1u << 7) /* Optional per-layer Q/K/V biases appended after rope_sin */
 #define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
 
 /* N6-4 LUT Palettization group sizes */
@@ -328,22 +330,50 @@ static inline size_t erhai_llm_row_bytes(uint32_t K, uint32_t quant_type) {
     return (size_t)K * sizeof(float);
 }
 
+static inline int erhai_llm_can_v128_4row_quant(uint32_t N, uint32_t K, uint32_t quant_type) {
+    if ((N & 3u) != 0u || N == 0u || K == 0u) return 0;
+    if (quant_type == ERHAI_QUANT_Q4_0 || quant_type == ERHAI_QUANT_Q4_128 ||
+        quant_type == ERHAI_QUANT_Q8_0) {
+        return (K & 255u) == 0u;
+    }
+    if (quant_type == ERHAI_QUANT_LUT2 || quant_type == ERHAI_QUANT_LUT4) {
+        return (K & 1023u) == 0u;
+    }
+    return 0;
+}
+
 static inline int erhai_llm_can_v128_4row(uint32_t N, uint32_t K) {
-    return ((N & 3u) == 0u) && ((K & 1023u) == 0u) && (N > 0u) && (K > 0u);
+    return ((N & 3u) == 0u) && ((K & 255u) == 0u) && (N > 0u) && (K > 0u);
+}
+
+/* Bytes per 4-row V128_4ROW group (full 1024-elem super-chunks + optional 256-elem tail). */
+static inline size_t erhai_llm_v128_group_bytes(uint32_t K, uint32_t quant_type) {
+    size_t full = (size_t)(K >> 10);
+    size_t tail_sub = (size_t)((K & 1023u) >> 8); /* 0..3 sub-groups of 256 elems */
+    if (quant_type == ERHAI_QUANT_Q4_0) {
+        return full * 2304u + (tail_sub ? (256u + tail_sub * 512u) : 0u);
+    }
+    if (quant_type == ERHAI_QUANT_Q4_128) {
+        return full * 2176u + (tail_sub ? (128u + tail_sub * 512u) : 0u);
+    }
+    if (quant_type == ERHAI_QUANT_Q8_0) {
+        return full * 4352u + (tail_sub ? (256u + tail_sub * 1024u) : 0u);
+    }
+    if (quant_type == ERHAI_QUANT_LUT2) {
+        return full * 1152u;
+    }
+    if (quant_type == ERHAI_QUANT_LUT4) {
+        return full * 2560u;
+    }
+    return 0u;
 }
 
 /* Total byte size for an N x K weight matrix in either PLANAR or V128_4ROW layout. */
 static inline size_t erhai_llm_matrix_bytes(uint32_t N, uint32_t K,
                                             uint32_t quant_type,
                                             uint32_t weight_layout) {
-    if (weight_layout == ERHAI_LAYOUT_V128_4ROW && erhai_llm_can_v128_4row(N, K)) {
-        size_t groups = (size_t)(N >> 2);
-        size_t chunks = (size_t)(K >> 10);
-        if (quant_type == ERHAI_QUANT_Q4_0)   return groups * chunks * 2304u;
-        if (quant_type == ERHAI_QUANT_Q4_128) return groups * chunks * 2176u;
-        if (quant_type == ERHAI_QUANT_Q8_0)   return groups * chunks * 4352u;
-        if (quant_type == ERHAI_QUANT_LUT2)   return groups * chunks * 1152u;
-        if (quant_type == ERHAI_QUANT_LUT4)   return groups * chunks * 2560u;
+    if (weight_layout == ERHAI_LAYOUT_V128_4ROW && erhai_llm_can_v128_4row_quant(N, K, quant_type)) {
+        return (size_t)(N >> 2) * erhai_llm_v128_group_bytes(K, quant_type);
     }
     return (size_t)N * erhai_llm_row_bytes(K, quant_type);
 }
