@@ -47,11 +47,13 @@ enum {
     ErhaiAneSelVirtEvaluate    = 19u,
 
     /* Privileged broker selectors (type == ErhaiAneClientTypeBroker only) */
-    ErhaiAneSelBrokerDequeue      = 16u,
-    ErhaiAneSelBrokerComplete     = 17u,
-    ErhaiAneSelBrokerHeartbeat    = 18u,
-    ErhaiAneSelBrokerReadSurface  = 19u,
-    ErhaiAneSelBrokerWriteSurface = 20u,
+    ErhaiAneSelBrokerDequeue            = 16u,
+    ErhaiAneSelBrokerComplete           = 17u,
+    ErhaiAneSelBrokerHeartbeat          = 18u,
+    ErhaiAneSelBrokerReadSurface        = 19u,
+    ErhaiAneSelBrokerWriteSurface       = 20u,
+    ErhaiAneSelBrokerRegisterFastEval   = 21u,
+    ErhaiAneSelBrokerUnregisterFastEval = 22u,
 };
 
 /* Broker job opcodes */
@@ -239,6 +241,29 @@ typedef struct {
     uint32_t active_mappings;
     uint32_t reserved;
 } ErhaiAneBrokerHeartbeatIn;
+
+#define ERHAI_ANE_FAST_EVAL_MAX_ARGS 4u
+
+typedef struct {
+    uint64_t program_handle;
+    uint32_t owner_client_id;    /* 0 = any app client, else restricted to this client_id */
+    uint32_t fastrpc_session_id; /* Active Sm8750FastRpcUserClient sessionId owned by broker */
+    uint32_t dsp_handle;
+    uint32_t sc;
+    uint32_t arg_count;          /* Must be 2..ERHAI_ANE_FAST_EVAL_MAX_ARGS */
+    uint32_t in_arg_idx;
+    uint32_t out_arg_idx;
+    uint32_t in_bytes;
+    uint32_t out_bytes;
+    uint32_t reserved;
+    uint32_t map_ids[ERHAI_ANE_FAST_EVAL_MAX_ARGS];
+    uint32_t offsets[ERHAI_ANE_FAST_EVAL_MAX_ARGS];
+    uint32_t lengths[ERHAI_ANE_FAST_EVAL_MAX_ARGS];
+} ErhaiAneFastEvalRegIn;
+
+typedef struct {
+    uint64_t program_handle; /* 0 = clear all fast-eval registrations */
+} ErhaiAneFastEvalUnregIn;
 
 #ifdef __cplusplus
 }

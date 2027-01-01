@@ -20,6 +20,7 @@ extern "C" bool sm8750_cdsp_request_on_demand(void);
 extern "C" uint64_t sm8750_adsp_now_ms(void);
 extern "C" int sm8750_cdsp_assign_mem(uint64_t phys, uint64_t size, bool toCdsp);
 extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes);
+extern "C" void sm8750_cdsp_glink_poll_rx(void);
 extern "C" void sm8750_cdsp_glink_register_rx(void (*cb)(uint64_t generation, const uint8_t *data, uint32_t bytes));
 extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint32_t perfLevel,
                                          uint32_t latencyUs, uint32_t *outActiveLevel,
@@ -33,6 +34,8 @@ extern "C" void sm8750_cdsp_register_ssr_cb(void (*onFault)(uint64_t faultGen),
 extern "C" int sm8750_cdsp_trigger_ssr(uint64_t *outNewGen, uint32_t *outRestarts,
                                        uint32_t *outOnline, uint32_t *outPhase);
 extern "C" boolean_t pmap_valid_address(uint64_t);
+
+class Sm8750FastRpcUserClient;
 
 namespace {
 
@@ -76,12 +79,51 @@ uint64_t nowUs() {
 }
 
 IOLock *gRpcLock = nullptr;
+IOLock *gFastSessLock = nullptr;
 RpcWaiter gWaiters[kMaxRpcWaiters]{};
 uint64_t gRpcSerial = 1u;
+
+constexpr uint32_t kMaxFastSessions = 16u;
+struct FastSessionSlot {
+    uint32_t sessionId = 0;
+    uint32_t activeCalls = 0;
+    bool     closing = false;
+    ::Sm8750FastRpcUserClient *uc = nullptr;
+};
+FastSessionSlot gFastSessions[kMaxFastSessions]{};
+
+void registerFastSession(uint32_t sessionId, Sm8750FastRpcUserClient *uc) {
+    if (!sessionId || !uc || !gFastSessLock) return;
+    IOLockLock(gFastSessLock);
+    for (uint32_t i = 0; i < kMaxFastSessions; ++i) {
+        if (gFastSessions[i].sessionId == 0u) {
+            gFastSessions[i] = {sessionId, 0u, false, uc};
+            break;
+        }
+    }
+    IOLockUnlock(gFastSessLock);
+}
+
+void unregisterFastSession(uint32_t sessionId, Sm8750FastRpcUserClient *uc) {
+    if (!sessionId || !uc || !gFastSessLock) return;
+    IOLockLock(gFastSessLock);
+    for (uint32_t i = 0; i < kMaxFastSessions; ++i) {
+        if (gFastSessions[i].sessionId == sessionId && gFastSessions[i].uc == uc) {
+            gFastSessions[i].closing = true;
+            while (gFastSessions[i].activeCalls > 0u) {
+                IOLockSleep(gFastSessLock, &gFastSessions[i].activeCalls, THREAD_UNINT);
+            }
+            gFastSessions[i] = {};
+            break;
+        }
+    }
+    IOLockUnlock(gFastSessLock);
+}
 
 void ensureGlobalsInit() {
     if (!gArbiterLock) gArbiterLock = IOLockAlloc();
     if (!gRpcLock) gRpcLock = IOLockAlloc();
+    if (!gFastSessLock) gFastSessLock = IOLockAlloc();
     if (!gArbiter && gArbiterLock) {
         IOLockLock(gArbiterLock);
         if (!gArbiter) gArbiter = new fastrpc::MultiSessionArbiter();
@@ -664,6 +706,8 @@ struct LiveMapping {
     uint64_t length = 0;
     uint64_t alignedBytes = 0;
     IOMemoryDescriptor *desc = nullptr;
+    IOMemoryMap *kvaMap = nullptr;
+    uint8_t *kva = nullptr;
     cdsp::Stage1<CdspSmmuBackend, kMaxMappings>::Mapping smmu{};
 };
 
@@ -958,9 +1002,11 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         // Release session lock while waiting for CDSP GLINK reply so teardown/info doesn't deadlock.
         IOLockUnlock(fLock);
 
-        /* Bounded short spin (350 us) avoids XNU IOLockSleepDeadline wakeup jitter on fast CDSP RPCs. */
+        /* Bounded short spin (350 us) polls CDSP GLINK RX directly when unread bytes arrive, avoiding worker wakeup jitter. */
         const uint64_t spinStart = nowUs();
         while (!__atomic_load_n(&gWaiters[wIdx].done, __ATOMIC_ACQUIRE)) {
+            sm8750_cdsp_glink_poll_rx();
+            if (__atomic_load_n(&gWaiters[wIdx].done, __ATOMIC_ACQUIRE)) break;
             if (nowUs() - spinStart >= 350u) break;
             __asm__ volatile("yield" ::: "memory");
         }
@@ -1105,6 +1151,11 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         const bool detached = !fStage1 || fStage1->detach();
         for (uint32_t i = 0; i < kMaxMappings; ++i) {
             if (!fMaps[i].active) continue;
+            if (fMaps[i].kvaMap) {
+                fMaps[i].kvaMap->release();
+                fMaps[i].kvaMap = nullptr;
+                fMaps[i].kva = nullptr;
+            }
             if (detached && fMaps[i].desc) {
                 fMaps[i].desc->complete();
                 fMaps[i].desc->release();
@@ -1254,6 +1305,11 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             if (!fMaps[i].active || fMaps[i].mapId != in.mapId) continue;
             if (fMaps[i].busyCount) return kIOReturnBusy;
             if (!fStage1 || !fStage1->unmap(fMaps[i].smmu)) return kIOReturnError;
+            if (fMaps[i].kvaMap) {
+                fMaps[i].kvaMap->release();
+                fMaps[i].kvaMap = nullptr;
+                fMaps[i].kva = nullptr;
+            }
             if (fMaps[i].desc) {
                 fMaps[i].desc->complete();
                 fMaps[i].desc->release();
@@ -1418,7 +1474,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             fMetaSlots.release(metaSlot);
             return kIOReturnBadArgument;
         }
-        cleanCacheRange(metaVa, kPageBytes);
+        cleanCacheRange(metaVa, static_cast<size_t>(in.argCount) * 40u + FrpcLists);
 
         for (uint32_t i = 0; i < in.argCount; ++i) {
             if (argSlots[i] >= 0) ++fMaps[argSlots[i]].busyCount;
@@ -1495,7 +1551,7 @@ class Sm8750FastRpcUserClient : public IOUserClient {
             fMetaSlots.release(metaSlot);
             return kIOReturnBadArgument;
         }
-        cleanCacheRange(metaVa, kPageBytes);
+        cleanCacheRange(metaVa, static_cast<size_t>(in.invoke.argCount) * 40u + FrpcLists);
 
         int wIdx = -1;
         uint64_t ctx = 0;
@@ -1713,10 +1769,111 @@ public:
             IOLockUnlock(gArbiterLock);
         }
         if (!fComputeCb) fComputeCb = 2u;
+        if (fSessionId) registerFastSession(fSessionId, this);
         return true;
     }
 
+    IOReturn kernelEval(uint32_t dspHandle, uint32_t sc, uint32_t argCount,
+                        const uint32_t *mapIds, const uint32_t *offsets, const uint32_t *lengths,
+                        uint32_t inArgIdx, uint32_t outArgIdx, uint32_t timeoutMs,
+                        IOMemoryDescriptor *inSurfMem, uint64_t inSurfOff, uint32_t inBytes,
+                        IOMemoryDescriptor *outSurfMem, uint64_t outSurfOff, uint32_t outBytes,
+                        int32_t *outDspRet) {
+        if (!fLock || !mapIds || !offsets || !lengths || !inSurfMem || !outSurfMem || !outDspRet) {
+            return kIOReturnBadArgument;
+        }
+        if (argCount < 2u || argCount > SM8750_FASTRPC_MAX_ARGS ||
+            inArgIdx >= argCount || outArgIdx >= argCount || inArgIdx == outArgIdx) {
+            return kIOReturnBadArgument;
+        }
+        *outDspRet = 0;
+        IOLockLock(fLock);
+        if (fDead || !fAttached || !fClientId) {
+            IOLockUnlock(fLock);
+            return kIOReturnNotReady;
+        }
+        int inSlot = -1, outSlot = -1;
+        for (uint32_t j = 0; j < kMaxMappings; ++j) {
+            if (!fMaps[j].active) continue;
+            if (fMaps[j].mapId == mapIds[inArgIdx]) inSlot = static_cast<int>(j);
+            if (fMaps[j].mapId == mapIds[outArgIdx]) outSlot = static_cast<int>(j);
+        }
+        if (inSlot < 0 || outSlot < 0 || !fMaps[inSlot].desc || !fMaps[outSlot].desc ||
+            offsets[inArgIdx] > fMaps[inSlot].length || inBytes > fMaps[inSlot].length - offsets[inArgIdx] ||
+            offsets[outArgIdx] > fMaps[outSlot].length || outBytes > fMaps[outSlot].length - offsets[outArgIdx]) {
+            IOLockUnlock(fLock);
+            return kIOReturnBadArgument;
+        }
+        const uint64_t inDstBase = static_cast<uint64_t>(fMaps[inSlot].pageOffset) + offsets[inArgIdx];
+        const uint64_t outSrcBase = static_cast<uint64_t>(fMaps[outSlot].pageOffset) + offsets[outArgIdx];
+        if (!fMaps[inSlot].kvaMap) {
+            IOMemoryMap *m = fMaps[inSlot].desc->map();
+            if (m && m->getVirtualAddress() && m->getLength() >= inDstBase + inBytes) {
+                fMaps[inSlot].kvaMap = m;
+                fMaps[inSlot].kva = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
+            } else if (m) {
+                m->release();
+            }
+        }
+        if (!fMaps[outSlot].kvaMap) {
+            IOMemoryMap *m = fMaps[outSlot].desc->map();
+            if (m && m->getVirtualAddress() && m->getLength() >= outSrcBase + outBytes) {
+                fMaps[outSlot].kvaMap = m;
+                fMaps[outSlot].kva = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
+            } else if (m) {
+                m->release();
+            }
+        }
+        if (!fMaps[inSlot].kva || !fMaps[outSlot].kva ||
+            fMaps[inSlot].kvaMap->getLength() < inDstBase + inBytes ||
+            fMaps[outSlot].kvaMap->getLength() < outSrcBase + outBytes) {
+            IOLockUnlock(fLock);
+            return kIOReturnNoMemory;
+        }
+
+        ++fMaps[inSlot].busyCount;
+        ++fMaps[outSlot].busyCount;
+
+        IOReturn kr = kIOReturnSuccess;
+        if (inSurfMem->readBytes(static_cast<IOByteCount>(inSurfOff),
+                                 fMaps[inSlot].kva + inDstBase, inBytes) != inBytes) {
+            kr = kIOReturnError;
+        }
+
+        Sm8750FastRpcInvokeOut invOut{};
+        if (kr == kIOReturnSuccess) {
+            Sm8750FastRpcInvokeIn inv{};
+            inv.handle = dspHandle;
+            inv.sc = sc;
+            inv.argCount = argCount;
+            inv.timeoutMs = timeoutMs;
+            for (uint32_t i = 0; i < argCount; ++i) {
+                inv.args[i].mapId = mapIds[i];
+                inv.args[i].offset = offsets[i];
+                inv.args[i].length = lengths[i];
+                inv.args[i].flags = (i >= ((sc >> 16) & 255u))
+                    ? (SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)
+                    : SM8750_FASTRPC_MAP_READ;
+            }
+            kr = handleInvokeLocked(inv, invOut);
+            *outDspRet = invOut.dspRet;
+        }
+
+        if (kr == kIOReturnSuccess && invOut.dspRet == 0) {
+            if (outSurfMem->writeBytes(static_cast<IOByteCount>(outSurfOff),
+                                       fMaps[outSlot].kva + outSrcBase, outBytes) != outBytes) {
+                kr = kIOReturnError;
+            }
+        }
+
+        if (fMaps[inSlot].busyCount) --fMaps[inSlot].busyCount;
+        if (fMaps[outSlot].busyCount) --fMaps[outSlot].busyCount;
+        IOLockUnlock(fLock);
+        return kr;
+    }
+
     IOReturn clientDied() override {
+        unregisterFastSession(fSessionId, this);
         if (fLock) {
             IOLockLock(fLock);
             fDead = true;
@@ -1727,6 +1884,7 @@ public:
     }
 
     IOReturn clientClose() override {
+        unregisterFastSession(fSessionId, this);
         if (fLock) {
             IOLockLock(fLock);
             fDead = true;
@@ -1738,6 +1896,7 @@ public:
     }
 
     void stop(IOService *provider) override {
+        unregisterFastSession(fSessionId, this);
         if (fLock) {
             IOLockLock(fLock);
             fDead = true;
@@ -1910,3 +2069,41 @@ public:
 };
 
 OSDefineMetaClassAndStructors(Sm8750FastRpcUserClient, IOUserClient)
+
+extern "C" IOReturn sm8750_fastrpc_kernel_eval(
+    uint32_t sessionId, uint32_t dspHandle, uint32_t sc, uint32_t argCount,
+    const uint32_t *mapIds, const uint32_t *offsets, const uint32_t *lengths,
+    uint32_t inArgIdx, uint32_t outArgIdx, uint32_t timeoutMs,
+    IOMemoryDescriptor *inSurfMem, uint64_t inSurfOff, uint32_t inBytes,
+    IOMemoryDescriptor *outSurfMem, uint64_t outSurfOff, uint32_t outBytes,
+    int32_t *outDspRet) {
+    if (!sessionId || !gFastSessLock) return kIOReturnNotReady;
+    Sm8750FastRpcUserClient *uc = nullptr;
+    int slotIdx = -1;
+    IOLockLock(gFastSessLock);
+    for (uint32_t i = 0; i < kMaxFastSessions; ++i) {
+        if (gFastSessions[i].sessionId == sessionId && !gFastSessions[i].closing && gFastSessions[i].uc) {
+            ++gFastSessions[i].activeCalls;
+            uc = gFastSessions[i].uc;
+            slotIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    IOLockUnlock(gFastSessLock);
+    if (!uc || slotIdx < 0) return kIOReturnNotReady;
+
+    const IOReturn kr = uc->kernelEval(dspHandle, sc, argCount, mapIds, offsets, lengths,
+                                       inArgIdx, outArgIdx, timeoutMs,
+                                       inSurfMem, inSurfOff, inBytes,
+                                       outSurfMem, outSurfOff, outBytes, outDspRet);
+
+    IOLockLock(gFastSessLock);
+    if (gFastSessions[slotIdx].activeCalls > 0u) {
+        --gFastSessions[slotIdx].activeCalls;
+        if (gFastSessions[slotIdx].closing && gFastSessions[slotIdx].activeCalls == 0u) {
+            IOLockWakeup(gFastSessLock, &gFastSessions[slotIdx].activeCalls, false);
+        }
+    }
+    IOLockUnlock(gFastSessLock);
+    return kr;
+}

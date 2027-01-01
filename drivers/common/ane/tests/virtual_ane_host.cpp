@@ -357,9 +357,103 @@ static void testVirtAneSel16Sel17Sel19Passthrough() {
     /* Ensure struct sizes stay strictly below 4096 B for XNU inline externalMethod */
     static_assert(sizeof(ErhaiAneBrokerJobOut) < 4096u, "BrokerJobOut must stay < 4096 B");
     static_assert(sizeof(ErhaiAneBrokerCompleteIn) < 4096u, "BrokerCompleteIn must stay < 4096 B");
+    static_assert(sizeof(ErhaiAneFastEvalRegIn) < 256u, "FastEvalRegIn must stay compact");
 
     st.closeClient(c1);
     st.unregisterBroker(broker);
+}
+
+static ErhaiAneFastEvalRegIn makeValidFastEval(uint64_t progHandle, uint32_t ownerClientId) {
+    ErhaiAneFastEvalRegIn reg{};
+    reg.program_handle = progHandle;
+    reg.owner_client_id = ownerClientId;
+    reg.fastrpc_session_id = 7u;
+    reg.dsp_handle = 0x1001u;
+    reg.sc = 0x05020200u;
+    reg.arg_count = 4u;
+    reg.in_arg_idx = 1u;
+    reg.out_arg_idx = 2u;
+    reg.in_bytes = 2048u;
+    reg.out_bytes = 2048u;
+    reg.map_ids[0] = 10u; reg.lengths[0] = 512u;
+    reg.map_ids[1] = 11u; reg.lengths[1] = 2048u;
+    reg.map_ids[2] = 12u; reg.lengths[2] = 2048u;
+    reg.map_ids[3] = 13u; reg.lengths[3] = 128u;
+    return reg;
+}
+
+static void testFastEvalLifecycleIsolationAndCleanup() {
+    State st;
+    st.reset();
+
+    uint32_t broker = 0, c1 = 0, c2 = 0;
+    assert(st.registerBroker(&broker) == Status::Ok);
+    assert(st.openClient(&c1) == Status::Ok);
+    assert(st.openClient(&c2) == Status::Ok);
+
+    /* Reject malformed fast-eval registrations */
+    ErhaiAneFastEvalRegIn bad = makeValidFastEval(0x2001ULL, c1);
+    bad.in_arg_idx = bad.out_arg_idx;
+    assert(st.registerFastEval(broker, bad) == Status::InvalidArg);
+    bad = makeValidFastEval(0x2001ULL, c1);
+    bad.in_bytes = 4096u; /* exceeds lengths[in_arg_idx]=2048 */
+    assert(st.registerFastEval(broker, bad) == Status::InvalidArg);
+    bad = makeValidFastEval(0x2001ULL, c1);
+    bad.fastrpc_session_id = 0u;
+    assert(st.registerFastEval(broker, bad) == Status::InvalidArg);
+    /* Reject non-broker caller */
+    assert(st.registerFastEval(c1, makeValidFastEval(0x2001ULL, c1)) == Status::AccessDenied);
+
+    /* Valid registration scoped to c1 */
+    ErhaiAneFastEvalRegIn r1 = makeValidFastEval(0x2001ULL, c1);
+    assert(st.registerFastEval(broker, r1) == Status::Ok);
+    assert(st.activeFastEvalCount() == 1u);
+
+    /* c1 hits; c2 is strictly isolated */
+    ErhaiAneFastEvalRegIn out{};
+    assert(st.lookupFastEval(c1, 0x2001ULL, &out));
+    assert(out.dsp_handle == 0x1001u && out.in_bytes == 2048u);
+    assert(!st.lookupFastEval(c2, 0x2001ULL, &out));
+    assert(!st.lookupFastEval(c1, 0x9999ULL, &out));
+
+    /* Completion counter advances for idle watchdog liveness */
+    st.recordFastEvalComplete();
+    ErhaiAneDeviceInfoOut info{};
+    st.fillInfo(&info, 1u, 1u);
+    assert(info.completed_jobs == 1u);
+
+    /* Update existing handle in place */
+    r1.dsp_handle = 0x2002u;
+    assert(st.registerFastEval(broker, r1) == Status::Ok);
+    assert(st.activeFastEvalCount() == 1u);
+    assert(st.lookupFastEval(c1, 0x2001ULL, &out) && out.dsp_handle == 0x2002u);
+
+    /* Invalidation on fallback clears entry */
+    st.invalidateFastEval(0x2001ULL);
+    assert(st.activeFastEvalCount() == 0u);
+    assert(!st.lookupFastEval(c1, 0x2001ULL, &out));
+
+    /* Re-register for c1 and c2; closing c1 evicts only c1's entries */
+    assert(st.registerFastEval(broker, makeValidFastEval(0x2001ULL, c1)) == Status::Ok);
+    assert(st.registerFastEval(broker, makeValidFastEval(0x2002ULL, c2)) == Status::Ok);
+    assert(st.activeFastEvalCount() == 2u);
+    st.closeClient(c1);
+    assert(st.activeFastEvalCount() == 1u);
+    assert(!st.lookupFastEval(c1, 0x2001ULL, &out));
+    assert(st.lookupFastEval(c2, 0x2002ULL, &out));
+
+    /* Wildcard unregister (program_handle == 0) clears all */
+    assert(st.unregisterFastEval(broker, 0ULL) == Status::Ok);
+    assert(st.activeFastEvalCount() == 0u);
+
+    /* Broker disconnect clears all fast-eval entries */
+    assert(st.registerFastEval(broker, makeValidFastEval(0x2003ULL, c2)) == Status::Ok);
+    assert(st.activeFastEvalCount() == 1u);
+    st.unregisterBroker(broker);
+    assert(st.activeFastEvalCount() == 0u);
+    assert(!st.lookupFastEval(c2, 0x2003ULL, &out));
+
+    st.closeClient(c2);
 }
 
 int main(void) {
@@ -368,6 +462,7 @@ int main(void) {
     testClientDiedReclaimAndBrokerCrash();
     testMalformedInputsAndTimeoutAbort();
     testVirtAneSel16Sel17Sel19Passthrough();
+    testFastEvalLifecycleIsolationAndCleanup();
     printf("virtual_ane_host: ALL PASS\n");
     return 0;
 }

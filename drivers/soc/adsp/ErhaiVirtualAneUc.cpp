@@ -33,6 +33,13 @@
 
 extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool *handed,
                                      bool *versionAgreed, bool *channelUp);
+extern "C" IOReturn sm8750_fastrpc_kernel_eval(
+    uint32_t sessionId, uint32_t dspHandle, uint32_t sc, uint32_t argCount,
+    const uint32_t *mapIds, const uint32_t *offsets, const uint32_t *lengths,
+    uint32_t inArgIdx, uint32_t outArgIdx, uint32_t timeoutMs,
+    IOMemoryDescriptor *inSurfMem, uint64_t inSurfOff, uint32_t inBytes,
+    IOMemoryDescriptor *outSurfMem, uint64_t outSurfOff, uint32_t outBytes,
+    int32_t *outDspRet);
 
 /*
  * IOSurface.kext exported C++ symbols (same contract as Sm8750VideoVTCallerSurface.h):
@@ -300,6 +307,82 @@ IOReturn brokerAccessClientSurface(bool isWrite, IOExternalMethodArguments *args
     aneDeviceUnlockSurface(surf, lockOpt);
     mem->complete();
     surf->release();
+    return kr;
+}
+
+IOReturn executeKernelFastEval(task_t owningTask, uint32_t inSurfId, uint32_t outSurfId,
+                               const ErhaiAneFastEvalRegIn &reg, uint32_t timeoutMs,
+                               int32_t *outDspRet) {
+    if (owningTask == TASK_NULL || inSurfId == 0u || outSurfId == 0u || inSurfId == outSurfId || !outDspRet) {
+        return kIOReturnBadArgument;
+    }
+    IOService *root = cachedSurfaceRoot();
+    if (!root) return kIOReturnNotReady;
+    OSObject *inSurf = aneRootLookupSurface(root, inSurfId, owningTask);
+    if (!inSurf) return kIOReturnNotFound;
+    OSObject *outSurf = aneRootLookupSurface(root, outSurfId, owningTask);
+    if (!outSurf) {
+        inSurf->release();
+        return kIOReturnNotFound;
+    }
+
+    IOMemoryDescriptor *inMem = aneSurfaceMemory(inSurf);
+    const uint64_t inOff = aneSurfaceAllocOffset(inSurf);
+    const uint64_t inSz  = aneSurfaceAllocSize(inSurf);
+    IOMemoryDescriptor *outMem = aneSurfaceMemory(outSurf);
+    const uint64_t outOff = aneSurfaceAllocOffset(outSurf);
+    const uint64_t outSz  = aneSurfaceAllocSize(outSurf);
+    if (!inMem || !outMem ||
+        inOff > inMem->getLength() || inSz > inMem->getLength() - inOff || reg.in_bytes > inSz ||
+        outOff > outMem->getLength() || outSz > outMem->getLength() - outOff || reg.out_bytes > outSz) {
+        outSurf->release();
+        inSurf->release();
+        return kIOReturnBadArgument;
+    }
+
+    IOReturn kr = inMem->prepare(kIODirectionOut);
+    if (kr != kIOReturnSuccess) {
+        outSurf->release();
+        inSurf->release();
+        return kr;
+    }
+    if (aneDeviceLockSurface(inSurf, 1u) != kIOReturnSuccess) {
+        inMem->complete(kIODirectionOut);
+        outSurf->release();
+        inSurf->release();
+        return kIOReturnNotPrivileged;
+    }
+    kr = outMem->prepare(kIODirectionIn);
+    if (kr != kIOReturnSuccess) {
+        aneDeviceUnlockSurface(inSurf, 1u);
+        inMem->complete(kIODirectionOut);
+        outSurf->release();
+        inSurf->release();
+        return kr;
+    }
+    if (aneDeviceLockSurface(outSurf, 0u) != kIOReturnSuccess) {
+        outMem->complete(kIODirectionIn);
+        aneDeviceUnlockSurface(inSurf, 1u);
+        inMem->complete(kIODirectionOut);
+        outSurf->release();
+        inSurf->release();
+        return kIOReturnNotPrivileged;
+    }
+
+    kr = sm8750_fastrpc_kernel_eval(
+        reg.fastrpc_session_id, reg.dsp_handle, reg.sc, reg.arg_count,
+        reg.map_ids, reg.offsets, reg.lengths,
+        reg.in_arg_idx, reg.out_arg_idx, timeoutMs,
+        inMem, inOff, reg.in_bytes,
+        outMem, outOff, reg.out_bytes,
+        outDspRet);
+
+    aneDeviceUnlockSurface(outSurf, 0u);
+    outMem->complete(kIODirectionIn);
+    aneDeviceUnlockSurface(inSurf, 1u);
+    inMem->complete(kIODirectionOut);
+    outSurf->release();
+    inSurf->release();
     return kr;
 }
 
@@ -734,6 +817,35 @@ public:
             virtEvalIn.flags = 0u;
             virtEvalIn.timeout_ms = ERHAI_ANE_DEFAULT_TIMEOUT_MS;
             haveVirtEval = true;
+
+            /* Kernel-direct FastRPC fast-eval path: zero erhai-npud wakeup or context switch. */
+            ErhaiAneFastEvalRegIn fastCfg{};
+            bool haveFast = false;
+            IOLockLock(gAneLock);
+            if (!fDead) {
+                haveFast = gAneState->lookupFastEval(fClientId, virtEvalIn.program_handle, &fastCfg);
+            }
+            IOLockUnlock(gAneLock);
+            if (haveFast && virtEvalIn.in_surface_id != virtEvalIn.out_surface_id) {
+                int32_t dspRet = 0;
+                const IOReturn fkr = executeKernelFastEval(
+                    fOwningTask, virtEvalIn.in_surface_id, virtEvalIn.out_surface_id,
+                    fastCfg, virtEvalIn.timeout_ms, &dspRet);
+                if (fkr == kIOReturnSuccess && dspRet == 0) {
+                    IOLockLock(gAneLock);
+                    if (gAneState) gAneState->recordFastEvalComplete();
+                    IOLockUnlock(gAneLock);
+                    if (args->structureOutput && args->structureOutputSize >= 48u) {
+                        memset(args->structureOutput, 0, args->structureOutputSize);
+                        static_cast<uint8_t *>(args->structureOutput)[0] = 1u;
+                    }
+                    return kIOReturnSuccess;
+                }
+                /* Fail-closed fallback: invalidate stale fast-eval entry and proceed via erhai-npud. */
+                IOLockLock(gAneLock);
+                if (gAneState) gAneState->invalidateFastEval(virtEvalIn.program_handle);
+                IOLockUnlock(gAneLock);
+            }
         }
 
         IOLockLock(gAneLock);
@@ -838,6 +950,26 @@ public:
                     break;
                 }
                 kr = kIOReturnSuccess;
+                break;
+            }
+
+            case ErhaiAneSelBrokerRegisterFastEval: {
+                if (!args->structureInput || args->structureInputSize != sizeof(ErhaiAneFastEvalRegIn)) {
+                    kr = kIOReturnBadArgument;
+                    break;
+                }
+                auto *in = static_cast<const ErhaiAneFastEvalRegIn *>(args->structureInput);
+                kr = statusToIOReturn(gAneState->registerFastEval(fBrokerId, *in));
+                break;
+            }
+
+            case ErhaiAneSelBrokerUnregisterFastEval: {
+                if (!args->structureInput || args->structureInputSize != sizeof(ErhaiAneFastEvalUnregIn)) {
+                    kr = kIOReturnBadArgument;
+                    break;
+                }
+                auto *in = static_cast<const ErhaiAneFastEvalUnregIn *>(args->structureInput);
+                kr = statusToIOReturn(gAneState->unregisterFastEval(fBrokerId, in->program_handle));
                 break;
             }
 

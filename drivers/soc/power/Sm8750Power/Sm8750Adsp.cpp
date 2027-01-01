@@ -1132,8 +1132,10 @@ struct CdspTxSlot {
     uint8_t data[kCdspTxMaxBytes];
 };
 IOLock *gCdspTxLock = nullptr;
+IOLock *gCdspGlinkLock = nullptr;
 IOLock *gCdspPolicyLock = nullptr;
 IOLock *gCdspSsrLock = nullptr;
+uint32_t gCdspDirectReady = 0;
 CdspTxSlot gCdspTxQueue[kCdspTxDepth]{};
 uint32_t gCdspTxHead = 0, gCdspTxCount = 0;
 using CdspRxCallback = void (*)(uint64_t generation, const uint8_t *data, uint32_t bytes);
@@ -1256,7 +1258,7 @@ void publishComputeState(const Sm8750Cdsp &edge) {
                               edge.link.version_agreed != 0, edge.channel && edge.channel->up);
 }
 void drainComputeTx(Sm8750Cdsp &edge) {
-    if (!gCdspTxLock || edge.state != Sm8750Cdsp::Online) return;
+    if (!gCdspTxLock || !gCdspGlinkLock || edge.state != Sm8750Cdsp::Online) return;
     for (;;) {
         CdspTxSlot msg{};
         IOLockLock(gCdspTxLock);
@@ -1266,11 +1268,15 @@ void drainComputeTx(Sm8750Cdsp &edge) {
         }
         msg = gCdspTxQueue[gCdspTxHead];
         IOLockUnlock(gCdspTxLock);
+        IOLockLock(gCdspGlinkLock);
         const int rc = edge.send(msg.data, msg.bytes);
         if (rc == QcomGlinkAgain) {
             (void)qcom_glink_poll(&edge.link);
+            IOLockUnlock(gCdspGlinkLock);
             return;
         }
+        (void)qcom_glink_poll(&edge.link);
+        IOLockUnlock(gCdspGlinkLock);
         IOLockLock(gCdspTxLock);
         if (gCdspTxCount) {
             gCdspTxHead = (gCdspTxHead + 1u) % kCdspTxDepth;
@@ -1278,7 +1284,6 @@ void drainComputeTx(Sm8750Cdsp &edge) {
         }
         IOLockUnlock(gCdspTxLock);
         if (rc != QcomGlinkOk) say("CDSP GLINK send rc=%d (%u bytes)", rc, msg.bytes);
-        (void)qcom_glink_poll(&edge.link);
     }
 }
 void serviceCompute() {
@@ -1286,7 +1291,15 @@ void serviceCompute() {
     auto &edge = gCompute->edge;
     auto &ssr = gCompute->ssr;
     auto before = edge.state;
-    edge.service(gCompute->owner);
+    if (gCdspGlinkLock) {
+        IOLockLock(gCdspGlinkLock);
+        edge.service(gCompute->owner);
+        const bool onlineNow = (edge.state == Sm8750Cdsp::Online && edge.channel && edge.channel->up && edge.link.version_agreed);
+        __atomic_store_n(&gCdspDirectReady, onlineNow ? 1u : 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gCdspGlinkLock);
+    } else {
+        edge.service(gCompute->owner);
+    }
     if (before != edge.state) {
         if (edge.state == Sm8750Cdsp::Online) {
             ssr.markOnline(edge.generation);
@@ -1336,7 +1349,13 @@ void startCompute() {
     auto &edge = gCompute->edge;
     auto &owner = gCompute->owner;
     if (!gCdspTxLock) gCdspTxLock = IOLockAlloc();
+    if (!gCdspGlinkLock) gCdspGlinkLock = IOLockAlloc();
     if (!gCdspPolicyLock) gCdspPolicyLock = IOLockAlloc();
+    if (gCdspGlinkLock) {
+        IOLockLock(gCdspGlinkLock);
+        __atomic_store_n(&gCdspDirectReady, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gCdspGlinkLock);
+    }
     edge.rxStorage = gCompute->rxIntents;
     edge.rxIntentSize = kCdspRxIntentSize;
     edge.rxIntentCount = kCdspRxIntentCount;
@@ -1351,6 +1370,11 @@ void startCompute() {
     }
     edge.handshake(owner);
     if (edge.state == Sm8750Cdsp::Online) {
+        if (gCdspGlinkLock) {
+            IOLockLock(gCdspGlinkLock);
+            __atomic_store_n(&gCdspDirectReady, 1u, __ATOMIC_RELEASE);
+            IOLockUnlock(gCdspGlinkLock);
+        }
         gCompute->ssr.markOnline(edge.generation);
         if (gCdspPolicyLock) {
             IOLockLock(gCdspPolicyLock);
@@ -1383,6 +1407,11 @@ void runComputeSsr(Sm8750CdspSsr::Reason reason) {
 
     const uint64_t tStart = nowMs();
     const bool tripped = ssr.trip(reason, tStart, [&](uint64_t faultGen) {
+        if (gCdspGlinkLock) {
+            IOLockLock(gCdspGlinkLock);
+            __atomic_store_n(&gCdspDirectReady, 0u, __ATOMIC_RELEASE);
+            IOLockUnlock(gCdspGlinkLock);
+        }
         say("CDSP SSR trip: reason=%u faultGen=%llu (blocking new RPCs and draining in-flight)",
             unsigned(reason), (unsigned long long)faultGen);
         if (faultCb) faultCb(faultGen);
@@ -1442,6 +1471,11 @@ void runComputeSsr(Sm8750CdspSsr::Reason reason) {
             edge.proxy, edge.auxHeld, edge.handed, edge.link.version_agreed,
             edge.channel && edge.channel->up);
     }
+    if (rebuilt && edge.state == Sm8750Cdsp::Online && gCdspGlinkLock) {
+        IOLockLock(gCdspGlinkLock);
+        __atomic_store_n(&gCdspDirectReady, 1u, __ATOMIC_RELEASE);
+        IOLockUnlock(gCdspGlinkLock);
+    }
     if (gCdspPolicyLock) {
         IOLockLock(gCdspPolicyLock);
         (void)gCompute->policy.onSsrComplete(gCompute->voteOps, rebuilt, nowMs());
@@ -1472,6 +1506,11 @@ void computePower() {
         }
     }
     if (__atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) != ComputeStopping) return;
+    if (gCdspGlinkLock) {
+        IOLockLock(gCdspGlinkLock);
+        __atomic_store_n(&gCdspDirectReady, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(gCdspGlinkLock);
+    }
     if (gCompute) gCompute->edge.suspend(gCompute->owner);
     bool safe = !gCompute || gCompute->edge.state != Sm8750Cdsp::Quarantined;
     __atomic_store_n(&gComputePower, ComputeAsleep, __ATOMIC_RELEASE);
@@ -1967,6 +2006,22 @@ extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
     if (!data || !bytes || bytes > kCdspTxMaxBytes) return QcomGlinkArgument;
     if (!gCompute || gCompute->edge.state != Sm8750Cdsp::Online) return QcomGlinkNotOpen;
     if (!gCdspTxLock) return QcomGlinkNotOpen;
+    if (__atomic_load_n(&gCdspDirectReady, __ATOMIC_ACQUIRE) && gCdspGlinkLock) {
+        IOLockLock(gCdspGlinkLock);
+        int directRc = QcomGlinkAgain;
+        if (__atomic_load_n(&gCdspDirectReady, __ATOMIC_ACQUIRE) &&
+            gCompute && gCompute->edge.state == Sm8750Cdsp::Online) {
+            IOLockLock(gCdspTxLock);
+            const bool qEmpty = (gCdspTxCount == 0u);
+            IOLockUnlock(gCdspTxLock);
+            if (qEmpty) {
+                directRc = gCompute->edge.send(data, bytes);
+            }
+        }
+        IOLockUnlock(gCdspGlinkLock);
+        if (directRc == QcomGlinkOk) return QcomGlinkOk;
+        if (directRc != QcomGlinkAgain) return directRc;
+    }
     IOLockLock(gCdspTxLock);
     if (gCdspTxCount >= kCdspTxDepth) {
         IOLockUnlock(gCdspTxLock);
@@ -1979,6 +2034,18 @@ extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
     IOLockUnlock(gCdspTxLock);
     wake(kEvCdsp);
     return QcomGlinkOk;
+}
+
+extern "C" void sm8750_cdsp_glink_poll_rx(void) {
+    if (!__atomic_load_n(&gCdspDirectReady, __ATOMIC_ACQUIRE) || !gCdspGlinkLock || !gCompute) return;
+    const QcomGlinkFifo &rx = gCompute->edge.link.rx;
+    if (!rx.head || !rx.tail || *rx.head == *rx.tail) return;
+    if (!IOLockTryLock(gCdspGlinkLock)) return;
+    if (__atomic_load_n(&gCdspDirectReady, __ATOMIC_ACQUIRE) &&
+        gCompute && gCompute->edge.state == Sm8750Cdsp::Online) {
+        (void)qcom_glink_poll(&gCompute->edge.link);
+    }
+    IOLockUnlock(gCdspGlinkLock);
 }
 
 extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint32_t perfLevel,

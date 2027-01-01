@@ -267,6 +267,8 @@ struct npud_daemon {
 #endif
     uint64_t          ane_jobs_completed;
     uint64_t          ane_jobs_failed;
+    uint64_t          last_ane_completed_jobs;
+    int               fast_eval_disabled;
     uint64_t               next_ane_program_handle;
     uint64_t               next_ane_cache_id;
     npud_graph_slot_t      ane_graphs[64];
@@ -372,10 +374,73 @@ static int npud_invoke_llm_locked(npud_daemon_t *d, uint32_t method,
     return out.dspRet;
 }
 
+static void npud_ane_unregister_fast_eval_locked(npud_daemon_t *d, uint64_t program_handle) {
+#ifdef __APPLE__
+    if (!d || d->mock || d->ane_broker_conn == IO_OBJECT_NULL) return;
+    ErhaiAneFastEvalUnregIn unreg;
+    memset(&unreg, 0, sizeof(unreg));
+    unreg.program_handle = program_handle;
+    size_t zero = 0;
+    (void)IOConnectCallStructMethod(d->ane_broker_conn, ErhaiAneSelBrokerUnregisterFastEval,
+                                    &unreg, sizeof(unreg), NULL, &zero);
+#else
+    (void)d;
+    (void)program_handle;
+#endif
+}
+
+static __attribute__((unused)) void npud_ane_register_fast_eval_locked(npud_daemon_t *d,
+                                                                       const npud_mlp_slot_t *slot,
+                                                                       uint32_t owner_client_id) {
+#ifdef __APPLE__
+    if (!d || d->mock || d->fast_eval_disabled || d->ane_broker_conn == IO_OBJECT_NULL) return;
+    if (!slot || !slot->used || slot->program_handle == 0ull || d->ml_handle == 0u) return;
+    uint32_t session_id = d->sess.client_id >> 8;
+    if (session_id == 0u) return;
+    ErhaiAneFastEvalRegIn reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.program_handle = slot->program_handle;
+    reg.owner_client_id = owner_client_id;
+    reg.fastrpc_session_id = session_id;
+    reg.dsp_handle = d->ml_handle;
+    reg.sc = npud_make_sc(ERHAI_ML_METHOD_MLP_F16_CACHED_EXEC, 2u, 2u);
+    reg.arg_count = 4u;
+    reg.in_arg_idx = 1u;
+    reg.out_arg_idx = 2u;
+    reg.in_bytes = slot->in_bytes;
+    reg.out_bytes = slot->out_bytes;
+    reg.map_ids[0] = slot->plan_dma.map_id;
+    reg.map_ids[1] = slot->in_dma.map_id;
+    reg.map_ids[2] = slot->out_dma.map_id;
+    reg.map_ids[3] = slot->stats_dma.map_id;
+    reg.offsets[0] = (uint32_t)slot->plan_dma.offset;
+    reg.offsets[1] = (uint32_t)slot->in_dma.offset;
+    reg.offsets[2] = (uint32_t)slot->out_dma.offset;
+    reg.offsets[3] = (uint32_t)slot->stats_dma.offset;
+    reg.lengths[0] = (uint32_t)slot->plan_dma.len;
+    reg.lengths[1] = (uint32_t)slot->in_dma.len;
+    reg.lengths[2] = (uint32_t)slot->out_dma.len;
+    reg.lengths[3] = (uint32_t)slot->stats_dma.len;
+    size_t zero = 0;
+    kern_return_t kr = IOConnectCallStructMethod(d->ane_broker_conn, ErhaiAneSelBrokerRegisterFastEval,
+                                                 &reg, sizeof(reg), NULL, &zero);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[erhai-npud] fast-eval register FAILED handle=0x%llx client=%u sid=%u kr=0x%x\n",
+                (unsigned long long)reg.program_handle, reg.owner_client_id, reg.fastrpc_session_id,
+                (unsigned)kr);
+    }
+#else
+    (void)d;
+    (void)slot;
+    (void)owner_client_id;
+#endif
+}
+
 static int npud_invoke_ml_locked(npud_daemon_t *d, uint32_t method,
                                  npud_dma_t *ins, uint32_t in_n,
                                  npud_dma_t *outs, uint32_t out_n) {
     if (method != ERHAI_ML_METHOD_MLP_F16_CACHED_EXEC) {
+        npud_ane_unregister_fast_eval_locked(d, 0ull);
         d->ml_vtcm_epoch++;
         if (d->ml_vtcm_epoch == 0u) d->ml_vtcm_epoch = 1u;
     }
@@ -493,11 +558,29 @@ static void *npud_idle_thread(void *arg) {
             if (d->active_dsp_ops == 0u && d->boost_active &&
                 now > d->last_active_us &&
                 (now - d->last_active_us) >= (uint64_t)d->idle_ms * 1000ull) {
-                npud_set_power_locked(d, 0, 0u);
-                d->idle_downclock_count++;
-                if (d->verbose) {
-                    fprintf(stderr, "[erhai-npud] idle >= %u ms: downclocked CDSP (count=%llu)\n",
-                            d->idle_ms, (unsigned long long)d->idle_downclock_count);
+                int fast_eval_active = 0;
+#ifdef __APPLE__
+                if (!d->mock && d->ane_broker_conn != IO_OBJECT_NULL) {
+                    ErhaiAneDeviceInfoOut ainfo;
+                    memset(&ainfo, 0, sizeof(ainfo));
+                    size_t ainfo_sz = sizeof(ainfo);
+                    if (IOConnectCallStructMethod(d->ane_broker_conn, ErhaiAneSelGetInfo,
+                                                  NULL, 0u, &ainfo, &ainfo_sz) == KERN_SUCCESS &&
+                        ainfo.completed_jobs != d->last_ane_completed_jobs) {
+                        d->last_ane_completed_jobs = ainfo.completed_jobs;
+                        d->last_active_us = now;
+                        fast_eval_active = 1;
+                    }
+                }
+#endif
+                if (!fast_eval_active) {
+                    npud_ane_unregister_fast_eval_locked(d, 0ull);
+                    npud_set_power_locked(d, 0, 0u);
+                    d->idle_downclock_count++;
+                    if (d->verbose) {
+                        fprintf(stderr, "[erhai-npud] idle >= %u ms: downclocked CDSP (count=%llu)\n",
+                                d->idle_ms, (unsigned long long)d->idle_downclock_count);
+                    }
                 }
             }
             pthread_mutex_unlock(&d->dsp_lock);
@@ -2757,6 +2840,9 @@ static void npud_ane_handle_eval(npud_daemon_t *d, const ErhaiAneBrokerJobOut *j
 
 static void npud_mlp_slot_free_locked(npud_daemon_t *d, npud_mlp_slot_t *slot) {
     if (!slot || !slot->used) return;
+    if (slot->program_handle != 0ull) {
+        npud_ane_unregister_fast_eval_locked(d, slot->program_handle);
+    }
     npud_dma_free_locked(d, &slot->stats_dma);
     npud_dma_free_locked(d, &slot->out_dma);
     npud_dma_free_locked(d, &slot->scratch_dma);
@@ -3780,7 +3866,8 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                     if (scratch_bytes < 4096u) scratch_bytes = 4096u;
                     if ((load_rc = npud_dma_alloc_locked(d, &slot->plan_dma, sizeof(plan), SM8750_FASTRPC_MAP_READ)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->weights_dma, packed_wts_len, SM8750_FASTRPC_MAP_READ)) == 0 &&
-                        (load_rc = npud_dma_alloc_locked(d, &slot->in_dma, slot->in_bytes, SM8750_FASTRPC_MAP_READ)) == 0 &&
+                        (load_rc = npud_dma_alloc_locked(d, &slot->in_dma, slot->in_bytes,
+                                                         SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->scratch_dma, scratch_bytes, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->out_dma, slot->out_bytes, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0 &&
                         (load_rc = npud_dma_alloc_locked(d, &slot->stats_dma, sizeof(erhai_ml_stats_t), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE)) == 0) {
@@ -4003,6 +4090,10 @@ static void npud_ane_handle_virt_eval(npud_daemon_t *d, const ErhaiAneBrokerJobO
                     slot->cached_vtcm_epoch = d->ml_vtcm_epoch;
                 }
             }
+            if (rc == 0 && !prof && slot->cached_vtcm_epoch != 0u &&
+                slot->cached_vtcm_epoch == d->ml_vtcm_epoch) {
+                npud_ane_register_fast_eval_locked(d, slot, job->client_id);
+            }
         }
         uint64_t t_rpc = prof ? npud_now_us() : 0ull;
 
@@ -4100,6 +4191,8 @@ static void *npud_ane_broker_thread(void *arg) {
 
     const char *prof_env = getenv("ERHAI_NPUD_PROFILE");
     int do_prof = (prof_env && prof_env[0] == '1');
+    const char *no_fast_env = getenv("ERHAI_NPUD_NO_FAST_EVAL");
+    d->fast_eval_disabled = (no_fast_env && no_fast_env[0] == '1') ? 1 : 0;
     npud_virt_eval_prof_t prof;
     memset(&prof, 0, sizeof(prof));
     uint64_t prev_comp_done_us = 0ull;

@@ -30,9 +30,14 @@ enum class Status : int32_t {
 template <uint32_t kMaxClients = 16u,
           uint32_t kMaxModels = 64u,
           uint32_t kMaxModelsPerClient = 16u,
-          uint32_t kMaxJobs = 32u>
+          uint32_t kMaxJobs = 32u,
+          uint32_t kMaxFastEvals = 16u>
 class VirtualAneState {
 public:
+    struct FastEvalEntry {
+        bool                  active = false;
+        ErhaiAneFastEvalRegIn cfg{};
+    };
     struct Client {
         bool     active = false;
         uint32_t id = 0;
@@ -98,6 +103,7 @@ public:
         for (uint32_t i = 0; i < kMaxClients; ++i) clients_[i] = Client{};
         for (uint32_t i = 0; i < kMaxModels; ++i) models_[i] = Model{};
         for (uint32_t i = 0; i < kMaxJobs; ++i) clearJob(jobs_[i]);
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) fastEvals_[i] = FastEvalEntry{};
         brokerActive_ = false;
         brokerId_ = 0;
         nextClientId_ = 1u;
@@ -142,11 +148,12 @@ public:
         return Status::Ok;
     }
 
-    /* Fails all queued/inflight app jobs so no caller hangs when broker dies. */
+    /* Fails all queued/inflight app jobs and clears all fast-eval entries when broker dies. */
     uint32_t unregisterBroker(uint32_t brokerId) {
         if (!brokerActive_ || brokerId != brokerId_) return 0u;
         brokerActive_ = false;
         brokerId_ = 0u;
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) fastEvals_[i] = FastEvalEntry{};
         uint32_t aborted = 0u;
         for (uint32_t i = 0; i < kMaxJobs; ++i) {
             Job &j = jobs_[i];
@@ -204,6 +211,13 @@ public:
                 } else if (j.state == JobState::Done) {
                     clearJob(j);
                 }
+            }
+        }
+
+        /* Evict any fast-eval entries scoped to this client. */
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (fastEvals_[i].active && fastEvals_[i].cfg.owner_client_id == clientId) {
+                fastEvals_[i] = FastEvalEntry{};
             }
         }
 
@@ -553,6 +567,86 @@ public:
 
     void recordUnsupportedCall() { unsupportedCalls_++; }
 
+    static bool validateFastEvalReg(const ErhaiAneFastEvalRegIn &in) {
+        if (in.program_handle == 0u || in.fastrpc_session_id == 0u || in.dsp_handle == 0u) return false;
+        if (in.arg_count < 2u || in.arg_count > ERHAI_ANE_FAST_EVAL_MAX_ARGS) return false;
+        if (in.in_arg_idx >= in.arg_count || in.out_arg_idx >= in.arg_count) return false;
+        if (in.in_arg_idx == in.out_arg_idx) return false;
+        if (in.in_bytes == 0u || in.out_bytes == 0u) return false;
+        if (in.in_bytes > ERHAI_ANE_MAX_WEIGHTS_BYTES || in.out_bytes > ERHAI_ANE_MAX_WEIGHTS_BYTES) return false;
+        for (uint32_t i = 0; i < in.arg_count; ++i) {
+            if (in.map_ids[i] == 0u || in.lengths[i] == 0u) return false;
+        }
+        if (in.in_bytes > in.lengths[in.in_arg_idx] || in.out_bytes > in.lengths[in.out_arg_idx]) return false;
+        return true;
+    }
+
+    Status registerFastEval(uint32_t brokerId, const ErhaiAneFastEvalRegIn &in) {
+        if (!brokerActive_ || brokerId != brokerId_) return Status::AccessDenied;
+        if (!validateFastEvalReg(in)) return Status::InvalidArg;
+        if (in.owner_client_id != 0u && !findClient(in.owner_client_id)) return Status::ClientDead;
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (fastEvals_[i].active && fastEvals_[i].cfg.program_handle == in.program_handle) {
+                fastEvals_[i].cfg = in;
+                return Status::Ok;
+            }
+        }
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (!fastEvals_[i].active) {
+                fastEvals_[i].active = true;
+                fastEvals_[i].cfg = in;
+                return Status::Ok;
+            }
+        }
+        return Status::QueueFull;
+    }
+
+    Status unregisterFastEval(uint32_t brokerId, uint64_t programHandle) {
+        if (!brokerActive_ || brokerId != brokerId_) return Status::AccessDenied;
+        if (programHandle == 0u) {
+            for (uint32_t i = 0; i < kMaxFastEvals; ++i) fastEvals_[i] = FastEvalEntry{};
+            return Status::Ok;
+        }
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (fastEvals_[i].active && fastEvals_[i].cfg.program_handle == programHandle) {
+                fastEvals_[i] = FastEvalEntry{};
+                return Status::Ok;
+            }
+        }
+        return Status::Ok;
+    }
+
+    bool lookupFastEval(uint32_t clientId, uint64_t programHandle, ErhaiAneFastEvalRegIn *out) const {
+        if (!brokerActive_ || programHandle == 0u || !out || !findClientConst(clientId)) return false;
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (fastEvals_[i].active && fastEvals_[i].cfg.program_handle == programHandle) {
+                const uint32_t owner = fastEvals_[i].cfg.owner_client_id;
+                if (owner != 0u && owner != clientId) return false;
+                *out = fastEvals_[i].cfg;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void invalidateFastEval(uint64_t programHandle) {
+        if (programHandle == 0u) return;
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) {
+            if (fastEvals_[i].active && fastEvals_[i].cfg.program_handle == programHandle) {
+                fastEvals_[i] = FastEvalEntry{};
+                return;
+            }
+        }
+    }
+
+    void recordFastEvalComplete() { completedJobs_++; }
+
+    uint32_t activeFastEvalCount() const {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < kMaxFastEvals; ++i) if (fastEvals_[i].active) n++;
+        return n;
+    }
+
     void fillInfo(ErhaiAneDeviceInfoOut *out, uint32_t cdspOnline, uint64_t cdspGen) const {
         if (!out) return;
         memset(out, 0, sizeof(*out));
@@ -595,6 +689,14 @@ public:
 
 private:
     Client *findClient(uint32_t clientId) {
+        if (clientId == 0u) return nullptr;
+        for (uint32_t i = 0; i < kMaxClients; ++i) {
+            if (clients_[i].active && clients_[i].id == clientId) return &clients_[i];
+        }
+        return nullptr;
+    }
+
+    const Client *findClientConst(uint32_t clientId) const {
         if (clientId == 0u) return nullptr;
         for (uint32_t i = 0; i < kMaxClients; ++i) {
             if (clients_[i].active && clients_[i].id == clientId) return &clients_[i];
@@ -661,10 +763,11 @@ private:
         return n;
     }
 
-    Client   clients_[kMaxClients]{};
-    Model    models_[kMaxModels]{};
-    Job      jobs_[kMaxJobs]{};
-    bool     brokerActive_ = false;
+    Client        clients_[kMaxClients]{};
+    Model         models_[kMaxModels]{};
+    Job           jobs_[kMaxJobs]{};
+    FastEvalEntry fastEvals_[kMaxFastEvals]{};
+    bool          brokerActive_ = false;
     uint32_t brokerId_ = 0u;
     uint32_t nextClientId_ = 1u;
     uint32_t nextModelHandle_ = 1u;
