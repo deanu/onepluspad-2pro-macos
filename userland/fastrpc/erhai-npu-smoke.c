@@ -135,7 +135,7 @@ static int mock_transport_call(void *ctx, uint32_t selector,
             return EINVAL;
         }
         const struct Sm8750FastRpcMemMapIn *in = (const struct Sm8750FastRpcMemMapIn *)in_buf;
-        if (!in->userVa || !in->length || in->length > (128ull << 20)) return EINVAL;
+        if (!in->userVa || !in->length || in->length > (512ull << 20)) return EINVAL;
         mock_map_t *slot = NULL;
         for (uint32_t i = 0; i < MOCK_MAX_MAPS; ++i) {
             if (!m->maps[i].used) {
@@ -145,8 +145,8 @@ static int mock_transport_call(void *ctx, uint32_t selector,
         }
         if (!slot) return ENOMEM;
         uint32_t aligned = (uint32_t)((in->length + 4095ull) & ~4095ull);
-        if (m->next_iova + aligned < m->next_iova || m->next_iova + aligned > 0x70000000u) {
-            m->next_iova = 0x20000000u;
+        if ((uint64_t)m->next_iova + (uint64_t)aligned > 0xFFE00000ull) {
+            m->next_iova = 0x00200000u;
         }
         slot->used = 1;
         slot->map_id = ++m->next_map_id;
@@ -431,6 +431,107 @@ static int run_large_map_test(cdsprpc_session_t *sess, uint32_t size_mb)
     }
     printf("PASS: LARGE_MEM_MAP %u MiB x2 (0 leaks, iova1=0x%08x [%" PRIu64 " us] -> iova2=0x%08x [%" PRIu64 " us])\n",
            size_mb, m1.iova32, dt1, m2.iova32, dt2);
+    return 0;
+}
+
+static int run_iova_window_stress(cdsprpc_session_t *sess, uint32_t target_mb)
+{
+    /* Keep physical memory footprint bounded (2 x 256 MiB = 512 MiB) while mapping,
+     * holding 2 concurrent chunks, and rotating IOVAs across >= target_mb (e.g. 4096+ MiB)
+     * to validate the 4 GiB lazy Stage-1 SMMU window, L1/L2/L3 boundary crossings,
+     * wrap-around TLB sync, and 0-leak teardown. */
+    uint32_t chunk_mb = (target_mb >= 512u) ? 256u : ((target_mb >= 128u) ? 64u : 32u);
+    size_t chunk_bytes = (size_t)chunk_mb * 1024u * 1024u;
+    uint32_t rounds = (target_mb + chunk_mb - 1u) / chunk_mb;
+    if (rounds < 2u) rounds = 2u;
+
+    void *raw[2] = { NULL, NULL };
+    for (int k = 0; k < 2; ++k) {
+        if (posix_memalign(&raw[k], 4096u, chunk_bytes) != 0 || !raw[k]) {
+            fprintf(stderr, "FAIL: iova-stress alloc chunk %d (%u MiB) failed\n", k, chunk_mb);
+            free(raw[0]); free(raw[1]);
+            return 1;
+        }
+        uint8_t *p = (uint8_t *)raw[k];
+        for (size_t off = 0; off < chunk_bytes; off += 4096u) {
+            p[off] = (uint8_t)(((off >> 12) + (size_t)k) & 0xffu);
+        }
+    }
+
+    struct Sm8750FastRpcMemMapOut live[2];
+    memset(live, 0, sizeof(live));
+    uint32_t min_iova = 0xFFFFFFFFu, max_iova_end = 0u, prev_iova = 0u, wraps = 0u;
+    uint64_t total_mapped_mb = 0u, map_us_sum = 0u, unmap_us_sum = 0u;
+    int failed = 0;
+
+    for (uint32_t r = 0; r < rounds; ++r) {
+        uint32_t slot = r & 1u;
+        if (live[slot].mapId) {
+            uint64_t tu0 = now_us();
+            int urc = cdsprpc_mem_unmap(sess, live[slot].mapId);
+            unmap_us_sum += now_us() - tu0;
+            if (urc != 0) {
+                fprintf(stderr, "FAIL: iova-stress unmap round %u rc=%d\n", r, urc);
+                failed = 1;
+                break;
+            }
+            memset(&live[slot], 0, sizeof(live[slot]));
+        }
+        uint64_t tm0 = now_us();
+        int mrc = cdsprpc_mem_map(sess, (uint64_t)(uintptr_t)raw[slot], chunk_bytes,
+                                  SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE, &live[slot]);
+        map_us_sum += now_us() - tm0;
+        if (mrc != 0 || !live[slot].mapId || live[slot].alignedBytes < chunk_bytes) {
+            fprintf(stderr, "FAIL: iova-stress map round %u (%u MiB) rc=%d\n", r, chunk_mb, mrc);
+            failed = 1;
+            break;
+        }
+        uint32_t cur = live[slot].iova32;
+        if (r > 0u) {
+            if (cur == prev_iova) {
+                fprintf(stderr, "FAIL: iova-stress reused iova 0x%08x on round %u\n", cur, r);
+                failed = 1;
+                break;
+            }
+            if (cur < prev_iova) ++wraps;
+        }
+        if (cur < min_iova) min_iova = cur;
+        uint32_t end_iova = (uint32_t)((uint64_t)cur + live[slot].alignedBytes);
+        if (end_iova > max_iova_end) max_iova_end = end_iova;
+        prev_iova = cur;
+        total_mapped_mb += chunk_mb;
+    }
+
+    for (int k = 0; k < 2; ++k) {
+        if (live[k].mapId) {
+            uint64_t tu0 = now_us();
+            int urc = cdsprpc_mem_unmap(sess, live[k].mapId);
+            unmap_us_sum += now_us() - tu0;
+            if (urc != 0) {
+                fprintf(stderr, "FAIL: iova-stress final unmap slot %d rc=%d\n", k, urc);
+                failed = 1;
+            }
+        }
+        free(raw[k]);
+    }
+    if (failed) return 1;
+
+    struct Sm8750FastRpcDspInfo info;
+    memset(&info, 0, sizeof(info));
+    if (cdsprpc_get_dsp_info(sess, &info) != 0) {
+        fprintf(stderr, "FAIL: iova-stress get_dsp_info after cleanup\n");
+        return 1;
+    }
+    if (info.activeMappings != 0u || info.mappedBytes != 0u) {
+        fprintf(stderr, "FAIL: iova-stress leaked mappings active=%u bytes=%" PRIu64 "\n",
+                info.activeMappings, (uint64_t)info.mappedBytes);
+        return 1;
+    }
+    printf("PASS: IOVA_WINDOW_STRESS %" PRIu64 " MiB (%u x %u MiB, span=0x%08x..0x%08x [%.2f GiB], wraps=%u, avg_map=%.2f ms, avg_unmap=%.2f ms, active=%u, leaks=0)\n",
+           total_mapped_mb, rounds, chunk_mb, min_iova, max_iova_end,
+           (double)(max_iova_end - min_iova) / (1024.0 * 1024.0 * 1024.0),
+           wraps, (double)map_us_sum / (double)rounds / 1000.0,
+           (double)unmap_us_sum / (double)rounds / 1000.0, info.activeMappings);
     return 0;
 }
 
@@ -792,7 +893,7 @@ static int run_live_calc(cdsprpc_session_t *sess, const char *skel_dir, const ch
 
 static void usage(const char *prog)
 {
-    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--probe-invoke] [--skel-dir DIR] [--skel-uri URI] [--live-calc N] [--map-iters N] [--large-map-mb N] [--calc-iters N]\n", prog);
+    printf("Usage: %s [--mock] [--all | --info | --attach | --unsigned] [--shell PATH] [--probe-invoke] [--skel-dir DIR] [--skel-uri URI] [--live-calc N] [--map-iters N] [--large-map-mb N] [--iova-stress-mb N] [--calc-iters N]\n", prog);
 }
 
 static int parse_u32(const char *s, uint32_t *out)
@@ -810,6 +911,7 @@ int main(int argc, char **argv)
     int use_mock = 0;
     int do_info = 0, do_attach = 0, do_unsigned = 0, do_probe_invoke = 0, do_map = 0, do_calc = 0, do_live_calc = 0;
     uint32_t large_map_mb = 0u;
+    uint32_t iova_stress_mb = 0u;
     const char *shell_path = NULL;
     const char *skel_dir = "/var/tmp/npu-shell";
     const char *skel_uri = "file:///liberhai_calc_skel.so?erhai_calc_skel_handle_invoke&_modver=1.0";
@@ -850,8 +952,13 @@ int main(int argc, char **argv)
             }
             do_map = 1;
         } else if (strcmp(argv[i], "--large-map-mb") == 0 && i + 1 < argc) {
-            if (parse_u32(argv[++i], &large_map_mb) != 0 || large_map_mb == 0u || large_map_mb > 128u) {
-                fprintf(stderr, "Invalid --large-map-mb value (1..128)\n");
+            if (parse_u32(argv[++i], &large_map_mb) != 0 || large_map_mb == 0u || large_map_mb > 512u) {
+                fprintf(stderr, "Invalid --large-map-mb value (1..512)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--iova-stress-mb") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &iova_stress_mb) != 0 || iova_stress_mb < 64u || iova_stress_mb > 16384u) {
+                fprintf(stderr, "Invalid --iova-stress-mb value (64..16384)\n");
                 return 2;
             }
         } else if (strcmp(argv[i], "--calc-iters") == 0 && i + 1 < argc) {
@@ -870,7 +977,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!do_info && !do_attach && !do_unsigned && !do_map && !do_calc && !do_live_calc && !large_map_mb) {
+    if (!do_info && !do_attach && !do_unsigned && !do_map && !do_calc && !do_live_calc && !large_map_mb && !iova_stress_mb) {
         do_info = do_unsigned = do_map = do_calc = 1;
     }
 
@@ -878,7 +985,7 @@ int main(int argc, char **argv)
     mock_cdsp_t mock;
     memset(&mock, 0, sizeof(mock));
     mock.compute_cb = 1u;
-    mock.next_iova = 0x20000000u;
+    mock.next_iova = 0x00200000u;
 
     int rc = 0;
     if (use_mock) {
@@ -911,6 +1018,7 @@ int main(int argc, char **argv)
         failed |= run_live_calc(&sess, skel_dir, skel_uri, live_calc_iters, &listener);
     }
     if (!failed && large_map_mb) failed |= run_large_map_test(&sess, large_map_mb);
+    if (!failed && iova_stress_mb) failed |= run_iova_window_stress(&sess, iova_stress_mb);
     if (!failed && do_map) failed |= run_map_stress(&sess, map_iters);
     if (!failed && do_calc) failed |= run_calc_and_hvx(&sess, calc_iters);
 

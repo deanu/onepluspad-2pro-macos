@@ -63,6 +63,7 @@ enum {
 #define ERHAI_LLM_PHASE_FFN_DOWN    (1u << 2)
 #define ERHAI_LLM_PHASE_DISABLE_HMX (1u << 3) /* Force HVX-only path for A/B testing */
 #define ERHAI_LLM_PHASE_PAGED_KV    (1u << 4) /* KV buffer uses erhai_kv_paged_hdr_t page table */
+#define ERHAI_LLM_PHASE_FORCE_TOK1  (1u << 5) /* Force per-token HVX path (bypass HMX & 4-tok batch) */
 #define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
 
 /* N6-4 LUT Palettization group sizes */

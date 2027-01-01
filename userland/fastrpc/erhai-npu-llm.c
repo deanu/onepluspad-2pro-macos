@@ -581,7 +581,8 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
                                     uint32_t dim, uint32_t hidden,
                                     uint32_t n_layers, uint32_t n_heads, uint32_t n_kv,
                                     uint32_t quant_type, uint32_t n_prefill,
-                                    uint32_t n_decode, int rounds, int disable_hmx) {
+                                    uint32_t n_decode, int rounds, int disable_hmx,
+                                    int force_tok1, uint32_t prefill_threads) {
     uint32_t hd = dim / n_heads;
     uint32_t kv_dim = n_kv * hd;
     uint32_t max_seq = n_prefill + n_decode + 16u;
@@ -629,11 +630,10 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     size_t norms_cnt = (size_t)2u * n_layers * dim + (size_t)2u * max_seq * (hd / 2u);
     size_t kv_cnt = (size_t)n_layers * 2u * max_seq * kv_dim;
 
-    int split_ffn = (ffn_sz > 28u * 1024u * 1024u);
-    /* Keep total mapped buffers comfortably within the 64 MiB CdspStage1 IOVA window:
-     * for 3B Q4_0 (54 MiB/layer), alias wup to wgate (13.5 MiB >> L2 cache, full DDR traffic). */
-    int alias_wup = (split_ffn && (attn_sz + ffn_sz + kv_cnt * sizeof(uint16_t) > 48u * 1024u * 1024u));
-    size_t ffn_up_sz = alias_wup ? sz_wg : (split_ffn ? (sz_wg + sz_wu) : ffn_sz);
+    /* With 4 GiB CdspStage1 IOVA window and 512 MiB single MEM_MAP limit, split only above 256 MiB */
+    int split_ffn = (ffn_sz > 256u * 1024u * 1024u);
+    int alias_wup = 0;
+    size_t ffn_up_sz = split_ffn ? (sz_wg + sz_wu) : ffn_sz;
     dma_buf_t cfg_b, attn_b, ffn_b, ffn_down_b, norms_b, hidden_b, kv_b, st_b;
     memset(&ffn_down_b, 0, sizeof(ffn_down_b));
     if (dma_buf_alloc(r, &cfg_b,    sizeof(erhai_llm_step_cfg_t), SM8750_FASTRPC_MAP_READ) != 0 ||
@@ -651,7 +651,7 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     uint8_t *attn_planar = (uint8_t *)malloc(attn_sz_p);
     uint8_t *ffn_planar  = (uint8_t *)malloc(ffn_sz_p);
     uint32_t seed = 0x20261230u + quant_type + n_layers;
-    float q4_scale = (n_layers >= 24u) ? 0.003f : 0.005f;
+    float q4_scale = (n_layers >= 24u) ? 0.0025f : 0.005f;
     /* Xavier-matched weight scales (~1/sqrt(dim)) keep deep activations O(1) without fp16 KV saturation */
     if (quant_type == ERHAI_QUANT_Q4_0) {
         erhai_llm_fill_q4_0_matrix(attn_planar, dim + 2u * kv_dim + dim, dim, &seed, q4_scale);
@@ -724,8 +724,12 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     cfg->max_seq_len = max_seq;
     cfg->n_layers = n_layers; cfg->layer_start = 0; cfg->layer_count = n_layers;
     cfg->weight_quant = quant_type; cfg->weight_layout = w_layout;
-    cfg->phase_mask = ERHAI_LLM_PHASE_ALL | (disable_hmx ? ERHAI_LLM_PHASE_DISABLE_HMX : 0u);
-    cfg->shared_layer_weights = 1u; cfg->n_threads = 4u; cfg->use_vtcm = 1u;
+    cfg->phase_mask = ERHAI_LLM_PHASE_ALL
+                    | (disable_hmx ? ERHAI_LLM_PHASE_DISABLE_HMX : 0u)
+                    | (force_tok1  ? ERHAI_LLM_PHASE_FORCE_TOK1  : 0u);
+    cfg->shared_layer_weights = 1u;
+    cfg->n_threads = prefill_threads;
+    cfg->use_vtcm = 1u;
     cfg->rms_eps = 1e-5f;
     cfg->off_wq = 0u;
     cfg->off_wk = (uint32_t)sz_wq;
@@ -762,21 +766,39 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     for (uint32_t i = 0; i < dim; ++i) dec_in[i] = erhai_llm_rand_f32(&seed, 0.25f);
     float *x_cpu_dec = (float *)malloc(dim * sizeof(float));
     memcpy(x_cpu_dec, dec_in, dim * sizeof(float));
-    t0 = now_us();
-    for (uint32_t d = 0; d < n_decode; ++d) {
-        cfg_ref.seq_pos = n_prefill + d;
-        cfg_ref.n_tokens = 1u;
-        erhai_llm_ref_transformer_step(&cfg_ref, attn_planar, ffn_planar, norms, x_cpu_dec, kv_cpu);
+    double cpu_dec_p50 = 0.0;
+    if (n_decode > 0u) {
+        t0 = now_us();
+        for (uint32_t d = 0; d < n_decode; ++d) {
+            cfg_ref.seq_pos = n_prefill + d;
+            cfg_ref.n_tokens = 1u;
+            erhai_llm_ref_transformer_step(&cfg_ref, attn_planar, ffn_planar, norms, x_cpu_dec, kv_cpu);
+        }
+        cpu_dec_p50 = (double)(now_us() - t0) / 1000.0 / (double)n_decode;
     }
-    double cpu_dec_p50 = (double)(now_us() - t0) / 1000.0 / (double)n_decode;
 
     /* Re-assert DCVS_v3 Turbo boost right before CDSP timing */
     reassert_turbo_boost(r);
 
     /* ---- Prefill CDSP (steady-state over rounds, 1st run verified against CPU) ---- */
+    dma_buf_t prefill_scratch_b;
+    memset(&prefill_scratch_b, 0, sizeof(prefill_scratch_b));
+    int has_prefill_scratch = 0;
+    if (!disable_hmx && !force_tok1 && n_prefill >= 8u) {
+        uint32_t hmx_b = (n_prefill >= 96u) ? 128u : ((n_prefill >= 48u) ? 64u : 32u);
+        size_t attn_need = (size_t)hmx_b * (2u * dim + 2u * kv_dim) * sizeof(float) + 512u;
+        size_t ffn_need  = (size_t)hmx_b * (2u * hidden) * sizeof(float) + 512u;
+        size_t union_sz  = (attn_need > ffn_need) ? attn_need : ffn_need;
+        size_t act_bytes = (size_t)hmx_b * dim * sizeof(float) + union_sz
+                         + 6u * (size_t)max_seq * sizeof(float) + 8192u;
+        act_bytes = (act_bytes + 16383u) & ~(size_t)16383u;
+        if (dma_buf_alloc(r, &prefill_scratch_b, act_bytes, SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0) return -1;
+        has_prefill_scratch = 1;
+    }
     dma_buf_t ins[5] = { cfg_b, attn_b, ffn_b, norms_b, ffn_down_b };
     uint32_t n_in = split_ffn ? 5u : 4u;
-    dma_buf_t outs[3] = { hidden_b, kv_b, st_b };
+    dma_buf_t outs[4] = { hidden_b, kv_b, st_b, prefill_scratch_b };
+    uint32_t n_out_pre = has_prefill_scratch ? 4u : 3u;
     erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)st_b.buf;
 
     double *pre_wall_ms = (double *)malloc((size_t)rounds * sizeof(double));
@@ -790,10 +812,11 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
         cfg->seq_pos = 0u;
         cfg->n_tokens = n_prefill;
         cfg->decode_steps = 1u;
+        cfg->n_threads = prefill_threads;
         memcpy(hidden_b.buf, prompt_in, (size_t)n_prefill * dim * sizeof(float));
         memset(kv_b.buf, 0, kv_cnt * sizeof(uint16_t));
         t0 = now_us();
-        if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
+        if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, n_out_pre) != 0) return -1;
         pre_wall_ms[rd] = (double)(now_us() - t0) / 1000.0;
         pre_pure_ms[rd] = (double)st->dsp_ticks / 19200.0;
         pre_vtcm = st->vtcm_used_bytes;
@@ -810,12 +833,17 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
     qsort(pre_pure_ms, (size_t)rounds, sizeof(double), cmp_double);
     double pre_wall_p50 = pct_sorted(pre_wall_ms, rounds, 50.0);
     double pre_pure_p50 = pct_sorted(pre_pure_ms, rounds, 50.0);
+    double prefill_flops = (double)n_layers * (double)n_prefill * 2.0 *
+        ((double)dim * dim * 2.0 + (double)kv_dim * dim * 2.0 + (double)hidden * dim * 3.0);
+    double pre_tflops = (pre_pure_p50 > 0.0) ? (prefill_flops / (pre_pure_p50 * 1e9)) : 0.0;
+    const char *mode_tag = force_tok1 ? "TOK1" : (disable_hmx ? "HVX" : "HMX");
 
-    printf("  [PREFILL %u tok, %s, %s] CPU-NEON: TTFT=%.2f ms (%.2f tok/s) | CDSP-4T: TTFT=%.2f ms (%.2f tok/s, pure=%.2f ms / %.2f tok/s) | cos=%.6f rmse=%.2e max_err=%.2e vtcm=%uB\n",
-           n_prefill, use_v128 ? "V128" : "Planar", disable_hmx ? "HVX" : "HMX",
+    printf("  [PREFILL %u tok, %s, %s, %uT] CPU-NEON: TTFT=%.2f ms (%.2f tok/s) | CDSP: TTFT=%.2f ms (%.2f tok/s, pure=%.2f ms / %.2f tok/s, eff=%.2f TFLOPS) | cos=%.6f rmse=%.2e max_err=%.2e vtcm=%uB\n",
+           n_prefill, use_v128 ? "V128" : "Planar", mode_tag, prefill_threads,
            cpu_prefill_ms, (double)n_prefill * 1000.0 / cpu_prefill_ms,
            pre_wall_p50, (double)n_prefill * 1000.0 / pre_wall_p50,
            pre_pure_p50, (pre_pure_p50 > 0.0) ? ((double)n_prefill * 1000.0 / pre_pure_p50) : 0.0,
+           pre_tflops,
            acc_pre.cosine_sim, acc_pre.rmse, acc_pre.max_abs_err, pre_vtcm);
     {
         double pl_div = 19200.0 * (double)n_layers; /* ticks -> ms per layer */
@@ -839,129 +867,135 @@ static int run_transformer_1b_bench(llm_rpc_t *r, const char *label,
         return -1;
     }
 
-    /* ---- Decode A: Single-Step (1 INVOKE per token) ---- */
-    double *dsp_wall_ms = (double *)malloc((size_t)rounds * sizeof(double));
-    double *dsp_pure_ms = (double *)malloc((size_t)rounds * sizeof(double));
-    double *multi_wall_ms = (double *)malloc((size_t)rounds * sizeof(double));
-    double *multi_pure_ms = (double *)malloc((size_t)rounds * sizeof(double));
-    double last_cos = 1.0, last_rmse = 0.0, last_max = 0.0;
-    double multi_cos = 1.0, multi_rmse = 0.0;
-    uint64_t total_wbytes = 0;
-    uint64_t prof_sum[ERHAI_PROF_COUNT];
-    memset(prof_sum, 0, sizeof(prof_sum));
+    if (n_decode > 0u) {
+        /* ---- Decode A: Single-Step (1 INVOKE per token, 4 threads preserved) ---- */
+        cfg->n_threads = 4u;
+        double *dsp_wall_ms = (double *)malloc((size_t)rounds * sizeof(double));
+        double *dsp_pure_ms = (double *)malloc((size_t)rounds * sizeof(double));
+        double *multi_wall_ms = (double *)malloc((size_t)rounds * sizeof(double));
+        double *multi_pure_ms = (double *)malloc((size_t)rounds * sizeof(double));
+        double last_cos = 1.0, last_rmse = 0.0, last_max = 0.0;
+        double multi_cos = 1.0, multi_rmse = 0.0;
+        uint64_t total_wbytes = 0;
+        uint64_t prof_sum[ERHAI_PROF_COUNT];
+        memset(prof_sum, 0, sizeof(prof_sum));
 
-    /* Save post-prefill KV cache snapshot so multi-step Decode starts from identical state */
-    uint16_t *kv_post_pre = (uint16_t *)malloc(kv_cnt * sizeof(uint16_t));
-    memcpy(kv_post_pre, kv_b.buf, kv_cnt * sizeof(uint16_t));
+        /* Save post-prefill KV cache snapshot so multi-step Decode starts from identical state */
+        uint16_t *kv_post_pre = (uint16_t *)malloc(kv_cnt * sizeof(uint16_t));
+        memcpy(kv_post_pre, kv_b.buf, kv_cnt * sizeof(uint16_t));
 
-    hidden_b.len = dim * sizeof(float);
-    for (int rd = 0; rd < rounds; ++rd) {
-        memcpy(hidden_b.buf, dec_in, dim * sizeof(float));
-        memcpy(kv_b.buf, kv_post_pre, kv_cnt * sizeof(uint16_t));
-        uint64_t rd_wall_us = 0;
-        uint64_t rd_ticks = 0;
-        for (uint32_t d = 0; d < n_decode; ++d) {
-            cfg->seq_pos = n_prefill + d;
-            cfg->n_tokens = 1u;
-            cfg->decode_steps = 1u;
-            t0 = now_us();
-            if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
-            rd_wall_us += (now_us() - t0);
-            rd_ticks += st->dsp_ticks;
-            total_wbytes = st->weight_bytes_read;
-            for (uint32_t pi = 0; pi < ERHAI_PROF_COUNT; ++pi) {
-                prof_sum[pi] += st->prof_ticks[pi];
+        hidden_b.len = dim * sizeof(float);
+        for (int rd = 0; rd < rounds; ++rd) {
+            memcpy(hidden_b.buf, dec_in, dim * sizeof(float));
+            memcpy(kv_b.buf, kv_post_pre, kv_cnt * sizeof(uint16_t));
+            uint64_t rd_wall_us = 0;
+            uint64_t rd_ticks = 0;
+            for (uint32_t d = 0; d < n_decode; ++d) {
+                cfg->seq_pos = n_prefill + d;
+                cfg->n_tokens = 1u;
+                cfg->decode_steps = 1u;
+                t0 = now_us();
+                if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
+                rd_wall_us += (now_us() - t0);
+                rd_ticks += st->dsp_ticks;
+                total_wbytes = st->weight_bytes_read;
+                for (uint32_t pi = 0; pi < ERHAI_PROF_COUNT; ++pi) {
+                    prof_sum[pi] += st->prof_ticks[pi];
+                }
             }
-        }
-        dsp_wall_ms[rd] = (double)rd_wall_us / 1000.0 / (double)n_decode;
-        dsp_pure_ms[rd] = (double)rd_ticks / 19200.0 / (double)n_decode;
+            dsp_wall_ms[rd] = (double)rd_wall_us / 1000.0 / (double)n_decode;
+            dsp_pure_ms[rd] = (double)rd_ticks / 19200.0 / (double)n_decode;
 
-        erhai_llm_accuracy_t acc_dec = erhai_llm_compare_f32(x_cpu_dec, (const float *)hidden_b.buf, dim);
-        last_cos = acc_dec.cosine_sim; last_rmse = acc_dec.rmse; last_max = acc_dec.max_abs_err;
-        if (!erhai_acc_ok(acc_dec, 0.999)) {
-            fprintf(stderr, "FAIL: Decode round %d accuracy (nonfinite=%u cos=%.6f rmse=%.2e)!\n",
-                    rd, acc_dec.nonfinite_count, acc_dec.cosine_sim, acc_dec.rmse);
-            return -1;
-        }
-    }
-
-    /* ---- Decode B: Multi-Step Autoregressive (1 INVOKE for n_decode tokens) ---- */
-    for (int rd = 0; rd < rounds; ++rd) {
-        memcpy(hidden_b.buf, dec_in, dim * sizeof(float));
-        memcpy(kv_b.buf, kv_post_pre, kv_cnt * sizeof(uint16_t));
-        cfg->seq_pos = n_prefill;
-        cfg->n_tokens = 1u;
-        cfg->decode_steps = n_decode;
-        t0 = now_us();
-        if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
-        multi_wall_ms[rd] = (double)(now_us() - t0) / 1000.0 / (double)n_decode;
-        multi_pure_ms[rd] = (double)st->dsp_ticks / 19200.0 / (double)n_decode;
-        if (rd == 0) {
-            erhai_llm_accuracy_t acc_m = erhai_llm_compare_f32(x_cpu_dec, (const float *)hidden_b.buf, dim);
-            multi_cos = acc_m.cosine_sim;
-            multi_rmse = acc_m.rmse;
-            if (!erhai_acc_ok(acc_m, 0.999)) {
-                fprintf(stderr, "FAIL: Multi-step Decode accuracy (nonfinite=%u cos=%.6f rmse=%.2e)!\n",
-                        acc_m.nonfinite_count, acc_m.cosine_sim, acc_m.rmse);
+            erhai_llm_accuracy_t acc_dec = erhai_llm_compare_f32(x_cpu_dec, (const float *)hidden_b.buf, dim);
+            last_cos = acc_dec.cosine_sim; last_rmse = acc_dec.rmse; last_max = acc_dec.max_abs_err;
+            if (!erhai_acc_ok(acc_dec, 0.999)) {
+                fprintf(stderr, "FAIL: Decode round %d accuracy (nonfinite=%u cos=%.6f rmse=%.2e)!\n",
+                        rd, acc_dec.nonfinite_count, acc_dec.cosine_sim, acc_dec.rmse);
                 return -1;
             }
         }
-    }
 
-    qsort(dsp_wall_ms, (size_t)rounds, sizeof(double), cmp_double);
-    qsort(dsp_pure_ms, (size_t)rounds, sizeof(double), cmp_double);
-    qsort(multi_wall_ms, (size_t)rounds, sizeof(double), cmp_double);
-    qsort(multi_pure_ms, (size_t)rounds, sizeof(double), cmp_double);
+        /* ---- Decode B: Multi-Step Autoregressive (1 INVOKE for n_decode tokens) ---- */
+        for (int rd = 0; rd < rounds; ++rd) {
+            memcpy(hidden_b.buf, dec_in, dim * sizeof(float));
+            memcpy(kv_b.buf, kv_post_pre, kv_cnt * sizeof(uint16_t));
+            cfg->seq_pos = n_prefill;
+            cfg->n_tokens = 1u;
+            cfg->decode_steps = n_decode;
+            t0 = now_us();
+            if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
+            multi_wall_ms[rd] = (double)(now_us() - t0) / 1000.0 / (double)n_decode;
+            multi_pure_ms[rd] = (double)st->dsp_ticks / 19200.0 / (double)n_decode;
+            if (rd == 0) {
+                erhai_llm_accuracy_t acc_m = erhai_llm_compare_f32(x_cpu_dec, (const float *)hidden_b.buf, dim);
+                multi_cos = acc_m.cosine_sim;
+                multi_rmse = acc_m.rmse;
+                if (!erhai_acc_ok(acc_m, 0.999)) {
+                    fprintf(stderr, "FAIL: Multi-step Decode accuracy (nonfinite=%u cos=%.6f rmse=%.2e)!\n",
+                            acc_m.nonfinite_count, acc_m.cosine_sim, acc_m.rmse);
+                    return -1;
+                }
+            }
+        }
 
-    double wall_p50 = pct_sorted(dsp_wall_ms, rounds, 50.0);
-    double wall_min = dsp_wall_ms[0], wall_p95 = pct_sorted(dsp_wall_ms, rounds, 95.0);
-    double pure_p50 = pct_sorted(dsp_pure_ms, rounds, 50.0);
-    double mwall_p50 = pct_sorted(multi_wall_ms, rounds, 50.0);
-    double mwall_min = multi_wall_ms[0], mwall_p95 = pct_sorted(multi_wall_ms, rounds, 95.0);
-    double mpure_p50 = pct_sorted(multi_pure_ms, rounds, 50.0);
-    double layer_wall_us = wall_p50 * 1000.0 / (double)n_layers;
-    double layer_pure_us = pure_p50 * 1000.0 / (double)n_layers;
-    double eff_bw_gbs = (pure_p50 > 0.0) ? ((double)total_wbytes / (pure_p50 * 1e6)) : 0.0;
-    double meff_bw_gbs = (mpure_p50 > 0.0) ? ((double)total_wbytes / (mpure_p50 * 1e6)) : 0.0;
+        qsort(dsp_wall_ms, (size_t)rounds, sizeof(double), cmp_double);
+        qsort(dsp_pure_ms, (size_t)rounds, sizeof(double), cmp_double);
+        qsort(multi_wall_ms, (size_t)rounds, sizeof(double), cmp_double);
+        qsort(multi_pure_ms, (size_t)rounds, sizeof(double), cmp_double);
 
-    printf("  [DECODE %d rounds x %u tok]\n", rounds, n_decode);
-    printf("    CPU-NEON        : P50=%.2f ms/tok (%.2f tok/s)\n", cpu_dec_p50, 1000.0 / cpu_dec_p50);
-    printf("    CDSP-1step      : Min=%.2f  P50=%.2f  P95=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s)\n",
-           wall_min, wall_p50, wall_p95, 1000.0 / wall_p50,
-           pure_p50, (pure_p50 > 0.0) ? (1000.0 / pure_p50) : 0.0);
-    printf("    CDSP-Multi(%2ust): Min=%.2f  P50=%.2f  P95=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | eff_BW=%.2f GB/s cos=%.6f rmse=%.2e\n",
-           n_decode, mwall_min, mwall_p50, mwall_p95, 1000.0 / mwall_p50,
-           mpure_p50, (mpure_p50 > 0.0) ? (1000.0 / mpure_p50) : 0.0,
-           meff_bw_gbs, multi_cos, multi_rmse);
-    printf("    Per-layer(1step): wall=%.1f us  pureDSP=%.1f us  eff_BW=%.2f GB/s  cos=%.6f rmse=%.2e max_err=%.2e  peak_RSS=%.1f MiB\n",
-           layer_wall_us, layer_pure_us, eff_bw_gbs, last_cos, last_rmse, last_max, peak_rss_mib());
-    double total_layers_run = (double)rounds * (double)n_decode * (double)n_layers;
-    if (total_layers_run > 0.0 && prof_sum[ERHAI_PROF_QKV] > 0u) {
-        double u_rms  = (double)prof_sum[ERHAI_PROF_RMSNORM]  / 19.2 / total_layers_run;
-        double u_qnt  = (double)prof_sum[ERHAI_PROF_QUANT]    / 19.2 / total_layers_run;
-        double u_qkv  = (double)prof_sum[ERHAI_PROF_QKV]      / 19.2 / total_layers_run;
-        double u_rope = (double)prof_sum[ERHAI_PROF_ROPE_KV]  / 19.2 / total_layers_run;
-        double u_attn = (double)prof_sum[ERHAI_PROF_ATTN]     / 19.2 / total_layers_run;
-        double u_opro = (double)prof_sum[ERHAI_PROF_OPROJ]    / 19.2 / total_layers_run;
-        double u_gup  = (double)prof_sum[ERHAI_PROF_GATE_UP]  / 19.2 / total_layers_run;
-        double u_swig = (double)prof_sum[ERHAI_PROF_SWIGLU]   / 19.2 / total_layers_run;
-        double u_down = (double)prof_sum[ERHAI_PROF_DOWN]     / 19.2 / total_layers_run;
-        double u_res  = (double)prof_sum[ERHAI_PROF_RESIDUAL] / 19.2 / total_layers_run;
-        double u_sync = (double)prof_sum[ERHAI_PROF_SYNC]     / 19.2 / total_layers_run;
-        double u_gemv = u_qkv + u_opro + u_gup + u_down;
-        double u_non  = u_rms + u_qnt + u_rope + u_attn + u_swig + u_res;
-        printf("    Prof/layer (us): GEMV=%.1f (QKV=%.1f O=%.1f GateUp=%.1f Down=%.1f) | NonGEMV=%.1f (RMS=%.1f Quant=%.1f RoPE+KV=%.1f Attn=%.1f SwiGLU=%.1f Res=%.1f) | Sync=%.1f\n",
-               u_gemv, u_qkv, u_opro, u_gup, u_down,
-               u_non, u_rms, u_qnt, u_rope, u_attn, u_swig, u_res, u_sync);
+        double wall_p50 = pct_sorted(dsp_wall_ms, rounds, 50.0);
+        double wall_min = dsp_wall_ms[0], wall_p95 = pct_sorted(dsp_wall_ms, rounds, 95.0);
+        double pure_p50 = pct_sorted(dsp_pure_ms, rounds, 50.0);
+        double mwall_p50 = pct_sorted(multi_wall_ms, rounds, 50.0);
+        double mwall_min = multi_wall_ms[0], mwall_p95 = pct_sorted(multi_wall_ms, rounds, 95.0);
+        double mpure_p50 = pct_sorted(multi_pure_ms, rounds, 50.0);
+        double layer_wall_us = wall_p50 * 1000.0 / (double)n_layers;
+        double layer_pure_us = pure_p50 * 1000.0 / (double)n_layers;
+        double eff_bw_gbs = (pure_p50 > 0.0) ? ((double)total_wbytes / (pure_p50 * 1e6)) : 0.0;
+        double meff_bw_gbs = (mpure_p50 > 0.0) ? ((double)total_wbytes / (mpure_p50 * 1e6)) : 0.0;
+
+        printf("  [DECODE %d rounds x %u tok]\n", rounds, n_decode);
+        printf("    CPU-NEON        : P50=%.2f ms/tok (%.2f tok/s)\n", cpu_dec_p50, 1000.0 / cpu_dec_p50);
+        printf("    CDSP-1step      : Min=%.2f  P50=%.2f  P95=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s)\n",
+               wall_min, wall_p50, wall_p95, 1000.0 / wall_p50,
+               pure_p50, (pure_p50 > 0.0) ? (1000.0 / pure_p50) : 0.0);
+        printf("    CDSP-Multi(%2ust): Min=%.2f  P50=%.2f  P95=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | eff_BW=%.2f GB/s cos=%.6f rmse=%.2e\n",
+               n_decode, mwall_min, mwall_p50, mwall_p95, 1000.0 / mwall_p50,
+               mpure_p50, (mpure_p50 > 0.0) ? (1000.0 / mpure_p50) : 0.0,
+               meff_bw_gbs, multi_cos, multi_rmse);
+        printf("    Per-layer(1step): wall=%.1f us  pureDSP=%.1f us  eff_BW=%.2f GB/s  cos=%.6f rmse=%.2e max_err=%.2e  peak_RSS=%.1f MiB\n",
+               layer_wall_us, layer_pure_us, eff_bw_gbs, last_cos, last_rmse, last_max, peak_rss_mib());
+        double total_layers_run = (double)rounds * (double)n_decode * (double)n_layers;
+        if (total_layers_run > 0.0 && prof_sum[ERHAI_PROF_QKV] > 0u) {
+            double u_rms  = (double)prof_sum[ERHAI_PROF_RMSNORM]  / 19.2 / total_layers_run;
+            double u_qnt  = (double)prof_sum[ERHAI_PROF_QUANT]    / 19.2 / total_layers_run;
+            double u_qkv  = (double)prof_sum[ERHAI_PROF_QKV]      / 19.2 / total_layers_run;
+            double u_rope = (double)prof_sum[ERHAI_PROF_ROPE_KV]  / 19.2 / total_layers_run;
+            double u_attn = (double)prof_sum[ERHAI_PROF_ATTN]     / 19.2 / total_layers_run;
+            double u_opro = (double)prof_sum[ERHAI_PROF_OPROJ]    / 19.2 / total_layers_run;
+            double u_gup  = (double)prof_sum[ERHAI_PROF_GATE_UP]  / 19.2 / total_layers_run;
+            double u_swig = (double)prof_sum[ERHAI_PROF_SWIGLU]   / 19.2 / total_layers_run;
+            double u_down = (double)prof_sum[ERHAI_PROF_DOWN]     / 19.2 / total_layers_run;
+            double u_res  = (double)prof_sum[ERHAI_PROF_RESIDUAL] / 19.2 / total_layers_run;
+            double u_sync = (double)prof_sum[ERHAI_PROF_SYNC]     / 19.2 / total_layers_run;
+            double u_gemv = u_qkv + u_opro + u_gup + u_down;
+            double u_non  = u_rms + u_qnt + u_rope + u_attn + u_swig + u_res;
+            printf("    Prof/layer (us): GEMV=%.1f (QKV=%.1f O=%.1f GateUp=%.1f Down=%.1f) | NonGEMV=%.1f (RMS=%.1f Quant=%.1f RoPE+KV=%.1f Attn=%.1f SwiGLU=%.1f Res=%.1f) | Sync=%.1f\n",
+                   u_gemv, u_qkv, u_opro, u_gup, u_down,
+                   u_non, u_rms, u_qnt, u_rope, u_attn, u_swig, u_res, u_sync);
+        }
+
+        free(dsp_wall_ms); free(dsp_pure_ms);
+        free(multi_wall_ms); free(multi_pure_ms);
+        free(kv_post_pre);
     }
 
     free(attn_planar); free(ffn_planar);
     free(pre_wall_ms); free(pre_pure_ms);
-    free(dsp_wall_ms); free(dsp_pure_ms);
-    free(multi_wall_ms); free(multi_pure_ms);
-    free(prompt_in); free(x_cpu); free(x_cpu_dec); free(kv_cpu); free(kv_post_pre); free(dec_in);
+    free(prompt_in); free(x_cpu); free(x_cpu_dec); free(kv_cpu); free(dec_in);
     dma_buf_free(r, &cfg_b); dma_buf_free(r, &attn_b); dma_buf_free(r, &ffn_b);
     if (split_ffn) dma_buf_free(r, &ffn_down_b);
+    if (has_prefill_scratch) dma_buf_free(r, &prefill_scratch_b);
     dma_buf_free(r, &norms_b); dma_buf_free(r, &hidden_b); dma_buf_free(r, &kv_b); dma_buf_free(r, &st_b);
     return 0;
 }
@@ -1002,15 +1036,19 @@ int main(int argc, char **argv) {
     int mock = 0;
     int quick = 0;
     int disable_hmx = 0;
+    int force_tok1 = 0;
     int rounds = 5;
     uint32_t n_prefill = 32u;
     uint32_t n_decode = 8u;
+    uint32_t prefill_threads = 0u;
     int lifecycle_rounds = 1;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--mock") == 0) mock = 1;
         else if (strcmp(argv[i], "--quick") == 0) quick = 1;
         else if (strcmp(argv[i], "--no-hmx") == 0) disable_hmx = 1;
+        else if (strcmp(argv[i], "--tok1") == 0) { force_tok1 = 1; disable_hmx = 1; }
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) prefill_threads = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--shell") == 0 && i + 1 < argc) shell_path = argv[++i];
         else if (strcmp(argv[i], "--gguf") == 0 && i + 1 < argc) gguf_path = argv[++i];
@@ -1021,6 +1059,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--lifecycle") == 0 && i + 1 < argc) lifecycle_rounds = atoi(argv[++i]);
     }
     if (rounds < 1) rounds = 1;
+    if (prefill_threads == 0u) prefill_threads = (disable_hmx || force_tok1) ? 4u : 6u;
+    if (prefill_threads > 6u) prefill_threads = 6u;
     if (quick) {
         if (rounds > 2) rounds = 2;
         n_prefill = 4u;
@@ -1059,7 +1099,8 @@ int main(int argc, char **argv) {
         uint32_t nkv1 = quick ? 2u   : 8u;
         if (!only_model || strcmp(only_model, "1b-q4") == 0) {
             if (run_transformer_1b_bench(&rpc, "2: Llama-3.2-1B Q4_0", dim1, hid1, lay1, nh1, nkv1,
-                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx) != 0) {
+                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
                 llm_rpc_close(&rpc);
                 return 1;
             }
@@ -1069,7 +1110,8 @@ int main(int argc, char **argv) {
         uint32_t hid2 = quick ? 512u : 5120u;
         if (!only_model || strcmp(only_model, "1b-q8") == 0) {
             if (run_transformer_1b_bench(&rpc, "3: Llama-1B Q8_0", dim1, hid2, lay1, nh1, nkv1,
-                                         ERHAI_QUANT_Q8_0, n_prefill, n_decode, rounds, disable_hmx) != 0) {
+                                         ERHAI_QUANT_Q8_0, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
                 llm_rpc_close(&rpc);
                 return 1;
             }
@@ -1078,7 +1120,8 @@ int main(int argc, char **argv) {
         /* Benchmark 3: Llama-3.2-1B Q4_128 super-block (dim=2048, hidden=8192, layers=16) */
         if (!only_model || strcmp(only_model, "1b-q4-128") == 0) {
             if (run_transformer_1b_bench(&rpc, "4: Llama-3.2-1B Q4_128", dim1, hid1, lay1, nh1, nkv1,
-                                         ERHAI_QUANT_Q4_128, n_prefill, n_decode, rounds, disable_hmx) != 0) {
+                                         ERHAI_QUANT_Q4_128, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
                 llm_rpc_close(&rpc);
                 return 1;
             }
@@ -1092,7 +1135,38 @@ int main(int argc, char **argv) {
         uint32_t nkv3 = quick ? 2u   : 8u;
         if (!only_model || strcmp(only_model, "3b-q4") == 0) {
             if (run_transformer_1b_bench(&rpc, "5: Llama-3.2-3B Q4_0", dim3, hid3, lay3, nh3, nkv3,
-                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx) != 0) {
+                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
+                llm_rpc_close(&rpc);
+                return 1;
+            }
+        }
+
+        /* Benchmark 5: Qwen3-4B-class Q4_0 (dim=2560, hidden=9728, layers=36, heads=32/8) */
+        if (only_model && strcmp(only_model, "4b-q4") == 0) {
+            uint32_t dim4 = quick ? 256u : 2560u;
+            uint32_t hid4 = quick ? 512u : 9728u;
+            uint32_t lay4 = quick ? 4u   : 36u;
+            uint32_t nh4  = quick ? 8u   : 32u;
+            uint32_t nkv4 = quick ? 2u   : 8u;
+            if (run_transformer_1b_bench(&rpc, "6: Qwen3-4B Q4_0", dim4, hid4, lay4, nh4, nkv4,
+                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
+                llm_rpc_close(&rpc);
+                return 1;
+            }
+        }
+
+        /* Benchmark 6: Llama-3-8B Q4_0 (dim=4096, hidden=14336, layers=32, heads=32/8, 121.5 MiB/layer) */
+        if (only_model && strcmp(only_model, "8b-q4") == 0) {
+            uint32_t dim8 = quick ? 256u : 4096u;
+            uint32_t hid8 = quick ? 512u : 14336u;
+            uint32_t lay8 = quick ? 4u   : 32u;
+            uint32_t nh8  = quick ? 8u   : 32u;
+            uint32_t nkv8 = quick ? 2u   : 8u;
+            if (run_transformer_1b_bench(&rpc, "7: Llama-3-8B Q4_0", dim8, hid8, lay8, nh8, nkv8,
+                                         ERHAI_QUANT_Q4_0, n_prefill, n_decode, rounds, disable_hmx,
+                                         force_tok1, prefill_threads) != 0) {
                 llm_rpc_close(&rpc);
                 return 1;
             }

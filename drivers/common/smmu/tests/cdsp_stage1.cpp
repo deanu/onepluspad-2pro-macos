@@ -199,4 +199,163 @@ int main() {
     assert(cdsp::s2crRestorable(0x00010000u, 83u));
     assert(cdsp::s2crRestorable(0x00020000u, 83u));
     assert(cdsp::s2crRestorable(77u, 83u));
+
+    // 4B-8B LLM Stage-1 Lazy Page-Table Geometry: ~4 GiB window [0x00200000, 0xFFE00000)
+    // (4092 MiB spanning all 4 L1 entries) with on-demand L2/L3 allocation, immediate L3
+    // reclamation on unmap, 512 MiB single-chunk mappings, cursor wrap-around, and 0 leaks.
+    {
+        constexpr uint64_t kLazyBase = 0x00200000ull;
+        constexpr uint64_t kLazyBytes = 0xFFC00000ull; // 4092 MiB
+        constexpr uint64_t kL1Pa = 0x8d0000000ull;
+        alignas(4096) static uint64_t lazyL1[512];
+
+        struct LazyBackend {
+            uint64_t nextPa = 0x8d0010000ull;
+            uint64_t totalPins = 0;
+            uint64_t fullWindowSyncs = 0;
+            uint64_t cleanCalls = 0;
+            unsigned liveTablePages = 0;
+            unsigned failAfterAllocs = 0; // 0 = unlimited
+            unsigned allocCount = 0;
+            struct PageRec { uint64_t *va; uint64_t pa; };
+            std::set<uint64_t> tablePas;
+            PageRec recs[4096]{};
+            unsigned nRecs = 0;
+
+            bool verify(unsigned cb, const cdsp::Stream *s, uint64_t base, unsigned n) {
+                return cb == 3 && s == cdsp::streams && base == kL1Pa && n == 1u;
+            }
+            bool allocTablePage(uint64_t *&vaOut, uint64_t &paOut) {
+                if (failAfterAllocs && allocCount >= failAfterAllocs) return false;
+                auto *mem = new uint64_t[512]();
+                uint64_t pa = nextPa;
+                nextPa += 4096ull;
+                vaOut = mem;
+                paOut = pa;
+                tablePas.insert(pa);
+                recs[nRecs++] = {mem, pa};
+                ++liveTablePages;
+                ++allocCount;
+                return true;
+            }
+            void freeTablePage(uint64_t *va, uint64_t pa) {
+                assert(va != nullptr);
+                assert(tablePas.erase(pa) == 1u);
+                bool found = false;
+                for (unsigned i = 0; i < nRecs; ++i) {
+                    if (recs[i].va == va && recs[i].pa == pa) {
+                        recs[i] = recs[--nRecs];
+                        found = true;
+                        break;
+                    }
+                }
+                assert(found);
+                delete[] va;
+                assert(liveTablePages > 0);
+                --liveTablePages;
+            }
+            void cleanTableRange(const void *ptr, size_t bytes) {
+                assert(ptr != nullptr && bytes > 0);
+                ++cleanCalls;
+            }
+            bool pin(uint64_t p) {
+                if (p < 0x80000000ull || p >= (1ull << 36) || p == kL1Pa || tablePas.count(p)) return false;
+                ++totalPins;
+                return true;
+            }
+            void unpin(uint64_t) { assert(totalPins > 0); --totalPins; }
+            bool sync(unsigned cb, uint64_t start, uint64_t len) {
+                if (cb != 3 || start < kLazyBase || !len || start + len > (1ull << 32)) return false;
+                if (start == kLazyBase && len == kLazyBytes) ++fullWindowSyncs;
+                return true;
+            }
+            bool detached(unsigned cb) { return cb == 3; }
+
+            uint64_t *vaForPa(uint64_t pa) const {
+                if (pa == kL1Pa) return lazyL1;
+                for (unsigned i = 0; i < nRecs; ++i) {
+                    if (recs[i].pa == pa) return recs[i].va;
+                }
+                return nullptr;
+            }
+        } lazyIo;
+
+        auto walkLazy = [&](uint32_t iova) -> uint64_t {
+            const uint64_t *t = lazyL1;
+            for (auto shift : {30, 21, 12}) {
+                uint64_t e = t[(iova >> shift) & 511u];
+                if ((e & 3u) != 3u) return 0;
+                uint64_t pa = e & sm8750wifi::iova::kOutMask;
+                if (shift == 12) return pa + (iova & 4095u);
+                t = lazyIo.vaForPa(pa);
+                assert(t != nullptr);
+            }
+            return 0;
+        };
+
+        auto *lazy = new cdsp::Stage1<LazyBackend, 128>(lazyIo);
+        assert(lazy->prepareLazy(3, 0x5111, kLazyBase, kLazyBytes, lazyL1, kL1Pa));
+        // Zero resident L2/L3 waste at idle/prepare time!
+        assert(lazy->activeL2Pages() == 0u && lazy->activeL3Pages() == 0u && lazyIo.liveTablePages == 0u);
+        assert(lazyIo.fullWindowSyncs == 1u);
+
+        // Small 4 KiB mapping allocates only 1 L2 + 1 L3 = 2 pages (8 KiB); unmap reclaims L3.
+        const uint64_t tinyPa = 0x8e0000000ull;
+        cdsp::Stage1<LazyBackend, 128>::Mapping mTiny{};
+        assert(lazy->map(&tinyPa, 1u, mTiny) && mTiny.iova == kLazyBase);
+        assert(lazy->activeL2Pages() == 1u && lazy->activeL3Pages() == 1u && lazyIo.liveTablePages == 2u);
+        assert(walkLazy(mTiny.iova + 0x123u) == tinyPa + 0x123u);
+        assert(lazy->unmap(mTiny) && !walkLazy(mTiny.iova));
+        assert(lazy->activeL3Pages() == 0u && lazyIo.liveTablePages == 1u && lazyIo.totalPins == 0u);
+
+        // 7 x 512 MiB = 3.5 GiB simultaneous live mappings crossing all 4 L1 boundaries!
+        constexpr unsigned k512MPages = (512u << 20) / 4096u;
+        auto *chunkPages = new uint64_t[k512MPages];
+        for (unsigned i = 0; i < k512MPages; ++i) {
+            chunkPages[i] = 0x8f0000000ull + uint64_t(i) * 4096ull;
+        }
+        cdsp::Stage1<LazyBackend, 128>::Mapping big[7]{};
+        for (unsigned k = 0; k < 7u; ++k) {
+            assert(lazy->map(chunkPages, k512MPages, big[k]));
+            assert(big[k].bytes == (512ull << 20));
+            assert(walkLazy(big[k].iova) == chunkPages[0]);
+            assert(walkLazy(big[k].iova + (256u << 20)) == chunkPages[k512MPages / 2u]);
+            assert(walkLazy(big[k].iova + (512u << 20) - 4096u) == chunkPages[k512MPages - 1u]);
+        }
+        // Must have touched all 4 L1 entries (0..3) and >= 7*256 L3 pages.
+        assert(lazy->activeL2Pages() == 4u);
+        assert(lazy->activeL3Pages() >= 7u * 256u);
+        assert(lazyIo.totalPins == 7ull * k512MPages);
+
+        // Unmap all 7 chunks -> all L3 pages reclaimed immediately, 0 pins left!
+        for (unsigned k = 0; k < 7u; ++k) {
+            assert(lazy->unmap(big[k]) && !walkLazy(big[k].iova));
+        }
+        assert(lazy->activeL3Pages() == 0u && lazyIo.totalPins == 0u);
+        assert(lazyIo.liveTablePages == 4u); // only 4 L2 pages remain until detach
+
+        // Next 512 MiB mapping must wrap around to kLazyBase with full-window TLB sync!
+        const uint64_t syncsBeforeWrap = lazyIo.fullWindowSyncs;
+        cdsp::Stage1<LazyBackend, 128>::Mapping mWrap{};
+        assert(lazy->map(chunkPages, k512MPages, mWrap));
+        assert(lazyIo.fullWindowSyncs > syncsBeforeWrap);
+        assert(mWrap.iova == kLazyBase);
+        assert(walkLazy(mWrap.iova) == chunkPages[0]);
+        assert(lazy->unmap(mWrap) && lazy->activeL3Pages() == 0u && lazyIo.totalPins == 0u);
+
+        // Allocation failure mid-map must roll back pins and reclaim empty L3 pages cleanly.
+        lazyIo.failAfterAllocs = lazyIo.allocCount + 2u;
+        cdsp::Stage1<LazyBackend, 128>::Mapping mFail{};
+        assert(!lazy->map(chunkPages, k512MPages, mFail));
+        assert(lazyIo.totalPins == 0u && lazy->activeL3Pages() == 0u);
+        lazyIo.failAfterAllocs = 0u;
+
+        // Full detach must release every L2/L3 page (0 leaks).
+        assert(lazy->detach());
+        assert(lazy->activeL2Pages() == 0u && lazy->activeL3Pages() == 0u);
+        assert(lazyIo.liveTablePages == 0u && lazyIo.tablePas.empty() && lazyIo.totalPins == 0u);
+
+        delete[] chunkPages;
+        delete lazy;
+    }
 }

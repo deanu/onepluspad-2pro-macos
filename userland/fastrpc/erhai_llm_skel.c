@@ -34,8 +34,8 @@ void *memcpy(void *dst, const void *src, size_t n) {
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-static inline void *erhai_memset(void *dst, int c, size_t n) { return memset(dst, c, n); }
-static inline void *erhai_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
+static inline __attribute__((unused)) void *erhai_memset(void *dst, int c, size_t n) { return memset(dst, c, n); }
+static inline __attribute__((unused)) void *erhai_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
 #else
 #include <string.h>
 static inline void erhai_l2fetch_1d(const void *addr, uint32_t bytes) {
@@ -224,11 +224,16 @@ static inline uint64_t erhai_read_hw_ticks(void) {
     return 0;
 }
 
-static inline uint32_t erhai_div_1to4(uint32_t x, uint32_t n) {
+static inline uint32_t erhai_div_1to6(uint32_t x, uint32_t n) {
     if (n <= 1u) return x;
     if (n == 2u) return x >> 1;
     if (n == 3u) return (uint32_t)(((uint64_t)x * 0xAAAAAAABull) >> 33);
-    return x >> 2;
+    if (n == 4u) return x >> 2;
+    if (n == 5u) return (uint32_t)(((uint64_t)x * 0xCCCCCCCDull) >> 34);
+    return (uint32_t)(((uint64_t)x * 0xAAAAAAABull) >> 34);
+}
+static inline uint32_t erhai_div_1to4(uint32_t x, uint32_t n) {
+    return erhai_div_1to6(x, n);
 }
 
 static inline uint32_t erhai_udiv32(uint32_t num, uint32_t den) {
@@ -293,8 +298,8 @@ static inline float erhai_expf(float x) {
     return p * s.f;
 }
 
-/* ---- Persistent 4-HVX Worker Thread Pool + VTCM Context ---- */
-#define ERHAI_LLM_MAX_THREADS 4u
+/* ---- Persistent 6-HVX Worker Thread Pool + VTCM Context ---- */
+#define ERHAI_LLM_MAX_THREADS 6u
 
 typedef void (*erhai_work_fn_t)(void *ctx, uint32_t tid, uint32_t nthreads);
 
@@ -305,9 +310,11 @@ typedef struct {
     uint32_t              vtcm_bytes;
     void                 *heap_scratch;
     uint32_t              heap_scratch_bytes;
+    void                 *prefill_act_buf;
+    size_t                prefill_act_bytes;
 
     /* Persistent worker pool state */
-    uint32_t              pool_threads;     /* 1..4 */
+    uint32_t              pool_threads;     /* 1..6 */
     uint32_t              pool_hvx_locked;  /* count of workers that proved HVX lock */
     int                   power_ctx_tag;
     /* Hexagon v79 UserDMA (DDR -> VTCM async double-buffering) state */
@@ -905,9 +912,17 @@ static void erhai_llm_ctx_close(erhai_llm_ctx_t *c) {
         free(c->heap_scratch);
         c->heap_scratch = NULL;
     }
+    if (c->prefill_act_buf && free) {
+        free(c->prefill_act_buf);
+        c->prefill_act_buf = NULL;
+        c->prefill_act_bytes = 0u;
+    }
 #else
     free(c->heap_scratch);
     c->heap_scratch = NULL;
+    free(c->prefill_act_buf);
+    c->prefill_act_buf = NULL;
+    c->prefill_act_bytes = 0u;
 #endif
     c->initialized = 0;
 }
@@ -3224,6 +3239,46 @@ static inline uintptr_t align128_hmx(uintptr_t p) {
     return (p + 127u) & ~(uintptr_t)127u;
 }
 
+/* Hexagon v79 VTCM Coherence Guard:
+ * Scalar loads/stores and HVX/HMX vector accesses to VTCM are NOT hardware-coherent.
+ * Stage all scalar Croton tile packing/unpacking and bias setup in 128B-aligned DDR/BSS
+ * buffers, then transfer strictly via 128B HVX vector loads/stores. */
+static uint32_t g_hmx_a_stage[ERHAI_LLM_MAX_THREADS][512] __attribute__((aligned(128)));
+static uint32_t g_hmx_b_stage[ERHAI_LLM_MAX_THREADS][512] __attribute__((aligned(128)));
+static uint32_t g_hmx_c_stage[ERHAI_LLM_MAX_THREADS][512] __attribute__((aligned(128)));
+static uint32_t g_hmx_bias_stage[64]                      __attribute__((aligned(128)));
+
+static inline void erhai_vtcm_store_2048(void *vtcm_dst, const void *ddr_src) {
+#ifdef __hexagon__
+    HVX_Vector *d = (HVX_Vector *)vtcm_dst;
+    const HVX_Vector *s = (const HVX_Vector *)ddr_src;
+    for (uint32_t i = 0u; i < 16u; ++i) d[i] = s[i];
+#else
+    memcpy(vtcm_dst, ddr_src, 2048u);
+#endif
+}
+
+static inline void erhai_vtcm_load_2048(void *ddr_dst, const void *vtcm_src) {
+#ifdef __hexagon__
+    HVX_Vector *d = (HVX_Vector *)ddr_dst;
+    const HVX_Vector *s = (const HVX_Vector *)vtcm_src;
+    for (uint32_t i = 0u; i < 16u; ++i) d[i] = s[i];
+#else
+    memcpy(ddr_dst, vtcm_src, 2048u);
+#endif
+}
+
+static inline void erhai_vtcm_store_256(void *vtcm_dst, const void *ddr_src) {
+#ifdef __hexagon__
+    HVX_Vector *d = (HVX_Vector *)vtcm_dst;
+    const HVX_Vector *s = (const HVX_Vector *)ddr_src;
+    d[0] = s[0];
+    d[1] = s[1];
+#else
+    memcpy(vtcm_dst, ddr_src, 256u);
+#endif
+}
+
 /* Zero-Transpose HMX Prefill Engine: computes C[N_tile, B_tile] = W[N_tile, K] * X^T[K, B_tile] */
 typedef struct {
     float *const *x_rows;
@@ -3236,19 +3291,19 @@ typedef struct {
 static void erhai_hmx_pack_xt_worker(void *vctx, uint32_t tid, uint32_t nth) {
     erhai_hmx_pack_xt_job_t *j = (erhai_hmx_pack_xt_job_t *)vctx;
     uint32_t total_kt = j->n_b * j->k_tiles;
-    uint32_t chunk = erhai_div_1to4(total_kt + nth - 1u, nth);
+    uint32_t chunk = erhai_div_1to6(total_kt + nth - 1u, nth);
     uint32_t idx0 = tid * chunk;
     uint32_t idx1 = idx0 + chunk;
     if (idx0 >= total_kt) return;
     if (idx1 > total_kt) idx1 = total_kt;
 
+    uint32_t *dst32 = g_hmx_b_stage[tid];
     for (uint32_t idx = idx0; idx < idx1; ++idx) {
         uint32_t bi = 0u;
         uint32_t kt = idx;
         while (kt >= j->k_tiles) { kt -= j->k_tiles; bi++; }
         uint32_t k0 = kt << 5;
         uint32_t t_base = bi << 5;
-        uint32_t *dst32 = (uint32_t *)(j->b_croton + (size_t)idx * 2048u);
         uint32_t cols = (j->btok > t_base) ? (j->btok - t_base) : 0u;
         if (cols > 32u) cols = 32u;
         for (uint32_t col = 0u; col < cols; ++col) {
@@ -3264,6 +3319,7 @@ static void erhai_hmx_pack_xt_worker(void *vctx, uint32_t tid, uint32_t nth) {
             uint32_t *d = dst32 + col;
             for (uint32_t p = 0u; p < 16u; ++p) d[p * 32u] = 0u;
         }
+        erhai_vtcm_store_2048(j->b_croton + (size_t)idx * 2048u, dst32);
     }
 }
 
@@ -3368,11 +3424,167 @@ typedef struct {
     uint32_t       udma_slab_bytes;
     uint32_t       n_tile_base;
     uint32_t       active;
-    uint32_t       n_chunks; /* K / 1024 */
-    uint32_t       k_tiles;
+    uint32_t       N;
+    uint32_t       K;
+    uint32_t       n_chunks; /* K / 1024 (V128_4ROW) */
+    uint32_t       k_tiles;  /* K / 32 */
     uint32_t       quant_type;
+    uint32_t       weight_layout;
     uint32_t       use_udma;
 } erhai_hmx_deq_w_job_t;
+
+static void erhai_hmx_dequant_w_planar_tile(
+    const uint8_t *W, uint8_t *a_out, uint32_t *stage32,
+    uint32_t n0, uint32_t N, uint32_t k_tiles, uint32_t quant_type)
+{
+    uint32_t rows = (N > n0) ? (N - n0) : 0u;
+    if (rows > 32u) rows = 32u;
+    if (quant_type == ERHAI_QUANT_Q4_0) {
+        size_t qs_bytes = (size_t)k_tiles * 16u;
+        size_t row_bytes = qs_bytes + (size_t)k_tiles * sizeof(uint16_t);
+        for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                uint32_t r0 = p << 1;
+                uint32_t r1 = r0 + 1u;
+                uint32_t *dst32 = stage32 + (size_t)p * 32u;
+                if (r0 >= rows) {
+                    memset(dst32, 0, 128u);
+                    continue;
+                }
+                const uint8_t *row0 = W + (size_t)(n0 + r0) * row_bytes;
+                const uint8_t *q0 = row0 + (size_t)kt * 16u;
+                const uint8_t *d0p = row0 + qs_bytes + (size_t)kt * 2u;
+                uint16_t d0_u16 = (uint16_t)((uint16_t)d0p[0] | ((uint16_t)d0p[1] << 8));
+                float d0 = erhai_fp16_fast(d0_u16);
+                if (r1 < rows) {
+                    const uint8_t *row1 = W + (size_t)(n0 + r1) * row_bytes;
+                    const uint8_t *q1 = row1 + (size_t)kt * 16u;
+                    const uint8_t *d1p = row1 + qs_bytes + (size_t)kt * 2u;
+                    uint16_t d1_u16 = (uint16_t)((uint16_t)d1p[0] | ((uint16_t)d1p[1] << 8));
+                    float d1 = erhai_fp16_fast(d1_u16);
+                    for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] & 0x0Fu) - 8) * d0);
+                        uint32_t h1 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q1[kk] & 0x0Fu) - 8) * d1);
+                        dst32[kk] = h0 | (h1 << 16);
+                        uint32_t h2 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] >> 4) - 8) * d0);
+                        uint32_t h3 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q1[kk] >> 4) - 8) * d1);
+                        dst32[kk + 16u] = h2 | (h3 << 16);
+                    }
+                } else {
+                    for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] & 0x0Fu) - 8) * d0);
+                        dst32[kk] = h0;
+                        uint32_t h2 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] >> 4) - 8) * d0);
+                        dst32[kk + 16u] = h2;
+                    }
+                }
+            }
+            erhai_vtcm_store_2048(a_out + (size_t)kt * 2048u, stage32);
+        }
+    } else {
+        /* ERHAI_QUANT_Q8_0 planar: per-row contiguous int8 qs[K] + fp16 d[K/32] */
+        size_t qs_bytes = (size_t)k_tiles * 32u;
+        size_t row_bytes = qs_bytes + (size_t)k_tiles * sizeof(uint16_t);
+        for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                uint32_t r0 = p << 1;
+                uint32_t r1 = r0 + 1u;
+                uint32_t *dst32 = stage32 + (size_t)p * 32u;
+                if (r0 >= rows) {
+                    memset(dst32, 0, 128u);
+                    continue;
+                }
+                const uint8_t *row0 = W + (size_t)(n0 + r0) * row_bytes;
+                const int8_t *w0 = (const int8_t *)(row0 + (size_t)kt * 32u);
+                const uint8_t *d0p = row0 + qs_bytes + (size_t)kt * 2u;
+                uint16_t d0_u16 = (uint16_t)((uint16_t)d0p[0] | ((uint16_t)d0p[1] << 8));
+                float d0 = erhai_fp16_fast(d0_u16);
+                if (r1 < rows) {
+                    const uint8_t *row1 = W + (size_t)(n0 + r1) * row_bytes;
+                    const int8_t *w1 = (const int8_t *)(row1 + (size_t)kt * 32u);
+                    const uint8_t *d1p = row1 + qs_bytes + (size_t)kt * 2u;
+                    uint16_t d1_u16 = (uint16_t)((uint16_t)d1p[0] | ((uint16_t)d1p[1] << 8));
+                    float d1 = erhai_fp16_fast(d1_u16);
+                    for (uint32_t kk = 0u; kk < 32u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)w0[kk] * d0);
+                        uint32_t h1 = (uint32_t)erhai_fp32_to_fp16((float)w1[kk] * d1);
+                        dst32[kk] = h0 | (h1 << 16);
+                    }
+                } else {
+                    for (uint32_t kk = 0u; kk < 32u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)w0[kk] * d0);
+                        dst32[kk] = h0;
+                    }
+                }
+            }
+            erhai_vtcm_store_2048(a_out + (size_t)kt * 2048u, stage32);
+        }
+    }
+}
+
+static void erhai_hmx_dequant_w_v128_tail_tile(
+    const uint8_t *w_src, uint8_t *a_out, uint32_t *stage32,
+    uint32_t valid_groups, uint32_t n_chunks, uint32_t k_tiles,
+    size_t chunk_bytes, size_t group_bytes, uint32_t quant_type)
+{
+    uint32_t is_128 = (quant_type == ERHAI_QUANT_Q4_128);
+    size_t q_off = is_128 ? 128u : 256u;
+    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        memset(stage32, 0, 2048u);
+        uint32_t c = kt >> 5;
+        uint32_t rem = kt & 31u;
+        for (uint32_t gi = 0u; gi < valid_groups; ++gi) {
+            const uint8_t *cp = w_src + (size_t)gi * group_bytes + (size_t)c * chunk_bytes;
+            const uint16_t *dp = (const uint16_t *)cp;
+            if (quant_type == ERHAI_QUANT_Q4_0 || quant_type == ERHAI_QUANT_Q4_128) {
+                uint32_t m = rem >> 3;
+                uint32_t sub = rem & 7u;
+                const uint8_t *qp = cp + q_off + (size_t)m * 512u;
+                for (uint32_t pair = 0u; pair < 2u; ++pair) {
+                    uint32_t r0 = pair << 1;
+                    uint32_t r1 = r0 + 1u;
+                    uint32_t p  = (gi << 1) + pair;
+                    float d0 = is_128 ? erhai_fp16_fast(dp[r0 * 8u + (rem >> 2)])
+                                      : erhai_fp16_fast(dp[r0 * 32u + rem]);
+                    float d1 = is_128 ? erhai_fp16_fast(dp[r1 * 8u + (rem >> 2)])
+                                      : erhai_fp16_fast(dp[r1 * 32u + rem]);
+                    const uint8_t *q0 = qp + (size_t)r0 * 128u + ((size_t)sub << 4);
+                    const uint8_t *q1 = qp + (size_t)r1 * 128u + ((size_t)sub << 4);
+                    uint32_t *dst32 = stage32 + (size_t)p * 32u;
+                    for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] & 0x0Fu) - 8) * d0);
+                        uint32_t h1 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q1[kk] & 0x0Fu) - 8) * d1);
+                        dst32[kk] = h0 | (h1 << 16);
+                        uint32_t h2 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q0[kk] >> 4) - 8) * d0);
+                        uint32_t h3 = (uint32_t)erhai_fp32_to_fp16((float)((int32_t)(q1[kk] >> 4) - 8) * d1);
+                        dst32[kk + 16u] = h2 | (h3 << 16);
+                    }
+                }
+            } else if (quant_type == ERHAI_QUANT_Q8_0) {
+                uint32_t m = rem >> 2;
+                uint32_t sub = rem & 3u;
+                const uint8_t *qp = cp + 256u + (size_t)m * 512u;
+                for (uint32_t pair = 0u; pair < 2u; ++pair) {
+                    uint32_t r0 = pair << 1;
+                    uint32_t r1 = r0 + 1u;
+                    uint32_t p  = (gi << 1) + pair;
+                    float d0 = erhai_fp16_fast(dp[r0 * 32u + rem]);
+                    float d1 = erhai_fp16_fast(dp[r1 * 32u + rem]);
+                    const int8_t *w0 = (const int8_t *)(qp + (size_t)r0 * 128u + ((size_t)sub << 5));
+                    const int8_t *w1 = (const int8_t *)(qp + (size_t)r1 * 128u + ((size_t)sub << 5));
+                    uint32_t *dst32 = stage32 + (size_t)p * 32u;
+                    for (uint32_t kk = 0u; kk < 32u; ++kk) {
+                        uint32_t h0 = (uint32_t)erhai_fp32_to_fp16((float)w0[kk] * d0);
+                        uint32_t h1 = (uint32_t)erhai_fp32_to_fp16((float)w1[kk] * d1);
+                        dst32[kk] = h0 | (h1 << 16);
+                    }
+                }
+            }
+        }
+        erhai_vtcm_store_2048(a_out + (size_t)kt * 2048u, stage32);
+    }
+    (void)n_chunks;
+}
 
 #ifdef __hexagon__
 static inline void erhai_hvx_lut_store_croton4(
@@ -3397,11 +3609,23 @@ static __attribute__((noinline)) void erhai_hmx_dequant_w_worker(
     void *vctx, uint32_t tid, uint32_t nth)
 {
     erhai_hmx_deq_w_job_t *j = (erhai_hmx_deq_w_job_t *)vctx;
-    uint32_t chunk = erhai_div_1to4(j->active + nth - 1u, nth);
+    uint32_t chunk = erhai_div_1to6(j->active + nth - 1u, nth);
     uint32_t ti0 = tid * chunk;
     uint32_t ti1 = ti0 + chunk;
     if (ti0 >= j->active) return;
     if (ti1 > j->active) ti1 = j->active;
+
+    size_t a_one_bytes = (size_t)j->k_tiles * 2048u;
+
+    if (j->weight_layout == ERHAI_LAYOUT_PLANAR) {
+        for (uint32_t ti = ti0; ti < ti1; ++ti) {
+            uint32_t n0 = (j->n_tile_base + ti) << 5;
+            uint8_t *a_out = j->a_croton_base + (size_t)ti * a_one_bytes;
+            erhai_hmx_dequant_w_planar_tile(j->W, a_out, g_hmx_a_stage[tid],
+                                            n0, j->N, j->k_tiles, j->quant_type);
+        }
+        return;
+    }
 
     size_t chunk_bytes = (j->quant_type == ERHAI_QUANT_Q4_0)   ? 2304u
                        : (j->quant_type == ERHAI_QUANT_Q4_128) ? 2176u
@@ -3409,36 +3633,54 @@ static __attribute__((noinline)) void erhai_hmx_dequant_w_worker(
                        : (j->quant_type == ERHAI_QUANT_LUT4)   ? 2560u : 4352u;
     size_t group_bytes = (size_t)j->n_chunks * chunk_bytes;
     size_t slab_bytes = 8u * group_bytes;
-    size_t a_one_bytes = (size_t)j->k_tiles * 2048u;
 
 #ifdef __hexagon__
     uint32_t ping_pong = (j->use_udma && j->udma_slab[tid * 2u] && j->udma_slab[tid * 2u + 1u] &&
                           slab_bytes <= j->udma_slab_bytes) ? 1u : 0u;
     uint32_t cur_slot = 0u;
-    if (ping_pong) {
+    uint32_t dma_pending = 0u;
+    if (ping_pong && (((j->n_tile_base + ti0) << 5) + 32u <= j->N)) {
         uint32_t n_tile0 = j->n_tile_base + ti0;
         const uint8_t *w0 = j->W + (size_t)(n_tile0 << 3) * group_bytes;
         erhai_udma_start_1d(erhai_udma_desc_slot(&g_llm_ctx, tid, 0u),
                             w0, j->udma_slab[tid * 2u], (uint32_t)slab_bytes);
+        dma_pending = 1u;
     }
 #endif
 
     for (uint32_t ti = ti0; ti < ti1; ++ti) {
         uint32_t n_tile = j->n_tile_base + ti;
+        uint32_t n0 = n_tile << 5;
         uint32_t g0 = n_tile << 3;
         const uint8_t *w_src = j->W + (size_t)g0 * group_bytes;
         uint8_t *a_out = j->a_croton_base + (size_t)ti * a_one_bytes;
 
+        if (n0 + 32u > j->N) {
 #ifdef __hexagon__
-        if (ping_pong) {
+            if (dma_pending) {
+                erhai_udma_wait();
+                dma_pending = 0u;
+            }
+#endif
+            uint32_t valid_groups = (j->N > n0) ? ((j->N - n0) >> 2) : 0u;
+            erhai_hmx_dequant_w_v128_tail_tile(w_src, a_out, g_hmx_a_stage[tid],
+                                               valid_groups, j->n_chunks, j->k_tiles,
+                                               chunk_bytes, group_bytes, j->quant_type);
+            continue;
+        }
+
+#ifdef __hexagon__
+        if (ping_pong && dma_pending) {
             erhai_udma_wait();
+            dma_pending = 0u;
             w_src = j->udma_slab[tid * 2u + cur_slot];
             uint32_t next_slot = cur_slot ^ 1u;
-            if (ti + 1u < ti1) {
+            if (ti + 1u < ti1 && (((j->n_tile_base + ti + 1u) << 5) + 32u <= j->N)) {
                 uint32_t n_tile_nx = j->n_tile_base + ti + 1u;
                 const uint8_t *w_nx = j->W + (size_t)(n_tile_nx << 3) * group_bytes;
                 erhai_udma_start_1d(erhai_udma_desc_slot(&g_llm_ctx, tid, next_slot),
                                     w_nx, j->udma_slab[tid * 2u + next_slot], (uint32_t)slab_bytes);
+                dma_pending = 1u;
             }
             cur_slot = next_slot;
         }
@@ -3792,32 +4034,53 @@ typedef struct {
     float *const  *y_rows;
     uint32_t       n_tile_base;
     uint32_t       active;
+    uint32_t       N;
     uint32_t       btok;
     uint32_t       n_b;
 } erhai_hmx_unpack_c_job_t;
 
 static void erhai_hmx_unpack_c_worker(void *vctx, uint32_t tid, uint32_t nth) {
     erhai_hmx_unpack_c_job_t *j = (erhai_hmx_unpack_c_job_t *)vctx;
-    uint32_t chunk = erhai_div_1to4(j->active + nth - 1u, nth);
+    uint32_t chunk = erhai_div_1to6(j->active + nth - 1u, nth);
     uint32_t ti0 = tid * chunk;
     uint32_t ti1 = ti0 + chunk;
     if (ti0 >= j->active) return;
     if (ti1 > j->active) ti1 = j->active;
 
+    uint32_t *stage32 = g_hmx_c_stage[tid];
     for (uint32_t ti = ti0; ti < ti1; ++ti) {
         uint32_t n0 = (j->n_tile_base + ti) << 5;
+        uint32_t rows = (j->N > n0) ? (j->N - n0) : 0u;
+        if (rows > 32u) rows = 32u;
         for (uint32_t bi = 0u; bi < j->n_b; ++bi) {
-            const uint32_t *src32 = (const uint32_t *)(j->c_croton + (size_t)(ti * j->n_b + bi) * 2048u);
+            erhai_vtcm_load_2048(stage32, j->c_croton + (size_t)(ti * j->n_b + bi) * 2048u);
+            const uint32_t *src32 = stage32;
             uint32_t t_base = bi << 5;
             uint32_t cols = (j->btok > t_base) ? (j->btok - t_base) : 0u;
             if (cols > 32u) cols = 32u;
-            for (uint32_t col = 0u; col < cols; ++col) {
-                float *yr = j->y_rows[t_base + col] + n0;
-                const uint32_t *s = src32 + col;
-                for (uint32_t p = 0u; p < 16u; ++p) {
-                    uint32_t w = s[p * 32u];
-                    yr[2u * p + 0u] = erhai_fp16_fast((uint16_t)(w & 0xFFFFu));
-                    yr[2u * p + 1u] = erhai_fp16_fast((uint16_t)(w >> 16));
+            if (rows == 32u) {
+                for (uint32_t col = 0u; col < cols; ++col) {
+                    float *yr = j->y_rows[t_base + col] + n0;
+                    const uint32_t *s = src32 + col;
+                    for (uint32_t p = 0u; p < 16u; ++p) {
+                        uint32_t w = s[p * 32u];
+                        yr[2u * p + 0u] = erhai_fp16_fast((uint16_t)(w & 0xFFFFu));
+                        yr[2u * p + 1u] = erhai_fp16_fast((uint16_t)(w >> 16));
+                    }
+                }
+            } else {
+                for (uint32_t col = 0u; col < cols; ++col) {
+                    float *yr = j->y_rows[t_base + col] + n0;
+                    const uint32_t *s = src32 + col;
+                    for (uint32_t p = 0u; p < 16u; ++p) {
+                        uint32_t r0 = 2u * p;
+                        if (r0 >= rows) break;
+                        uint32_t w = s[p * 32u];
+                        yr[r0] = erhai_fp16_fast((uint16_t)(w & 0xFFFFu));
+                        if (r0 + 1u < rows) {
+                            yr[r0 + 1u] = erhai_fp16_fast((uint16_t)(w >> 16));
+                        }
+                    }
                 }
             }
         }
@@ -3831,14 +4094,23 @@ static int erhai_skel_gemm_hmx_q(
     float *const *y_rows,
     uint32_t N, uint32_t K,
     uint32_t quant_type,
+    uint32_t weight_layout,
     uint32_t btok,
     uint32_t nthreads)
 {
-    if (!c->hmx_ready || !c->vtcm_dma_base || btok == 0u || btok > 64u) return -1;
-    if ((N & 31u) != 0u || (K & 1023u) != 0u) return -1;
-    if (quant_type != ERHAI_QUANT_Q4_0 && quant_type != ERHAI_QUANT_Q4_128 &&
-        quant_type != ERHAI_QUANT_Q8_0 && quant_type != ERHAI_QUANT_LUT2 &&
-        quant_type != ERHAI_QUANT_LUT4) return -1;
+    if (!c->hmx_ready || !c->vtcm_dma_base || btok == 0u || btok > 128u) return -1;
+    if (N == 0u || K == 0u) return -1;
+    if (weight_layout == ERHAI_LAYOUT_V128_4ROW) {
+        if ((N & 3u) != 0u || (K & 1023u) != 0u) return -1;
+        if (quant_type != ERHAI_QUANT_Q4_0 && quant_type != ERHAI_QUANT_Q4_128 &&
+            quant_type != ERHAI_QUANT_Q8_0 && quant_type != ERHAI_QUANT_LUT2 &&
+            quant_type != ERHAI_QUANT_LUT4) return -1;
+    } else if (weight_layout == ERHAI_LAYOUT_PLANAR) {
+        if ((K & 31u) != 0u) return -1;
+        if (quant_type != ERHAI_QUANT_Q4_0 && quant_type != ERHAI_QUANT_Q8_0) return -1;
+    } else {
+        return -1;
+    }
 
     uint32_t n_b = (btok + 31u) >> 5;
     uint32_t k_tiles = K >> 5;
@@ -3859,13 +4131,16 @@ static int erhai_skel_gemm_hmx_q(
     uintptr_t cur = base;
     uint8_t *b_croton = (uint8_t *)cur; cur = align2048(cur + b_x_bytes);
     uint32_t *bias256 = (uint32_t *)cur; cur = align2048(cur + 256u);
+    if (cur >= limit) return -2;
 
-    /* Reserve 2-slot Ping-Pong UserDMA slabs for 4 threads if they fit */
+    /* Reserve 2-slot Ping-Pong UserDMA slabs for V128_4ROW when they fit comfortably */
     uint8_t *udma_slab[ERHAI_LLM_MAX_THREADS * 2u];
     uint32_t use_udma = 0u;
     size_t slab_aligned = (slab_bytes + 127u) & ~(size_t)127u;
-    size_t min_tile_need = (size_t)nth * (a_one_bytes + (size_t)n_b * 2048u);
-    if (c->udma_ok && cur + (size_t)(nth * 2u) * slab_aligned + min_tile_need <= limit) {
+    size_t one_tile_bytes = a_one_bytes + (size_t)n_b * 2048u;
+    size_t min_tile_need = (size_t)nth * one_tile_bytes;
+    if (weight_layout == ERHAI_LAYOUT_V128_4ROW && c->udma_ok && slab_bytes > 0u &&
+        cur + (size_t)(nth * 2u) * slab_aligned + min_tile_need <= limit) {
         use_udma = 1u;
         for (uint32_t i = 0u; i < nth * 2u; ++i) {
             udma_slab[i] = (uint8_t *)cur;
@@ -3877,30 +4152,35 @@ static int erhai_skel_gemm_hmx_q(
         for (uint32_t i = 0u; i < ERHAI_LLM_MAX_THREADS * 2u; ++i) udma_slab[i] = NULL;
     }
 
-    /* Fit up to 16 parallel 32-row A_croton tiles per batch to amortize spin-barriers */
-    uint32_t n_tiles = N >> 5;
-    uint32_t n_par = 16u;
+    /* Choose n_par as a multiple of nth (up to 3*nth = 18 for 6 threads) for balanced dispatch
+     * without emitting __hexagon_udivsi3/__hexagon_umodsi3 in freestanding skeleton. */
+    uint32_t n_tiles = (N + 31u) >> 5;
+    size_t avail = (limit > cur) ? (size_t)(limit - cur) : 0u;
+    if (one_tile_bytes == 0u || avail < one_tile_bytes) return -2;
+    uint32_t n_par = 3u * nth;
     if (n_par > n_tiles) n_par = n_tiles;
-    while (n_par > 1u) {
-        size_t need = (size_t)n_par * a_one_bytes + (size_t)n_par * n_b * 2048u;
-        if (cur + need <= limit) break;
-        n_par >>= 1;
+    while (n_par > 1u && (size_t)n_par * one_tile_bytes > avail) {
+        n_par--;
     }
-    size_t need_min = (size_t)n_par * a_one_bytes + (size_t)n_par * n_b * 2048u;
-    if (cur + need_min > limit) return -2;
+    if (n_par > nth) {
+        n_par = erhai_div_1to6(n_par, nth) * nth;
+    }
+    if (n_par < 1u) n_par = 1u;
+    if (cur + (size_t)n_par * one_tile_bytes > limit) return -2;
 
     uint8_t *a_croton_base = (uint8_t *)cur;
     cur = align2048(cur + (size_t)n_par * a_one_bytes);
     uint8_t *c_croton = (uint8_t *)cur;
 
-    /* 1. Pack X^T[K, btok] -> B_croton in parallel across 4 threads */
+    /* 1. Pack X^T[K, btok] -> B_croton in parallel across nth threads (pure HVX VTCM store) */
     erhai_hmx_pack_xt_job_t pjob;
     pjob.x_rows = x_rows; pjob.b_croton = b_croton;
     pjob.btok = btok; pjob.n_b = n_b; pjob.k_tiles = k_tiles;
     erhai_pool_dispatch(c, erhai_hmx_pack_xt_worker, &pjob, nth);
 
-    /* 2. Init 256B bias/scale block (scale = 1.0h, bias = 0.0h) & acquire HMX lock */
-    erhai_hmx_init_bias_block(bias256, ERHAI_HMX_FP16_ONE, ERHAI_HMX_FP16_ZERO);
+    /* 2. Init 256B bias/scale block in DDR & vector-store into VTCM, then acquire HMX lock */
+    erhai_hmx_init_bias_block(g_hmx_bias_stage, ERHAI_HMX_FP16_ONE, ERHAI_HMX_FP16_ZERO);
+    erhai_vtcm_store_256(bias256, g_hmx_bias_stage);
 
 #ifdef __hexagon__
     if (!compute_resource_hmx_lock || !compute_resource_hmx_unlock ||
@@ -3913,7 +4193,7 @@ static int erhai_skel_gemm_hmx_q(
     for (uint32_t nt = 0u; nt < n_tiles; nt += n_par) {
         uint32_t active = (n_tiles - nt > n_par) ? n_par : (n_tiles - nt);
 
-        /* 3. 4-HVX Ping-Pong UserDMA + zero-transpose dequantize W -> A_croton */
+        /* 3. nth-HVX Ping-Pong UserDMA + zero-transpose dequantize W -> A_croton */
         erhai_hmx_deq_w_job_t djob;
         djob.W = W;
         djob.a_croton_base = a_croton_base;
@@ -3921,9 +4201,12 @@ static int erhai_skel_gemm_hmx_q(
         djob.udma_slab_bytes = (uint32_t)slab_bytes;
         djob.n_tile_base = nt;
         djob.active = active;
+        djob.N = N;
+        djob.K = K;
         djob.n_chunks = n_chunks;
         djob.k_tiles = k_tiles;
         djob.quant_type = quant_type;
+        djob.weight_layout = weight_layout;
         djob.use_udma = use_udma;
         erhai_pool_dispatch(c, erhai_hmx_dequant_w_worker, &djob, (active < nth) ? active : nth);
 
@@ -3959,11 +4242,11 @@ static int erhai_skel_gemm_hmx_q(
             }
         }
 
-        /* 5. Unpack C_croton -> y_rows in parallel */
+        /* 5. Unpack C_croton -> y_rows in parallel (pure HVX VTCM load) */
         erhai_hmx_unpack_c_job_t ujob;
         ujob.c_croton = c_croton; ujob.y_rows = y_rows;
         ujob.n_tile_base = nt; ujob.active = active;
-        ujob.btok = btok; ujob.n_b = n_b;
+        ujob.N = N; ujob.btok = btok; ujob.n_b = n_b;
         erhai_pool_dispatch(c, erhai_hmx_unpack_c_worker, &ujob, (active < nth) ? active : nth);
     }
 
@@ -4635,7 +4918,9 @@ static int erhai_skel_transformer_step(
     const float *norms_and_rope,
     float *hidden_states,
     uint16_t *kv_cache,
-    erhai_llm_step_stats_t *stats)
+    erhai_llm_step_stats_t *stats,
+    void *ext_scratch,
+    size_t ext_scratch_bytes)
 {
     uint32_t dim = cfg->dim;
     uint32_t hidden = cfg->hidden_dim;
@@ -4664,30 +4949,37 @@ static int erhai_skel_transformer_step(
                                                           : c->heap_scratch_bytes;
     if (!scratch) return -2;
 
+    int force_tok1 = (cfg->phase_mask & ERHAI_LLM_PHASE_FORCE_TOK1) ? 1 : 0;
     int use_hmx_prefill = 0;
     uint32_t hmx_batch = 0u;
-    if (cfg->n_tokens >= 8u &&
+    int hmx_layout_ok = 0;
+    if (cfg->weight_layout == ERHAI_LAYOUT_V128_4ROW) {
+        hmx_layout_ok = (erhai_llm_can_v128_4row(dim, dim) &&
+                         erhai_llm_can_v128_4row(kv_dim, dim) &&
+                         erhai_llm_can_v128_4row(hidden, dim) &&
+                         erhai_llm_can_v128_4row(dim, hidden));
+    } else if (cfg->weight_layout == ERHAI_LAYOUT_PLANAR &&
+               (cfg->weight_quant == ERHAI_QUANT_Q4_0 || cfg->weight_quant == ERHAI_QUANT_Q8_0)) {
+        hmx_layout_ok = ((dim & 31u) == 0u && (kv_dim & 31u) == 0u && (hidden & 31u) == 0u);
+    }
+
+    if (!force_tok1 &&
+        cfg->n_tokens >= 8u &&
         c->hmx_ready &&
         !(cfg->phase_mask & ERHAI_LLM_PHASE_DISABLE_HMX) &&
-        cfg->weight_layout == ERHAI_LAYOUT_V128_4ROW &&
-        (dim & 31u) == 0u && (kv_dim & 31u) == 0u && (hidden & 31u) == 0u &&
-        erhai_llm_can_v128_4row(dim, dim) &&
-        erhai_llm_can_v128_4row(kv_dim, dim) &&
-        erhai_llm_can_v128_4row(hidden, dim) &&
-        erhai_llm_can_v128_4row(dim, hidden)) {
-        /* Try 64-token HMX batch first (2x32 weight reuse) when n_tokens >= 64, else 32-token */
-        uint32_t try_b[2] = { (cfg->n_tokens >= 64u) ? 64u : 32u, 32u };
-        uint32_t n_try = (try_b[0] == try_b[1]) ? 1u : 2u;
+        hmx_layout_ok) {
+        /* Try 128 -> 64 -> 32 HMX batch sizes (FP32 activations live in DDR, full 8 MiB VTCM for HMX) */
+        uint32_t try_b[3];
+        uint32_t n_try = 0u;
+        if (cfg->n_tokens >= 96u) try_b[n_try++] = 128u;
+        if (cfg->n_tokens >= 48u) try_b[n_try++] = 64u;
+        try_b[n_try++] = 32u;
         for (uint32_t ti = 0u; ti < n_try; ++ti) {
             uint32_t B = try_b[ti];
             uint32_t n_b = (B + 31u) >> 5;
-            size_t attn_need = (size_t)B * (2u * dim + 2u * kv_dim) * sizeof(float);
-            size_t ffn_need  = (size_t)B * (2u * hidden) * sizeof(float);
-            size_t union_sz  = (attn_need > ffn_need) ? attn_need : ffn_need;
-            size_t act_need  = (size_t)B * dim * sizeof(float) + union_sz
-                             + (size_t)ERHAI_LLM_MAX_THREADS * max_seq * sizeof(float) + 4096u;
-            size_t hmx_min   = (size_t)(n_b + 1u) * (size_t)(max_k >> 5) * 2048u + 32768u;
-            if (act_need + hmx_min <= scratch_cap) {
+            size_t hmx_min = (size_t)(n_b + 1u) * (size_t)(max_k >> 5) * 2048u
+                           + (size_t)n_b * 2048u + 16384u;
+            if (hmx_min <= scratch_cap) {
                 use_hmx_prefill = 1;
                 hmx_batch = B;
                 break;
@@ -4695,7 +4987,8 @@ static int erhai_skel_transformer_step(
         }
     }
 
-    int use_batched4 = (!use_hmx_prefill &&
+    int use_batched4 = (!force_tok1 &&
+                        !use_hmx_prefill &&
                         cfg->n_tokens > 1u &&
                         cfg->weight_quant != ERHAI_QUANT_LUT2 &&
                         cfg->weight_quant != ERHAI_QUANT_LUT4 &&
@@ -4707,14 +5000,14 @@ static int erhai_skel_transformer_step(
 
     uintptr_t base = (uintptr_t)scratch;
     uintptr_t cur = align128(base);
-    float   *x_norm_h[64];
-    float   *q_h[64];
-    float   *k_h[64];
-    float   *v_h[64];
-    float   *att_out_h[64];
-    float   *gate_h[64];
-    float   *up_h[64];
-    float   *ffn_out_h[64];
+    float   *x_norm_h[128];
+    float   *q_h[128];
+    float   *k_h[128];
+    float   *v_h[128];
+    float   *att_out_h[128];
+    float   *gate_h[128];
+    float   *up_h[128];
+    float   *ffn_out_h[128];
     float   *x_norm_b[4];
     float   *q_b[4];
     float   *k_b[4];
@@ -4732,7 +5025,41 @@ static int erhai_skel_transformer_step(
     uint32_t used_bytes = 0;
 
     if (use_hmx_prefill) {
-        uintptr_t hcur = cur;
+        /* Keep all FP32 prefill activation buffers in L2-coherent DDR (host-mapped
+         * ext_scratch when supplied, or UserPD heap fallback) so:
+         * 1. Zero scalar/HVX VTCM coherence hazards;
+         * 2. Full 8 MiB VTCM is dedicated to HMX Croton tiles + UserDMA ping-pong slabs;
+         * 3. 4B/8B models (dim=4096, hidden=14336) fit cleanly at P=32/64/128 without
+         *    exhausting the small contiguous UserPD init_mem heap. */
+        size_t attn_need = (size_t)hmx_batch * (2u * dim + 2u * kv_dim) * sizeof(float) + 512u;
+        size_t ffn_need  = (size_t)hmx_batch * (2u * hidden) * sizeof(float) + 512u;
+        size_t union_sz  = (attn_need > ffn_need) ? attn_need : ffn_need;
+        size_t act_bytes = (size_t)hmx_batch * dim * sizeof(float) + union_sz
+                         + (size_t)ERHAI_LLM_MAX_THREADS * max_seq * sizeof(float) + 4096u;
+        void *act_base = NULL;
+        if (ext_scratch && ext_scratch_bytes >= act_bytes) {
+            act_base = ext_scratch;
+        } else {
+            if (act_bytes > c->prefill_act_bytes) {
+                if (c->prefill_act_buf) {
+                    free(c->prefill_act_buf);
+                    c->prefill_act_buf = NULL;
+                    c->prefill_act_bytes = 0u;
+                }
+                void *nbuf = malloc(act_bytes);
+                if (nbuf) {
+                    c->prefill_act_buf = nbuf;
+                    c->prefill_act_bytes = act_bytes;
+                }
+            }
+            if (c->prefill_act_buf && c->prefill_act_bytes >= act_bytes) {
+                act_base = c->prefill_act_buf;
+            }
+        }
+        if (!act_base) {
+            use_hmx_prefill = 0;
+        } else {
+        uintptr_t hcur = align128((uintptr_t)act_base);
         float *x_norm_blk = (float *)hcur;
         hcur = align128(hcur + (size_t)hmx_batch * dim * sizeof(float));
         uintptr_t union_base = hcur;
@@ -4757,14 +5084,16 @@ static int erhai_skel_transformer_step(
             att_out_h[t] = ao_blk     + (size_t)t * dim;
             gate_h[t]    = g_blk      + (size_t)t * hidden;
             up_h[t]      = u_blk      + (size_t)t * hidden;
-            ffn_out_h[t] = u_blk      + (size_t)t * dim; /* valid during O-proj (q_blk unused) & Down (up_blk unused) */
+            ffn_out_h[t] = u_blk      + (size_t)t * dim; /* valid during Down (up_blk unused) */
         }
-        cur = hcur;
-        used_bytes = (uint32_t)(cur - base);
+        used_bytes = 0u; /* Reserve 100% of VTCM for HMX Croton tiles + UserDMA slabs */
         x_norm_b[0] = x_norm_h[0]; q_b[0] = q_h[0]; k_b[0] = k_h[0]; v_b[0] = v_h[0];
         att_out_b[0] = att_out_h[0]; gate_b[0] = gate_h[0]; up_b[0] = up_h[0]; ffn_out_b[0] = ffn_out_h[0];
         x_scales_b[0] = NULL; x_qs_b[0] = NULL; x_q4_lo_b[0] = NULL; x_q4_hi_b[0] = NULL; x_q4_neg8_b[0] = NULL;
-    } else if (use_batched4) {
+        }
+    }
+    if (!use_hmx_prefill) {
+    if (use_batched4) {
         uintptr_t bcur = cur;
         for (uint32_t t = 0; t < 4u; ++t) {
             x_norm_b[t]    = (float *)bcur;   bcur = align128(bcur + (size_t)dim * sizeof(float));
@@ -4788,6 +5117,7 @@ static int erhai_skel_transformer_step(
         } else {
             use_batched4 = 0;
         }
+    }
     }
 
     if (!use_hmx_prefill && !use_batched4) {
@@ -4875,7 +5205,7 @@ static int erhai_skel_transformer_step(
             }
             if (btok == 0u) break;
 
-            float *x_h[64];
+            float *x_h[128];
             for (uint32_t t = 0u; t < btok; ++t) {
                 x_h[t] = hidden_states + (size_t)(tok_base + t) * dim;
             }
@@ -4893,9 +5223,9 @@ static int erhai_skel_transformer_step(
                     uint64_t p1 = erhai_read_hw_ticks();
                     prof[ERHAI_PROF_RMSNORM] += (p1 - p0);
 
-                    if (erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wq, x_norm_h, q_h, dim,    dim, cfg->weight_quant, btok, nth) != 0 ||
-                        erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wk, x_norm_h, k_h, kv_dim, dim, cfg->weight_quant, btok, nth) != 0 ||
-                        erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wv, x_norm_h, v_h, kv_dim, dim, cfg->weight_quant, btok, nth) != 0) {
+                    if (erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wq, x_norm_h, q_h, dim,    dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0 ||
+                        erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wk, x_norm_h, k_h, kv_dim, dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0 ||
+                        erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wv, x_norm_h, v_h, kv_dim, dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0) {
                         erhai_pool_leave_busy(c);
 #ifdef __hexagon__
                         if (hvx_locked) qurt_hvx_unlock();
@@ -4940,7 +5270,7 @@ static int erhai_skel_transformer_step(
 
                     /* O-proj writes into q_h (no longer needed) */
                     uint64_t p6 = erhai_read_hw_ticks();
-                    if (erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wo, att_out_h, q_h, dim, dim, cfg->weight_quant, btok, nth) != 0) {
+                    if (erhai_skel_gemm_hmx_q(c, attn_w + a_base + cfg->off_wo, att_out_h, q_h, dim, dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0) {
                         erhai_pool_leave_busy(c);
 #ifdef __hexagon__
                         if (hvx_locked) qurt_hvx_unlock();
@@ -4966,8 +5296,8 @@ static int erhai_skel_transformer_step(
                     uint64_t p1 = erhai_read_hw_ticks();
                     prof[ERHAI_PROF_RMSNORM] += (p1 - p0);
 
-                    if (erhai_skel_gemm_hmx_q(c, ffn_w + f_base + cfg->off_wgate, x_norm_h, gate_h, hidden, dim, cfg->weight_quant, btok, nth) != 0 ||
-                        erhai_skel_gemm_hmx_q(c, ffn_w + f_base + cfg->off_wup,   x_norm_h, up_h,   hidden, dim, cfg->weight_quant, btok, nth) != 0) {
+                    if (erhai_skel_gemm_hmx_q(c, ffn_w + f_base + cfg->off_wgate, x_norm_h, gate_h, hidden, dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0 ||
+                        erhai_skel_gemm_hmx_q(c, ffn_w + f_base + cfg->off_wup,   x_norm_h, up_h,   hidden, dim, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0) {
                         erhai_pool_leave_busy(c);
 #ifdef __hexagon__
                         if (hvx_locked) qurt_hvx_unlock();
@@ -4991,7 +5321,7 @@ static int erhai_skel_transformer_step(
                     uint64_t p1 = erhai_read_hw_ticks();
                     const uint8_t *wdown_ptr = ffn_down_w ? (ffn_down_w + f_base + cfg->off_wdown)
                                                           : (ffn_w + f_base + cfg->off_wdown);
-                    if (erhai_skel_gemm_hmx_q(c, wdown_ptr, gate_h, ffn_out_h, dim, hidden, cfg->weight_quant, btok, nth) != 0) {
+                    if (erhai_skel_gemm_hmx_q(c, wdown_ptr, gate_h, ffn_out_h, dim, hidden, cfg->weight_quant, cfg->weight_layout, btok, nth) != 0) {
                         erhai_pool_leave_busy(c);
 #ifdef __hexagon__
                         if (hvx_locked) qurt_hvx_unlock();
@@ -5472,7 +5802,8 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
 
     if (method == ERHAI_LLM_METHOD_TRANSFORMER_STEP) {
         /* in: [0]=cfg, [1]=attn_w, [2]=ffn_w, [3]=norms_and_rope, [4]=ffn_down_w (optional)
-         * out: [0]=hidden_states (in/out), [1]=kv_cache (in/out), [2]=stats */
+         * out: [0]=hidden_states (in/out), [1]=kv_cache (in/out), [2]=stats,
+         *      [3]=prefill_scratch (optional host-mapped DDR activation buffer) */
         if (in_n < 4u || out_n < 3u || !pra) return -1;
         const erhai_llm_step_cfg_t *cfg = (const erhai_llm_step_cfg_t *)pra[0].buf.pv;
         const uint8_t *attn_w = (const uint8_t *)pra[1].buf.pv;
@@ -5483,9 +5814,13 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         float         *hidden = (float *)pra[in_n + 0u].buf.pv;
         uint16_t      *kv     = (uint16_t *)pra[in_n + 1u].buf.pv;
         erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)pra[in_n + 2u].buf.pv;
+        void          *ext_scratch = (out_n >= 4u && pra[in_n + 3u].buf.pv && pra[in_n + 3u].buf.nLen > 0u)
+                                   ? pra[in_n + 3u].buf.pv : NULL;
+        size_t         ext_scratch_bytes = ext_scratch ? (size_t)pra[in_n + 3u].buf.nLen : 0u;
         if (!cfg || !attn_w || !ffn_w || !norms || !hidden || !kv || !st) return -2;
 
-        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, ffn_down_w, norms, hidden, kv, st);
+        int rc = erhai_skel_transformer_step(&g_llm_ctx, cfg, attn_w, ffn_w, ffn_down_w, norms,
+                                             hidden, kv, st, ext_scratch, ext_scratch_bytes);
         st->status = rc;
         return rc;
     }
@@ -5514,39 +5849,54 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint16_t *tile_a = (uint16_t *)(ab + 0u);
         uint16_t *tile_b = (uint16_t *)(ab + 2048u);
         uint16_t *tile_c = (uint16_t *)(ab + 4096u);
-#ifdef __hexagon__
         uint32_t *bias   = (uint32_t *)(ab + 6144u);
-#endif
-        memset(ab, 0, 6144u + 256u);
-#ifdef __hexagon__
-        erhai_hmx_init_bias_block(bias, ERHAI_HMX_FP16_ONE, ERHAI_HMX_FP16_ZERO);
-#endif
 
-        /* Build I (32x32) and deterministic B (32x32) in Croton layout */
+        /* Stage I (32x32), deterministic B (32x32), and bias in DDR, then vector-store to VTCM */
+        uint16_t *stage_a = (uint16_t *)g_hmx_a_stage[0];
+        uint16_t *stage_b = (uint16_t *)g_hmx_b_stage[0];
+        uint16_t *stage_c = (uint16_t *)g_hmx_c_stage[0];
+        memset(stage_a, 0, 2048u);
+        memset(stage_b, 0, 2048u);
+        memset(stage_c, 0, 2048u);
+        erhai_hmx_init_bias_block(g_hmx_bias_stage, ERHAI_HMX_FP16_ONE, ERHAI_HMX_FP16_ZERO);
+
         for (uint32_t r = 0; r < 32u; ++r) {
             for (uint32_t col = 0; col < 32u; ++col) {
                 uint16_t aval = (r == col) ? 0x3C00u : 0x0000u; /* 1.0 or 0.0 */
                 float bv = (float)((int32_t)((r * 7u + col * 13u) & 31u) - 16) * 0.125f;
                 uint16_t bval = erhai_fp32_to_fp16(bv);
-                tile_a[erhai_hmx_croton_idx_hf(r, col)] = aval;
-                tile_b[erhai_hmx_croton_idx_hf(r, col)] = bval;
+                stage_a[erhai_hmx_croton_idx_hf(r, col)] = aval;
+                stage_b[erhai_hmx_croton_idx_hf(r, col)] = bval;
             }
         }
 
 #ifdef __hexagon__
+        int hvx_locked = 0;
+        if (qurt_hvx_lock && qurt_hvx_unlock && qurt_hvx_lock(1) == 0) hvx_locked = 1;
+        if (!hvx_locked) {
+            bout->status = -5;
+            return 0;
+        }
+        erhai_vtcm_store_2048(tile_a, stage_a);
+        erhai_vtcm_store_2048(tile_b, stage_b);
+        erhai_vtcm_store_2048(tile_c, stage_c);
+        erhai_vtcm_store_256(bias, g_hmx_bias_stage);
+
         int locked = 0;
         if (compute_resource_hmx_lock && g_llm_ctx.cr_ctx_id != 0u) {
             if (compute_resource_hmx_lock(g_llm_ctx.cr_ctx_id) == 0) locked = 1;
         }
         if (!locked) {
+            qurt_hvx_unlock();
             bout->status = -4;
             return 0;
         }
         erhai_hmx_hw_load_bias2(bias);
         erhai_hmx_hw_k_accum_hf(tile_a, tile_b, tile_c, 1u);
+        erhai_vtcm_load_2048(stage_c, tile_c);
         uint32_t mism = 0u;
         for (uint32_t i = 0; i < 1024u; ++i) {
-            if (tile_c[i] != tile_b[i]) mism++;
+            if (stage_c[i] != stage_b[i]) mism++;
         }
         bout->bit_mismatches = mism;
 
@@ -5562,9 +5912,13 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         uint64_t c1 = erhai_read_upcycle();
         uint64_t t1 = erhai_read_hw_ticks();
         if (compute_resource_hmx_unlock) compute_resource_hmx_unlock();
+        qurt_hvx_unlock();
         bout->hmx_ticks = t1 - t0;
         bout->hmx_upcycles = c1 - c0;
 #else
+        erhai_vtcm_store_2048(tile_a, stage_a);
+        erhai_vtcm_store_2048(tile_b, stage_b);
+        erhai_vtcm_store_256(bias, g_hmx_bias_stage);
         memcpy(tile_c, tile_b, 2048u);
         bout->bit_mismatches = 0u;
         bout->hmx_ticks = 1u;

@@ -39,11 +39,11 @@ namespace {
 constexpr uint64_t kAppsSmmuPhys = 0x15000000ULL;
 constexpr uint32_t kAppsSmmuSize = 0x100000u;
 constexpr uint32_t kCdspSmmuTag = 0x43445350u; // "CDSP"
-constexpr uint32_t kIovaBase = 0x20000000u;
-constexpr uint32_t kIovaWindowBytes = 256u * 1024u * 1024u; // 256 MiB (1 L1 + 1 L2 + 128 L3 = 130 pages)
-constexpr uint32_t kTablePages = 130u;
-constexpr uint32_t kMaxMappings = 64u;
-constexpr uint32_t kMaxMapBytes = 128u * 1024u * 1024u;
+constexpr uint32_t kIovaBase = 0x00200000u;
+constexpr uint64_t kIovaWindowBytes = 0xFFC00000ull; // 4092 MiB (~4 GiB: [0x00200000, 0xFFE00000), lazy L2/L3)
+constexpr uint32_t kTablePages = 1u; // Only 4 KiB L1 page resident initially; L2/L3 allocated on demand
+constexpr uint32_t kMaxMappings = 128u;
+constexpr uint64_t kMaxMapBytes = 512ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxSidsPerCb = 16u;
 constexpr uint32_t kPageBytes = 4096u;
 constexpr uint32_t kMaxRpcWaiters = 64u;
@@ -180,6 +180,12 @@ struct CdspSmmuBackend {
     struct PinEntry {
         uint64_t pa = 0;
         uint32_t refs = 0;
+        uint32_t flags = 0; // bit 0: SMMU page-table page (non-pinnable)
+    };
+    struct TablePageRec {
+        IOBufferMemoryDescriptor *desc = nullptr;
+        uint64_t *va = nullptr;
+        uint64_t pa = 0;
     };
 
     IOMemoryMap *mmuMap = nullptr;
@@ -197,6 +203,9 @@ struct CdspSmmuBackend {
     uint32_t pinCap = 0;
     uint32_t pinUnique = 0;
     uint64_t totalPins = 0;
+    TablePageRec *lazyPages = nullptr;
+    uint32_t lazyCap = 0;
+    uint32_t lazyCount = 0;
 
     uint32_t rd(uint32_t off) const {
         uint32_t value = 0;
@@ -228,6 +237,18 @@ struct CdspSmmuBackend {
     }
 
     void closeMmio() {
+        if (lazyPages) {
+            for (uint32_t i = 0; i < lazyCount; ++i) {
+                if (lazyPages[i].desc) {
+                    lazyPages[i].desc->complete();
+                    lazyPages[i].desc->release();
+                }
+            }
+            IOFreeData(lazyPages, lazyCap * sizeof(TablePageRec));
+            lazyPages = nullptr;
+            lazyCap = 0;
+            lazyCount = 0;
+        }
         if (mmuMap) {
             mmuMap->release();
             mmuMap = nullptr;
@@ -410,11 +431,17 @@ struct CdspSmmuBackend {
     }
 
     static uint32_t hashPa(uint64_t pa, uint32_t mask) {
-        return static_cast<uint32_t>(((pa >> 12) * 0x9e3779b97f4a7c15ull) >> 32) & mask;
+        uint64_t x = pa >> 12;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        return static_cast<uint32_t>(x) & mask;
     }
 
-    bool growPinTable(uint32_t newCap) {
-        if (newCap > 131072u) return false;
+    bool resizePinTable(uint32_t newCap) {
+        if (newCap < 1024u || newCap > 2097152u) return false;
         auto *next = static_cast<PinEntry *>(IOMallocZeroData(newCap * sizeof(PinEntry)));
         if (!next) return false;
         const uint32_t mask = newCap - 1u;
@@ -430,6 +457,125 @@ struct CdspSmmuBackend {
         return true;
     }
 
+    void erasePinSlot(uint32_t idx, uint32_t mask) {
+        if (pinUnique) --pinUnique;
+        uint32_t hole = idx;
+        uint32_t cur = (hole + 1u) & mask;
+        while (pins[cur].refs) {
+            const uint32_t ideal = hashPa(pins[cur].pa, mask);
+            if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
+                pins[hole] = pins[cur];
+                hole = cur;
+            }
+            cur = (cur + 1u) & mask;
+        }
+        pins[hole] = {0u, 0u, 0u};
+    }
+
+    bool markTablePa(uint64_t pa) {
+        if (pinCap) {
+            const uint32_t mask = pinCap - 1u;
+            uint32_t idx = hashPa(pa, mask);
+            while (pins[idx].refs) {
+                if (pins[idx].pa == pa) return false; // collides with live user pin
+                idx = (idx + 1u) & mask;
+            }
+            if ((pinUnique + 1u) * 10u < pinCap * 7u) {
+                pins[idx] = {pa, 1u, 1u};
+                ++pinUnique;
+                return true;
+            }
+        }
+        const uint32_t newCap = pinCap ? pinCap * 2u : 1024u;
+        if (!resizePinTable(newCap)) return false;
+        const uint32_t mask = pinCap - 1u;
+        uint32_t idx = hashPa(pa, mask);
+        while (pins[idx].refs) idx = (idx + 1u) & mask;
+        pins[idx] = {pa, 1u, 1u};
+        ++pinUnique;
+        return true;
+    }
+
+    void unmarkTablePa(uint64_t pa) {
+        if (!pinCap || !pins) return;
+        const uint32_t mask = pinCap - 1u;
+        uint32_t idx = hashPa(pa, mask);
+        while (pins[idx].refs) {
+            if (pins[idx].pa == pa && (pins[idx].flags & 1u)) {
+                erasePinSlot(idx, mask);
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    bool allocTablePage(uint64_t *&vaOut, uint64_t &paOut) {
+        auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            kPageBytes, 0x0000000ffffff000ULL);
+        if (!desc || desc->prepare() != kIOReturnSuccess) {
+            if (desc) desc->release();
+            return false;
+        }
+        IOByteCount segLen = 0;
+        const uint64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        auto *va = static_cast<uint64_t *>(desc->getBytesNoCopy());
+        if (!va || !pa || segLen < kPageBytes || (pa & (kPageBytes - 1u)) ||
+            pa < 0x80000000ull || pa >= (1ull << 36)) {
+            desc->complete();
+            desc->release();
+            return false;
+        }
+        if (lazyCount == lazyCap) {
+            const uint32_t newCap = lazyCap ? lazyCap * 2u : 64u;
+            if (newCap > 4096u) {
+                desc->complete();
+                desc->release();
+                return false;
+            }
+            auto *next = static_cast<TablePageRec *>(IOMallocZeroData(newCap * sizeof(TablePageRec)));
+            if (!next) {
+                desc->complete();
+                desc->release();
+                return false;
+            }
+            if (lazyPages) {
+                bcopy(lazyPages, next, lazyCount * sizeof(TablePageRec));
+                IOFreeData(lazyPages, lazyCap * sizeof(TablePageRec));
+            }
+            lazyPages = next;
+            lazyCap = newCap;
+        }
+        if (!markTablePa(pa)) {
+            desc->complete();
+            desc->release();
+            return false;
+        }
+        lazyPages[lazyCount++] = {desc, va, pa};
+        vaOut = va;
+        paOut = pa;
+        return true;
+    }
+
+    void freeTablePage(uint64_t *va, uint64_t pa) {
+        unmarkTablePa(pa);
+        for (uint32_t i = lazyCount; i > 0u; --i) {
+            if (lazyPages[i - 1u].va == va && lazyPages[i - 1u].pa == pa) {
+                if (lazyPages[i - 1u].desc) {
+                    lazyPages[i - 1u].desc->complete();
+                    lazyPages[i - 1u].desc->release();
+                }
+                lazyPages[i - 1u] = lazyPages[--lazyCount];
+                return;
+            }
+        }
+    }
+
+    void cleanTableRange(const void *ptr, size_t bytes) {
+        if (ptr && bytes) cleanCacheRange(ptr, bytes);
+    }
+
     bool pin(uint64_t pa) {
         if ((pa & (kPageBytes - 1u)) || pa < 0x80000000ull || pa >= (1ull << 36) ||
             !pmap_valid_address(pa)) return false;
@@ -438,6 +584,7 @@ struct CdspSmmuBackend {
             uint32_t idx = hashPa(pa, mask);
             while (pins[idx].refs) {
                 if (pins[idx].pa == pa) {
+                    if (pins[idx].flags & 1u) return false; // reject SMMU page-table PA
                     ++pins[idx].refs;
                     ++totalPins;
                     return true;
@@ -445,18 +592,18 @@ struct CdspSmmuBackend {
                 idx = (idx + 1u) & mask;
             }
             if ((pinUnique + 1u) * 10u < pinCap * 7u) {
-                pins[idx] = {pa, 1u};
+                pins[idx] = {pa, 1u, 0u};
                 ++pinUnique;
                 ++totalPins;
                 return true;
             }
         }
         const uint32_t newCap = pinCap ? pinCap * 2u : 1024u;
-        if (!growPinTable(newCap)) return false;
+        if (!resizePinTable(newCap)) return false;
         const uint32_t mask = pinCap - 1u;
         uint32_t idx = hashPa(pa, mask);
         while (pins[idx].refs) idx = (idx + 1u) & mask;
-        pins[idx] = {pa, 1u};
+        pins[idx] = {pa, 1u, 0u};
         ++pinUnique;
         ++totalPins;
         return true;
@@ -468,21 +615,14 @@ struct CdspSmmuBackend {
         uint32_t idx = hashPa(pa, mask);
         while (pins[idx].refs) {
             if (pins[idx].pa == pa) {
+                if (pins[idx].flags & 1u) return;
                 --pins[idx].refs;
                 if (totalPins) --totalPins;
                 if (!pins[idx].refs) {
-                    if (pinUnique) --pinUnique;
-                    uint32_t hole = idx;
-                    uint32_t cur = (hole + 1u) & mask;
-                    while (pins[cur].refs) {
-                        const uint32_t ideal = hashPa(pins[cur].pa, mask);
-                        if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
-                            pins[hole] = pins[cur];
-                            hole = cur;
-                        }
-                        cur = (cur + 1u) & mask;
+                    erasePinSlot(idx, mask);
+                    if (totalPins == 0u && pinUnique <= 16u && pinCap > 4096u) {
+                        (void)resizePinTable(1024u);
                     }
-                    pins[hole] = {0u, 0u};
                 }
                 return;
             }
@@ -490,17 +630,9 @@ struct CdspSmmuBackend {
         }
     }
 
-    bool sync(unsigned, uint64_t start, uint64_t length) {
+    bool sync(unsigned, uint64_t, uint64_t length) {
         using namespace sm8750wifi::iova;
         if (!mmuBase || !bankBound || !tableVa || !length) return false;
-        const uint64_t firstIdx = (start - kIovaBase) >> 12;
-        const uint64_t pageCount = length >> 12;
-        const uint64_t l3Offset = (1u + 1u) * 512u;
-        if (firstIdx + pageCount <= (kTablePages - 2u) * 512u) {
-            cleanCacheRange(&tableVa[l3Offset + firstIdx], static_cast<size_t>(pageCount) * sizeof(uint64_t));
-        } else {
-            cleanCacheRange(tableVa, static_cast<size_t>(tablePages) * kPageBytes);
-        }
         wr(cbOffset + kCbTlbiAll, ~0u);
         wr(cbOffset + kCbTlbSync, ~0u);
         const uint64_t deadline = sm8750_adsp_now_ms() + 100u;
@@ -637,8 +769,8 @@ class Sm8750FastRpcUserClient : public IOUserClient {
         auto *stage1 = new cdsp::Stage1<CdspSmmuBackend, kMaxMappings>(*backend);
         backend->tableVa = tableVa;
         const bool ok = stage1 && tableVa && tablePa && segLen >= kTablePages * kPageBytes &&
-                        stage1->prepare(fComputeCb, idr2, kIovaBase, kIovaWindowBytes,
-                                        tableVa, tablePa, kTablePages);
+                        stage1->prepareLazy(fComputeCb, idr2, kIovaBase, kIovaWindowBytes,
+                                            tableVa, tablePa);
         if (!ok) {
             if (stage1) {
                 (void)stage1->detach();
