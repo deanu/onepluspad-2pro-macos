@@ -6088,9 +6088,6 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         erhai_llm_ctx_close(&g_llm_ctx);
         return 0;
     }
-    if (!g_llm_ctx.initialized) {
-        erhai_llm_ctx_open(&g_llm_ctx);
-    }
 
     if (method == ERHAI_LLM_METHOD_POWER_CTRL) {
         if (in_n < 1u || out_n < 1u || !pra) return -1;
@@ -6101,6 +6098,14 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         memset(pout, 0, sizeof(*pout));
         pout->abi_version = ERHAI_LLM_ABI_VERSION;
 
+        /* Never re-open VTCM/HMX/worker pool or probe UserDMA when de-boosting a closed context. */
+        if (!pin->enable_boost && !g_llm_ctx.initialized) {
+            return 0;
+        }
+        if (!g_llm_ctx.initialized) {
+            erhai_llm_ctx_open(&g_llm_ctx);
+        }
+
         erhai_llm_apply_power(&g_llm_ctx, pin->enable_boost, pout);
 
         pout->boost_active = (uint32_t)g_llm_ctx.boost_active;
@@ -6109,7 +6114,9 @@ int erhai_llm_skel_handle_invoke(uint64_t handle, uint32_t sc, erhai_remote_arg_
         pout->vtcm_bytes = g_llm_ctx.vtcm_bytes;
 #ifdef __hexagon__
         pout->hw_ticks_avail = qurt_sysclock_get_hw_ticks ? 1u : 0u;
-        erhai_udma_probe(&g_llm_ctx);
+        if (pin->enable_boost) {
+            erhai_udma_probe(&g_llm_ctx);
+        }
         pout->udma_status = g_llm_ctx.udma_status;
 #endif
         /* Measure live clock frequency via upcycle / hw_ticks (19.2 MHz XO) */

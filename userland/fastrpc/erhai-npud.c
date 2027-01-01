@@ -329,6 +329,7 @@ static void npud_dma_free_locked(npud_daemon_t *d, npud_dma_t *m) {
 static int npud_invoke_ml_locked(npud_daemon_t *d, uint32_t method,
                                  npud_dma_t *ins, uint32_t in_n,
                                  npud_dma_t *outs, uint32_t out_n);
+static void npud_apply_llm_power_locked(npud_daemon_t *d, int boost, uint32_t probe_iters);
 
 static int npud_invoke_llm_locked(npud_daemon_t *d, uint32_t method,
                                   npud_dma_t *ins, uint32_t in_n,
@@ -337,7 +338,11 @@ static int npud_invoke_llm_locked(npud_daemon_t *d, uint32_t method,
         if (d->vtcm_owner == 2 && d->ml_loaded && d->ml_handle) {
             (void)npud_invoke_ml_locked(d, ERHAI_ML_METHOD_CLOSE, NULL, 0u, NULL, 0u);
         }
+        int need_llm_boost = (d->vtcm_owner != 1 && method != ERHAI_LLM_METHOD_POWER_CTRL && d->boost_active);
         d->vtcm_owner = 1;
+        if (need_llm_boost) {
+            npud_apply_llm_power_locked(d, 1, 0u);
+        }
     }
     uint32_t sc = npud_make_sc(method, in_n, out_n);
 #if ERHAI_NPUD_MOCK_BUILD
@@ -499,8 +504,60 @@ static int npud_invoke_ml_locked(npud_daemon_t *d, uint32_t method,
     return out.dspRet;
 }
 
+static void npud_apply_llm_power_locked(npud_daemon_t *d, int boost, uint32_t probe_iters) {
+    if (!d->llm_loaded) return;
+    npud_dma_t pin_b, pout_b;
+    if (npud_dma_alloc_locked(d, &pin_b, sizeof(erhai_llm_power_in_t),
+                              SM8750_FASTRPC_MAP_READ) == 0) {
+        if (npud_dma_alloc_locked(d, &pout_b, sizeof(erhai_llm_power_out_t),
+                                  SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0) {
+            erhai_llm_power_in_t *pin = (erhai_llm_power_in_t *)pin_b.buf;
+            pin->enable_boost = boost ? 1u : 0u;
+            pin->probe_iters = probe_iters;
+            if (npud_invoke_llm_locked(d, ERHAI_LLM_METHOD_POWER_CTRL, &pin_b, 1u, &pout_b, 1u) == 0) {
+                const erhai_llm_power_out_t *po = (const erhai_llm_power_out_t *)pout_b.buf;
+                if (po->vtcm_bytes > 0u) d->vtcm_bytes = po->vtcm_bytes;
+                if (po->ticks_delta > 0u && probe_iters > 0u) {
+                    d->est_mhz = (double)po->upcycle_delta * 19.2 / (double)po->ticks_delta;
+                }
+            }
+            npud_dma_free_locked(d, &pout_b);
+        }
+        npud_dma_free_locked(d, &pin_b);
+    }
+}
+
 static void npud_set_power_locked(npud_daemon_t *d, int boost, uint32_t probe_iters) {
     uint32_t target_perf = boost ? Sm8750FastRpcPerfTurbo : Sm8750FastRpcPerfIdle;
+    if (!boost) {
+        /*
+         * Release whichever skel currently owns VTCM/HMX/HVX/DCVS BEFORE dropping
+         * kernel CDSP rails. Never invoke ERHAI_LLM_METHOD_POWER_CTRL(0) when LLM
+         * is closed, as that would re-open g_llm_ctx (contending for VTCM/HMX and
+         * running UserDMA probe with HVX powered off).
+         */
+        if (!d->mock) {
+            if (d->vtcm_owner == 2 && d->ml_loaded && d->ml_handle) {
+                (void)npud_invoke_ml_locked(d, ERHAI_ML_METHOD_CLOSE, NULL, 0u, NULL, 0u);
+            } else if (d->vtcm_owner == 1 && d->llm_loaded && d->llm_handle) {
+                (void)npud_invoke_llm_locked(d, ERHAI_LLM_METHOD_CLOSE, NULL, 0u, NULL, 0u);
+            }
+            d->vtcm_owner = 0;
+            struct Sm8750FastRpcControlIn cin;
+            struct Sm8750FastRpcControlOut cout;
+            memset(&cin, 0, sizeof(cin));
+            memset(&cout, 0, sizeof(cout));
+            cin.request = Sm8750FastRpcControlSetPerf;
+            cin.perfLevel = target_perf;
+            (void)cdsprpc_control(&d->sess, &cin, &cout);
+        } else {
+            npud_apply_llm_power_locked(d, 0, 0u);
+        }
+        d->boost_active = 0;
+        d->perf_level = target_perf;
+        return;
+    }
+
     if (!d->mock) {
         struct Sm8750FastRpcControlIn cin;
         struct Sm8750FastRpcControlOut cout;
@@ -510,29 +567,13 @@ static void npud_set_power_locked(npud_daemon_t *d, int boost, uint32_t probe_it
         cin.perfLevel = target_perf;
         (void)cdsprpc_control(&d->sess, &cin, &cout);
     }
-    if (d->llm_loaded) {
-        npud_dma_t pin_b, pout_b;
-        if (npud_dma_alloc_locked(d, &pin_b, sizeof(erhai_llm_power_in_t),
-                                  SM8750_FASTRPC_MAP_READ) == 0) {
-            if (npud_dma_alloc_locked(d, &pout_b, sizeof(erhai_llm_power_out_t),
-                                      SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0) {
-                erhai_llm_power_in_t *pin = (erhai_llm_power_in_t *)pin_b.buf;
-                pin->enable_boost = boost ? 1u : 0u;
-                pin->probe_iters = probe_iters;
-                if (npud_invoke_llm_locked(d, ERHAI_LLM_METHOD_POWER_CTRL, &pin_b, 1u, &pout_b, 1u) == 0) {
-                    const erhai_llm_power_out_t *po = (const erhai_llm_power_out_t *)pout_b.buf;
-                    if (po->vtcm_bytes > 0u) d->vtcm_bytes = po->vtcm_bytes;
-                    if (po->ticks_delta > 0u && probe_iters > 0u) {
-                        d->est_mhz = (double)po->upcycle_delta * 19.2 / (double)po->ticks_delta;
-                    }
-                }
-                npud_dma_free_locked(d, &pout_b);
-            }
-            npud_dma_free_locked(d, &pin_b);
-        }
-    }
-    d->boost_active = boost ? 1 : 0;
+    d->boost_active = 1;
     d->perf_level = target_perf;
+    /* Only invoke LLM POWER_CTRL on startup probe, mock mode, or when LLM owns VTCM.
+     * ML/ANE wakes apply their own HAP_power_set Turbo + HMX + VTCM inside ml_ctx_open(). */
+    if (d->mock || probe_iters > 0u || d->vtcm_owner == 1) {
+        npud_apply_llm_power_locked(d, 1, probe_iters);
+    }
 }
 
 static void npud_ensure_awake_locked(npud_daemon_t *d) {

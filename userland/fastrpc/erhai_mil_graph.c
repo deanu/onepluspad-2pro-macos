@@ -1089,13 +1089,15 @@ static void mil_unpack_v128_q4_0_to_planar(const uint8_t *v128, uint8_t *planar,
     const uint8_t *src = v128;
     for (uint32_t r = 0; r < N; r += 4u) {
         for (uint32_t b = 0; b < nb; b += 32u) {
+            uint32_t rem = (nb - b < 32u) ? (nb - b) : 32u;
+            uint32_t nsub = rem / 8u;
             for (uint32_t rr = 0; rr < 4u; ++rr) {
                 uint8_t *row_qs = planar + (size_t)(r + rr) * row_bytes;
                 uint16_t *row_d = (uint16_t *)(row_qs + qs_bytes);
-                memcpy(row_d + b, src, 64u);
+                memcpy(row_d + b, src, (size_t)rem * sizeof(uint16_t));
                 src += 64u;
             }
-            for (uint32_t g = 0; g < 4u; ++g) {
+            for (uint32_t g = 0; g < nsub; ++g) {
                 size_t boff = (size_t)(b + g * 8u) * 16u;
                 for (uint32_t rr = 0; rr < 4u; ++rr) {
                     uint8_t *row_qs = planar + (size_t)(r + rr) * row_bytes;
@@ -1115,13 +1117,15 @@ static void mil_unpack_v128_q8_0_to_planar(const uint8_t *v128, uint8_t *planar,
     const uint8_t *src = v128;
     for (uint32_t r = 0; r < N; r += 4u) {
         for (uint32_t b = 0; b < nb; b += 32u) {
+            uint32_t rem = (nb - b < 32u) ? (nb - b) : 32u;
+            uint32_t nsub = rem / 4u;
             for (uint32_t rr = 0; rr < 4u; ++rr) {
                 uint8_t *row_qs = planar + (size_t)(r + rr) * row_bytes;
                 uint16_t *row_d = (uint16_t *)(row_qs + qs_bytes);
-                memcpy(row_d + b, src, 64u);
+                memcpy(row_d + b, src, (size_t)rem * sizeof(uint16_t));
                 src += 64u;
             }
-            for (uint32_t g = 0; g < 8u; ++g) {
+            for (uint32_t g = 0; g < nsub; ++g) {
                 size_t boff = (size_t)(b + g * 4u) * 32u;
                 for (uint32_t rr = 0; rr < 4u; ++rr) {
                     uint8_t *row_qs = planar + (size_t)(r + rr) * row_bytes;
@@ -1203,7 +1207,8 @@ static int mil_exec_node_cpu(const erhai_mil_graph_t *g, const mil_node_t *n,
         float *y = (float *)out_p;
         uint8_t *tmp_planar = NULL;
         const uint8_t *w_use = wp;
-        if (n->weight_layout == ERHAI_LAYOUT_V128_4ROW && erhai_llm_can_v128_4row(n->N, n->K) &&
+        if (n->weight_layout == ERHAI_LAYOUT_V128_4ROW &&
+            erhai_llm_can_v128_4row_quant(n->N, n->K, n->quant_type) &&
             (n->quant_type == ERHAI_QUANT_Q4_0 || n->quant_type == ERHAI_QUANT_Q8_0 ||
              n->quant_type == ERHAI_QUANT_LUT2 || n->quant_type == ERHAI_QUANT_LUT4)) {
             size_t pbytes = erhai_llm_matrix_bytes(n->N, n->K, n->quant_type, ERHAI_LAYOUT_PLANAR);

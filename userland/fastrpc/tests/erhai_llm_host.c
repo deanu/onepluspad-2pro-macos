@@ -1737,6 +1737,49 @@ static void test_pr10_qwen2_qkv_bias_neox_and_k256_v128(void) {
     free(norms); free(kv_ref); free(kv_got); free(x_ref); free(x_got);
 }
 
+static void test_power_ctrl_off_when_closed_is_noop(void) {
+    uint64_t h = 0;
+    erhai_remote_arg_t oargs[1] = { {.buf = {&h, sizeof(h)}} };
+    assert(erhai_llm_skel_handle_invoke(0, make_sc(ERHAI_LLM_METHOD_OPEN, 0, 1), oargs) == 0);
+    assert(h != 0);
+    assert(g_llm_ctx.initialized == 1);
+
+    /* Close context (simulating VTCM handoff to ML skel). */
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
+    assert(g_llm_ctx.initialized == 0);
+
+    /* POWER_CTRL(enable_boost=0) on a closed context MUST be a no-op and MUST NOT
+     * re-open VTCM/HMX/UserDMA (regression guard for CoreML 0 / DSP deadlock). */
+    erhai_llm_power_in_t pin_off = {0u, 0u, {0, 0}};
+    erhai_llm_power_out_t pout;
+    memset(&pout, 0xAA, sizeof(pout));
+    erhai_remote_arg_t pargs[2] = {
+        {.buf = {&pin_off, sizeof(pin_off)}},
+        {.buf = {&pout, sizeof(pout)}}
+    };
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_POWER_CTRL, 1, 1), pargs) == 0);
+    assert(pout.abi_version == ERHAI_LLM_ABI_VERSION);
+    assert(pout.boost_active == 0u);
+    assert(g_llm_ctx.initialized == 0);
+    assert(g_llm_ctx.udma_probed == 0);
+
+    /* Subsequent POWER_CTRL(enable_boost=1) must cleanly re-open and boost. */
+    erhai_llm_power_in_t pin_on = {1u, 0u, {0, 0}};
+    pargs[0].buf.pv = &pin_on;
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_POWER_CTRL, 1, 1), pargs) == 0);
+    assert(pout.abi_version == ERHAI_LLM_ABI_VERSION);
+    assert(pout.boost_active == 1u);
+    assert(g_llm_ctx.initialized == 1);
+
+    /* POWER_CTRL(enable_boost=0) while initialized drops boost without crashing. */
+    pargs[0].buf.pv = &pin_off;
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_POWER_CTRL, 1, 1), pargs) == 0);
+    assert(pout.boost_active == 0u);
+
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
+    assert(g_llm_ctx.initialized == 0);
+}
+
 int main(void) {
     test_fp16_and_math();
     test_gemv_q4_q8_i8();
@@ -1760,6 +1803,7 @@ int main(void) {
     test_ggml_to_planar_repack();
     test_pr07_hmx_prefill_128_tails_planar_and_tok1();
     test_pr10_qwen2_qkv_bias_neox_and_k256_v128();
+    test_power_ctrl_off_when_closed_is_noop();
     printf("erhai_llm_host: ALL PASS\n");
     return 0;
 }
