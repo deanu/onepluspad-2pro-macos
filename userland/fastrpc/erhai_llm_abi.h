@@ -22,6 +22,7 @@ enum {
     ERHAI_LLM_METHOD_TRANSFORMER_STEP = 4u,
     ERHAI_LLM_METHOD_HMX_BENCH        = 5u,
     ERHAI_LLM_METHOD_LORA_GEMV        = 6u,
+    ERHAI_LLM_METHOD_LM_HEAD_ARGMAX   = 7u,
 };
 
 /* GGML-compatible quantization type IDs + N6-4 Apple FM LUT Palettization */
@@ -66,6 +67,7 @@ enum {
 #define ERHAI_LLM_PHASE_FORCE_TOK1  (1u << 5) /* Force per-token HVX path (bypass HMX & 4-tok batch) */
 #define ERHAI_LLM_PHASE_ROPE_NEOX   (1u << 6) /* Half-split NeoX RoPE (Qwen2/Qwen2.5) instead of interleaved */
 #define ERHAI_LLM_PHASE_QKV_BIAS    (1u << 7) /* Optional per-layer Q/K/V biases appended after rope_sin */
+#define ERHAI_LLM_PHASE_LM_HEAD     (1u << 8) /* Fused final RMSNorm + CDSP lm_head + on-chip argmax */
 #define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
 
 /* N6-4 LUT Palettization group sizes */
@@ -215,6 +217,13 @@ typedef struct {
     uint32_t off_wdown;
     uint32_t ffn_layer_stride;     /* 0 if shared_layer_weights=1 */
     uint32_t decode_steps;         /* 0 or 1 = single step; >1 (with n_tokens==1) = multi-step autoregressive decode */
+
+    /* Optional fused CDSP lm_head + on-chip argmax (active when ERHAI_LLM_PHASE_LM_HEAD set) */
+    uint32_t lm_vocab_size;        /* actual vocabulary size N (rows >= lm_vocab_size ignored) */
+    uint32_t lm_vocab_padded;      /* padded rows (multiple of 4 for V128_4ROW) */
+    uint32_t lm_weight_quant;      /* ERHAI_QUANT_Q4_0 or ERHAI_QUANT_Q8_0 */
+    uint32_t lm_weight_layout;     /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
+    uint32_t lm_out_norm_off;      /* float offset of output_norm.weight inside norms_and_rope */
 } erhai_llm_step_cfg_t;
 
 typedef struct {
@@ -228,7 +237,35 @@ typedef struct {
     uint32_t vtcm_used_bytes;
     int32_t  status;
     uint64_t prof_ticks[ERHAI_PROF_COUNT];
+    uint32_t argmax_token_id;
+    float    argmax_logit;
+    uint64_t prof_lm_head_ticks;
 } erhai_llm_step_stats_t;
+
+/* Standalone CDSP lm_head GEMV + on-chip argmax (ERHAI_LLM_METHOD_LM_HEAD_ARGMAX) */
+typedef struct {
+    uint32_t dim;           /* input hidden dim K */
+    uint32_t vocab_size;    /* actual vocabulary size N */
+    uint32_t vocab_padded;  /* padded rows (multiple of 4 for V128_4ROW) */
+    uint32_t quant_type;    /* ERHAI_QUANT_Q4_0 or ERHAI_QUANT_Q8_0 */
+    uint32_t weight_layout; /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
+    uint32_t n_threads;     /* 1..6 */
+    uint32_t use_vtcm;      /* 1 = use VTCM + UserDMA */
+    uint32_t apply_rmsnorm; /* 1 = apply out_norm_w + rms_eps before GEMV */
+    float    rms_eps;
+    uint32_t reserved[3];
+} erhai_llm_lm_head_cfg_t;
+
+typedef struct {
+    uint32_t token_id;
+    float    max_logit;
+    uint64_t dsp_ticks;
+    uint64_t dsp_upcycles;
+    uint32_t hvx_used;
+    uint32_t threads_used;
+    uint32_t vtcm_used;
+    int32_t  status;
+} erhai_llm_lm_head_out_t;
 
 /* Turbo HMX 32x32 FP16 peak MAC probe (ERHAI_LLM_METHOD_HMX_BENCH) */
 typedef struct {

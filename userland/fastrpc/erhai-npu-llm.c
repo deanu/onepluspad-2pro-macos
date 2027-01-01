@@ -1331,12 +1331,199 @@ static uint32_t lm_head_argmax(lm_head_pool_t *p, const float *x_in,
     return bid;
 }
 
+static void ggml_dequant_q6_k_row(const uint8_t *row, uint32_t dim, float *out) {
+    uint32_t nblk = dim >> 8;
+    for (uint32_t b = 0u; b < nblk; ++b) {
+        const uint8_t *blk = row + (size_t)b * 210u;
+        const uint8_t *ql = blk;
+        const uint8_t *qh = blk + 128u;
+        const int8_t  *sc = (const int8_t *)(blk + 192u);
+        uint16_t d_u16 = (uint16_t)((uint16_t)blk[208] | ((uint16_t)blk[209] << 8));
+        float d = erhai_fp16_to_fp32(d_u16);
+        float *yb = out + (size_t)b * 256u;
+        for (uint32_t n = 0u; n < 2u; ++n) {
+            float *yn = yb + (size_t)n * 128u;
+            for (uint32_t l = 0u; l < 32u; ++l) {
+                uint32_t is = l >> 4;
+                uint8_t ql0 = ql[l], ql1 = ql[l + 32u], qhv = qh[l];
+                int32_t q1 = (int32_t)((ql0 & 0x0Fu) | ((qhv & 0x03u) << 4)) - 32;
+                int32_t q2 = (int32_t)((ql1 & 0x0Fu) | (((qhv >> 2) & 0x03u) << 4)) - 32;
+                int32_t q3 = (int32_t)((ql0 >> 4)    | (((qhv >> 4) & 0x03u) << 4)) - 32;
+                int32_t q4 = (int32_t)((ql1 >> 4)    | (((qhv >> 6) & 0x03u) << 4)) - 32;
+                yn[l +  0u] = d * (float)sc[is + 0u] * (float)q1;
+                yn[l + 32u] = d * (float)sc[is + 2u] * (float)q2;
+                yn[l + 64u] = d * (float)sc[is + 4u] * (float)q3;
+                yn[l + 96u] = d * (float)sc[is + 6u] * (float)q4;
+            }
+            ql += 64u;
+            qh += 32u;
+            sc += 8u;
+        }
+    }
+}
+
+static void ggml_dequant_any_row(const uint8_t *base, uint32_t ggml_type,
+                                 uint32_t row_id, uint32_t dim, float *out) {
+    if (ggml_type == ERHAI_GGML_TYPE_Q6_K) {
+        size_t row_bytes = (size_t)(dim >> 8) * 210u;
+        ggml_dequant_q6_k_row(base + (size_t)row_id * row_bytes, dim, out);
+    } else {
+        ggml_dequant_embed_row(base, ggml_type, row_id, dim, out);
+    }
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint32_t       src_type;
+    uint8_t       *dst_v128;
+    uint32_t       vocab;
+    uint32_t       vocab_pad;
+    uint32_t       dim;
+    uint32_t       dst_quant;
+    uint32_t       g0;
+    uint32_t       g1;
+} lm_repack_task_t;
+
+static void *lm_repack_v128_worker(void *varg) {
+    const lm_repack_task_t *t = (const lm_repack_task_t *)varg;
+    uint32_t dim = t->dim;
+    uint32_t nb = dim >> 5;
+    uint32_t nb_full = nb & ~31u;
+    uint32_t tail_sub = (nb & 31u) >> 3;
+    size_t group_bytes = erhai_llm_v128_group_bytes(dim, t->dst_quant);
+    float *rows = (float *)malloc((size_t)4u * dim * sizeof(float));
+    if (!rows) return NULL;
+
+    for (uint32_t g = t->g0; g < t->g1; ++g) {
+        for (uint32_t rr = 0u; rr < 4u; ++rr) {
+            uint32_t r = (g << 2) + rr;
+            float *rf = rows + (size_t)rr * dim;
+            if (r < t->vocab) {
+                ggml_dequant_any_row(t->src, t->src_type, r, dim, rf);
+            } else {
+                memset(rf, 0, (size_t)dim * sizeof(float));
+            }
+        }
+        uint8_t *out = t->dst_v128 + (size_t)g * group_bytes;
+        if (t->dst_quant == ERHAI_QUANT_Q4_0) {
+            uint16_t d_blk[4][32];
+            uint8_t  q_blk[4][32 * 16];
+            for (uint32_t b0 = 0u; b0 < nb; b0 += 32u) {
+                uint32_t ncur = (b0 < nb_full) ? 32u : (tail_sub * 8u);
+                uint32_t nsub = (b0 < nb_full) ? 4u  : tail_sub;
+                for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                    const float *rf = rows + (size_t)rr * dim;
+                    for (uint32_t bi = 0u; bi < ncur; ++bi) {
+                        const float *xb = rf + (size_t)(b0 + bi) * 32u;
+                        float amax = 0.0f;
+                        for (uint32_t k = 0u; k < 32u; ++k) {
+                            float a = fabsf(xb[k]);
+                            if (a > amax) amax = a;
+                        }
+                        float d = amax / 7.0f;
+                        float id = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+                        d_blk[rr][bi] = erhai_fp32_to_fp16(d);
+                        uint8_t *qd = q_blk[rr] + (size_t)bi * 16u;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            int q0 = (int)lrintf(xb[k] * id) + 8;
+                            int q1 = (int)lrintf(xb[k + 16u] * id) + 8;
+                            if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                            if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                            qd[k] = (uint8_t)((uint32_t)q0 | ((uint32_t)q1 << 4));
+                        }
+                    }
+                    for (uint32_t bi = ncur; bi < 32u; ++bi) d_blk[rr][bi] = 0u;
+                    memcpy(out, d_blk[rr], 64u);
+                    out += 64u;
+                }
+                for (uint32_t m = 0u; m < nsub; ++m) {
+                    for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                        memcpy(out, q_blk[rr] + (size_t)m * 128u, 128u);
+                        out += 128u;
+                    }
+                }
+            }
+        } else {
+            uint16_t d_blk[4][32];
+            int8_t   q_blk[4][32 * 32];
+            for (uint32_t b0 = 0u; b0 < nb; b0 += 32u) {
+                uint32_t ncur = (b0 < nb_full) ? 32u : (tail_sub * 8u);
+                uint32_t nsub = (b0 < nb_full) ? 8u  : (tail_sub * 2u);
+                for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                    const float *rf = rows + (size_t)rr * dim;
+                    for (uint32_t bi = 0u; bi < ncur; ++bi) {
+                        const float *xb = rf + (size_t)(b0 + bi) * 32u;
+                        float amax = 0.0f;
+                        for (uint32_t k = 0u; k < 32u; ++k) {
+                            float a = fabsf(xb[k]);
+                            if (a > amax) amax = a;
+                        }
+                        float d = amax / 127.0f;
+                        float id = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+                        d_blk[rr][bi] = erhai_fp32_to_fp16(d);
+                        int8_t *qd = q_blk[rr] + (size_t)bi * 32u;
+                        for (uint32_t k = 0u; k < 32u; ++k) {
+                            int qv = (int)lrintf(xb[k] * id);
+                            if (qv < -127) qv = -127; else if (qv > 127) qv = 127;
+                            qd[k] = (int8_t)qv;
+                        }
+                    }
+                    for (uint32_t bi = ncur; bi < 32u; ++bi) d_blk[rr][bi] = 0u;
+                    memcpy(out, d_blk[rr], 64u);
+                    out += 64u;
+                }
+                for (uint32_t m = 0u; m < nsub; ++m) {
+                    for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                        memcpy(out, q_blk[rr] + (size_t)m * 128u, 128u);
+                        out += 128u;
+                    }
+                }
+            }
+        }
+    }
+    free(rows);
+    return NULL;
+}
+
+static void repack_lm_head_to_v128_mt(const uint8_t *src, uint32_t src_type,
+                                      uint8_t *dst_v128, uint32_t vocab, uint32_t vocab_pad,
+                                      uint32_t dim, uint32_t dst_quant, uint32_t nth) {
+    if (src_type == ERHAI_GGML_TYPE_Q4_0 && dst_quant == ERHAI_QUANT_Q4_0 && vocab == vocab_pad) {
+        erhai_llm_repack_ggml_q4_0_to_v128(src, dst_v128, vocab, dim);
+        return;
+    }
+    uint32_t n_groups = vocab_pad >> 2;
+    if (nth < 1u) nth = 1u;
+    if (nth > ERHAI_LM_HEAD_THREADS) nth = ERHAI_LM_HEAD_THREADS;
+    if (n_groups < nth) nth = n_groups ? n_groups : 1u;
+    pthread_t th[ERHAI_LM_HEAD_THREADS];
+    lm_repack_task_t tasks[ERHAI_LM_HEAD_THREADS];
+    uint32_t chunk = (n_groups + nth - 1u) / nth;
+    for (uint32_t i = 0u; i < nth; ++i) {
+        uint32_t g0 = i * chunk;
+        uint32_t g1 = g0 + chunk;
+        if (g0 > n_groups) g0 = n_groups;
+        if (g1 > n_groups) g1 = n_groups;
+        tasks[i].src = src;
+        tasks[i].src_type = src_type;
+        tasks[i].dst_v128 = dst_v128;
+        tasks[i].vocab = vocab;
+        tasks[i].vocab_pad = vocab_pad;
+        tasks[i].dim = dim;
+        tasks[i].dst_quant = dst_quant;
+        tasks[i].g0 = g0;
+        tasks[i].g1 = g1;
+        pthread_create(&th[i], NULL, lm_repack_v128_worker, &tasks[i]);
+    }
+    for (uint32_t i = 0u; i < nth; ++i) pthread_join(th[i], NULL);
+}
+
 static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
                         int bench_gguf, const char *prompt, const char *sys_prompt,
                         int raw_prompt, uint32_t max_new_tokens,
                         uint32_t n_prefill, uint32_t n_decode, int rounds,
                         uint32_t prefill_threads, uint32_t decode_threads,
-                        int disable_hmx, int verify_cpu) {
+                        int disable_hmx, int verify_cpu, int lm_head_mode) {
     int fd = open(gguf_path, O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "cannot open GGUF %s: %s\n", gguf_path, strerror(errno));
@@ -1419,14 +1606,24 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     if (n_prefill + n_decode + 64u > max_seq) max_seq = n_prefill + n_decode + 64u;
     if (max_new_tokens + 256u > max_seq) max_seq = max_new_tokens + 256u;
 
+    uint32_t lm_vocab_pad = (vocab + 3u) & ~3u;
+    uint32_t lm_quant = (lm_head_mode == 1) ? ERHAI_QUANT_Q8_0 : ERHAI_QUANT_Q4_0;
+    int use_cdsp_lm_head = (lm_head_mode != 2) && erhai_llm_can_v128_4row_quant(lm_vocab_pad, dim, lm_quant);
+    size_t lm_head_sz = use_cdsp_lm_head
+                      ? erhai_llm_matrix_bytes(lm_vocab_pad, dim, lm_quant, ERHAI_LAYOUT_V128_4ROW)
+                      : 0u;
+
     size_t norms_cnt = (size_t)2u * n_layers * dim + (size_t)2u * max_seq * (hd / 2u);
     if (has_qkv_bias) {
         norms_cnt += (size_t)n_layers * (dim + 2u * kv_dim);
     }
+    size_t out_norm_off = norms_cnt;
+    norms_cnt += (size_t)dim;
     size_t kv_cnt = (size_t)n_layers * 2u * max_seq * kv_dim;
     uint32_t max_batch_tok = (n_prefill > 256u) ? n_prefill : 256u;
 
-    dma_buf_t cfg_b, attn_b, ffn_b, ffn_dn_b, norms_b, hidden_b, kv_b, st_b, scratch_b;
+    dma_buf_t cfg_b, attn_b, ffn_b, ffn_dn_b, lm_head_b, norms_b, hidden_b, kv_b, st_b, scratch_b;
+    memset(&lm_head_b, 0, sizeof(lm_head_b));
     memset(&scratch_b, 0, sizeof(scratch_b));
     if (dma_buf_alloc(r, &cfg_b, sizeof(erhai_llm_step_cfg_t), SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &attn_b, total_attn_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
@@ -1439,6 +1636,13 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         fprintf(stderr, "[GGUF-NPU] DMA allocation failed\n");
         erhai_gguf_free(&g); munmap((void *)fmap, fsize);
         return -1;
+    }
+    if (use_cdsp_lm_head) {
+        if (dma_buf_alloc(r, &lm_head_b, lm_head_sz, SM8750_FASTRPC_MAP_READ) != 0) {
+            fprintf(stderr, "[GGUF-NPU] warn: lm_head DMA alloc (%.1f MiB) failed, falling back to CPU lm_head\n",
+                    (double)lm_head_sz / (1024.0 * 1024.0));
+            use_cdsp_lm_head = 0;
+        }
     }
 
     size_t prefill_scratch_sz = (size_t)128u * ((size_t)dim + 2u * hidden) * sizeof(float)
@@ -1541,6 +1745,18 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             }
         }
     }
+    const uint8_t *emb_data = data_base + t_emb->offset;
+    const float *out_norm_w = (const float *)(data_base + t_out_norm->offset);
+    const uint8_t *out_w_data = data_base + t_out_w->offset;
+    memcpy(norms + out_norm_off, out_norm_w, (size_t)dim * sizeof(float));
+    if (use_cdsp_lm_head) {
+        uint64_t t_lm0 = now_us();
+        repack_lm_head_to_v128_mt(out_w_data, t_out_w->ggml_type, (uint8_t *)lm_head_b.buf,
+                                  vocab, lm_vocab_pad, dim, lm_quant, ERHAI_LM_HEAD_THREADS);
+        printf("[GGUF-NPU] Packed CDSP lm_head (%u x %u -> V128_4ROW %s, %.1f MiB) in %.1f ms\n",
+               vocab, dim, (lm_quant == ERHAI_QUANT_Q8_0) ? "Q8_0" : "Q4_0",
+               (double)lm_head_sz / (1024.0 * 1024.0), (double)(now_us() - t_lm0) / 1000.0);
+    }
     printf("[GGUF-NPU] Packed %u layers in %.1f ms (peak_RSS=%.1f MiB)\n",
            n_layers, (double)(now_us() - t_load0) / 1000.0, peak_rss_mib());
 
@@ -1552,10 +1768,11 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     cfg->n_layers = n_layers; cfg->layer_start = 0u; cfg->layer_count = n_layers;
     cfg->weight_quant = ERHAI_QUANT_Q4_0;
     cfg->weight_layout = w_layout;
-    cfg->phase_mask = ERHAI_LLM_PHASE_ALL
-                    | (has_qkv_bias ? ERHAI_LLM_PHASE_QKV_BIAS : 0u)
-                    | (is_qwen ? ERHAI_LLM_PHASE_ROPE_NEOX : 0u)
-                    | (disable_hmx ? ERHAI_LLM_PHASE_DISABLE_HMX : 0u);
+    uint32_t base_phase_mask = ERHAI_LLM_PHASE_ALL
+                             | (has_qkv_bias ? ERHAI_LLM_PHASE_QKV_BIAS : 0u)
+                             | (is_qwen ? ERHAI_LLM_PHASE_ROPE_NEOX : 0u)
+                             | (disable_hmx ? ERHAI_LLM_PHASE_DISABLE_HMX : 0u);
+    cfg->phase_mask = base_phase_mask | (use_cdsp_lm_head ? ERHAI_LLM_PHASE_LM_HEAD : 0u);
     cfg->shared_layer_weights = 0u;
     cfg->use_vtcm = 1u;
     cfg->rms_eps = g.rms_eps;
@@ -1569,18 +1786,26 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     cfg->off_wdown = 0u;
     cfg->ffn_layer_stride = (uint32_t)ffn_up_layer_sz;
     cfg->decode_steps = 1u;
+    if (use_cdsp_lm_head) {
+        cfg->lm_vocab_size = vocab;
+        cfg->lm_vocab_padded = lm_vocab_pad;
+        cfg->lm_weight_quant = lm_quant;
+        cfg->lm_weight_layout = ERHAI_LAYOUT_V128_4ROW;
+        cfg->lm_out_norm_off = (uint32_t)out_norm_off;
+    }
 
-    dma_buf_t ins[5] = { cfg_b, attn_b, ffn_b, norms_b, ffn_dn_b };
-    int n_in = 5;
+    dma_buf_t ins[6] = { cfg_b, attn_b, ffn_b, norms_b, ffn_dn_b, lm_head_b };
+    int n_in = use_cdsp_lm_head ? 6 : 5;
     dma_buf_t outs[4] = { hidden_b, kv_b, st_b, scratch_b };
     int n_out = has_scratch ? 4 : 3;
     erhai_llm_step_stats_t *st = (erhai_llm_step_stats_t *)st_b.buf;
 
-    const uint8_t *emb_data = data_base + t_emb->offset;
-    const float *out_norm_w = (const float *)(data_base + t_out_norm->offset);
-    const uint8_t *out_w_data = data_base + t_out_w->offset;
+    int need_cpu_lm = (!use_cdsp_lm_head || verify_cpu);
     lm_head_pool_t lm_pool;
-    lm_head_pool_init(&lm_pool, out_w_data, t_out_w->ggml_type, vocab, dim, ERHAI_LM_HEAD_THREADS);
+    memset(&lm_pool, 0, sizeof(lm_pool));
+    if (need_cpu_lm) {
+        lm_head_pool_init(&lm_pool, out_w_data, t_out_w->ggml_type, vocab, dim, ERHAI_LM_HEAD_THREADS);
+    }
     float *x_norm_tmp = (float *)malloc((size_t)dim * sizeof(float));
 
     uint32_t dec_nth = (decode_threads > 0u) ? decode_threads : 6u;
@@ -1677,13 +1902,15 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             memset(dec_prof, 0, sizeof(dec_prof));
             uint64_t wbytes = 0;
 
+            uint32_t seed_tok = use_cdsp_lm_head ? st->argmax_token_id
+                              : lm_head_argmax(&lm_pool, dec_seed, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
             hidden_b.len = (size_t)dim * sizeof(float);
             outs[0] = hidden_b;
             cfg->n_threads = dec_nth;
             for (int rd = 0; rd < rounds; ++rd) {
                 memcpy(kv_b.buf, kv_snap, kv_cnt * sizeof(uint16_t));
-                uint32_t cur_tok = lm_head_argmax(&lm_pool, dec_seed, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
-                uint64_t npu_us = 0, lm_us = 0, ticks = 0;
+                uint32_t cur_tok = seed_tok;
+                uint64_t npu_us = 0, lm_us = 0, ticks = 0, lm_ticks = 0;
                 for (uint32_t d = 0u; d < n_decode; ++d) {
                     ggml_dequant_embed_row(emb_data, t_emb->ggml_type, cur_tok, dim, (float *)hidden_b.buf);
                     cfg->seq_pos = n_prefill + d;
@@ -1692,18 +1919,26 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
                     uint64_t t0 = now_us();
                     if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
                     uint64_t t1 = now_us();
-                    cur_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
-                    uint64_t t2 = now_us();
-                    npu_us += (t1 - t0);
-                    lm_us  += (t2 - t1);
-                    ticks  += st->dsp_ticks;
+                    if (use_cdsp_lm_head) {
+                        cur_tok = st->argmax_token_id;
+                        npu_us += (t1 - t0);
+                        ticks  += st->dsp_ticks;
+                        lm_ticks += st->prof_lm_head_ticks;
+                    } else {
+                        cur_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
+                        uint64_t t2 = now_us();
+                        npu_us += (t1 - t0);
+                        lm_us  += (t2 - t1);
+                        ticks  += st->dsp_ticks;
+                    }
                     wbytes = st->weight_bytes_read;
                     for (uint32_t pi = 0u; pi < ERHAI_PROF_COUNT; ++pi) dec_prof[pi] += st->prof_ticks[pi];
                 }
                 dw_1s[rd] = (double)npu_us / 1000.0 / (double)n_decode;
                 dp_1s[rd] = (double)ticks / 19200.0 / (double)n_decode;
                 dw_e2e[rd] = (double)(npu_us + lm_us) / 1000.0 / (double)n_decode;
-                lm_ms_arr[rd] = (double)lm_us / 1000.0 / (double)n_decode;
+                lm_ms_arr[rd] = use_cdsp_lm_head ? ((double)lm_ticks / 19200.0 / (double)n_decode)
+                                                 : ((double)lm_us / 1000.0 / (double)n_decode);
             }
             qsort(dw_1s, (size_t)rounds, sizeof(double), cmp_double);
             qsort(dp_1s, (size_t)rounds, sizeof(double), cmp_double);
@@ -1716,11 +1951,17 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             double lm = pct_sorted(lm_ms_arr, rounds, 50.0);
             double eff_bw = (p1 > 0.0) ? ((double)wbytes / (p1 * 1e6)) : 0.0;
 
-            printf("  [DECODE D=%u, %uT, 100%% NPU 28L]\n", n_decode, dec_nth);
-            printf("    Transformer-only: P50=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | eff_BW=%.2f GB/s\n",
-                   w1, 1000.0 / w1, p1, (p1 > 0.0) ? (1000.0 / p1) : 0.0, eff_bw);
-            printf("    Full-E2E(+lm)   : P50=%.2f ms/tok (%.2f tok/s) | NPU=%.2f ms + lm_head(6T)=%.2f ms\n",
-                   we, 1000.0 / we, w1, lm);
+            printf("  [DECODE D=%u, %uT, 100%% NPU 28L%s]\n", n_decode, dec_nth,
+                   use_cdsp_lm_head ? "+CDSP-lm_head" : "");
+            if (use_cdsp_lm_head) {
+                printf("    Full-E2E(CDSP)  : P50=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | 28L_DSP=%.2f ms + lm_head_DSP=%.2f ms | eff_BW=%.2f GB/s\n",
+                       we, 1000.0 / we, p1, (p1 > 0.0) ? (1000.0 / p1) : 0.0, p1 - lm, lm, eff_bw);
+            } else {
+                printf("    Transformer-only: P50=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | eff_BW=%.2f GB/s\n",
+                       w1, 1000.0 / w1, p1, (p1 > 0.0) ? (1000.0 / p1) : 0.0, eff_bw);
+                printf("    Full-E2E(+lm)   : P50=%.2f ms/tok (%.2f tok/s) | NPU=%.2f ms + lm_head(CPU)=%.2f ms\n",
+                       we, 1000.0 / we, w1, lm);
+            }
             double denom = 19.2 * (double)rounds * (double)n_decode * (double)n_layers;
             printf("    Decode Prof/layer (us): GEMV=%.1f (QKV=%.1f O=%.1f GateUp=%.1f Down=%.1f) | NonGEMV=%.1f (RMS=%.1f Quant=%.1f RoPE+KV=%.1f Attn=%.1f SwiGLU=%.1f Res=%.1f) | Sync=%.1f\n",
                    (double)(dec_prof[ERHAI_PROF_QKV] + dec_prof[ERHAI_PROF_OPROJ] + dec_prof[ERHAI_PROF_GATE_UP] + dec_prof[ERHAI_PROF_DOWN]) / denom,
@@ -1786,11 +2027,17 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         float *last_npu_h = (float *)malloc((size_t)dim * sizeof(float));
         memcpy(last_npu_h, (const float *)hidden_b.buf + (size_t)(n_ptok - 1u) * dim, (size_t)dim * sizeof(float));
         float first_logit = 0.0f;
-        uint32_t next_tok = lm_head_argmax(&lm_pool, last_npu_h, out_norm_w, x_norm_tmp, g.rms_eps, &first_logit);
+        uint32_t next_tok;
+        if (use_cdsp_lm_head) {
+            next_tok = st->argmax_token_id;
+            first_logit = st->argmax_logit;
+        } else {
+            next_tok = lm_head_argmax(&lm_pool, last_npu_h, out_norm_w, x_norm_tmp, g.rms_eps, &first_logit);
+        }
 
         uint32_t *gen_ids = (uint32_t *)malloc((size_t)(max_new_tokens + 1u) * sizeof(uint32_t));
         uint32_t n_gen = 0u;
-        uint64_t dec_npu_us = 0u, dec_lm_us = 0u, dec_ticks = 0u;
+        uint64_t dec_npu_us = 0u, dec_lm_us = 0u, dec_ticks = 0u, dec_lm_ticks = 0u;
 
         printf("Output: ");
         fflush(stdout);
@@ -1817,24 +2064,38 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             uint64_t td0 = now_us();
             if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) break;
             uint64_t td1 = now_us();
-            next_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
-            uint64_t td2 = now_us();
-            dec_npu_us += (td1 - td0);
-            dec_lm_us  += (td2 - td1);
-            dec_ticks  += st->dsp_ticks;
+            if (use_cdsp_lm_head) {
+                next_tok = st->argmax_token_id;
+                dec_npu_us += (td1 - td0);
+                dec_ticks  += st->dsp_ticks;
+                dec_lm_ticks += st->prof_lm_head_ticks;
+            } else {
+                next_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
+                uint64_t td2 = now_us();
+                dec_npu_us += (td1 - td0);
+                dec_lm_us  += (td2 - td1);
+                dec_ticks  += st->dsp_ticks;
+            }
         }
         printf("\n");
         uint32_t dec_steps = (n_gen > 1u) ? (n_gen - 1u) : 1u;
         double e2e_ms = (double)(dec_npu_us + dec_lm_us) / 1000.0 / (double)dec_steps;
         double npu_ms = (double)dec_npu_us / 1000.0 / (double)dec_steps;
-        double lm_ms  = (double)dec_lm_us / 1000.0 / (double)dec_steps;
+        double lm_ms  = use_cdsp_lm_head ? ((double)dec_lm_ticks / 19200.0 / (double)dec_steps)
+                                         : ((double)dec_lm_us / 1000.0 / (double)dec_steps);
         double dsp_ms = (double)dec_ticks / 19200.0 / (double)dec_steps;
         printf("  [GEN STATS] Prefill(%u tok): %.2f ms (%.2f tok/s, pureDSP=%.2f ms / %.2f tok/s)\n",
                n_ptok, pre_ms, (double)n_ptok * 1000.0 / pre_ms,
                pre_pure_ms, (pre_pure_ms > 0.0) ? ((double)n_ptok * 1000.0 / pre_pure_ms) : 0.0);
-        printf("  [GEN STATS] Decode(%u tok): E2E=%.2f ms/tok (%.2f tok/s) | NPU=%.2f ms (%.2f tok/s) + lm_head=%.2f ms | pureDSP=%.2f ms (%.2f tok/s)\n",
-               n_gen, e2e_ms, 1000.0 / e2e_ms, npu_ms, 1000.0 / npu_ms, lm_ms,
-               dsp_ms, (dsp_ms > 0.0) ? (1000.0 / dsp_ms) : 0.0);
+        if (use_cdsp_lm_head) {
+            printf("  [GEN STATS] Decode(%u tok, CDSP-lm_head): E2E=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms (%.2f tok/s) [28L=%.2f + lm_head=%.2f ms]\n",
+                   n_gen, e2e_ms, 1000.0 / e2e_ms,
+                   dsp_ms, (dsp_ms > 0.0) ? (1000.0 / dsp_ms) : 0.0, dsp_ms - lm_ms, lm_ms);
+        } else {
+            printf("  [GEN STATS] Decode(%u tok): E2E=%.2f ms/tok (%.2f tok/s) | NPU=%.2f ms (%.2f tok/s) + lm_head=%.2f ms | pureDSP=%.2f ms (%.2f tok/s)\n",
+                   n_gen, e2e_ms, 1000.0 / e2e_ms, npu_ms, 1000.0 / npu_ms, lm_ms,
+                   dsp_ms, (dsp_ms > 0.0) ? (1000.0 / dsp_ms) : 0.0);
+        }
 
         if (verify_cpu && attn_planar_all && ffn_planar_all) {
             float *x_cpu = (float *)malloc((size_t)n_ptok * dim * sizeof(float));
@@ -1880,13 +2141,14 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         erhai_gguf_bpe_free(&bpe);
     }
 
-    lm_head_pool_destroy(&lm_pool);
+    if (need_cpu_lm) lm_head_pool_destroy(&lm_pool);
     free(x_norm_tmp);
     free(attn_planar_all);
     free(ffn_planar_all);
     dma_buf_free(r, &cfg_b); dma_buf_free(r, &attn_b); dma_buf_free(r, &ffn_b);
     dma_buf_free(r, &ffn_dn_b); dma_buf_free(r, &norms_b); dma_buf_free(r, &hidden_b);
     dma_buf_free(r, &kv_b); dma_buf_free(r, &st_b);
+    if (use_cdsp_lm_head) dma_buf_free(r, &lm_head_b);
     if (has_scratch) dma_buf_free(r, &scratch_b);
     erhai_gguf_free(&g);
     munmap((void *)fmap, fsize);
@@ -1923,8 +2185,8 @@ static int inspect_gguf_file(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *dir = "/var/tmp/npu-n2-3";
-    const char *shell_path = "/var/tmp/npu-n2-3/fastrpc_shell_unsigned_3";
+    const char *dir = "/usr/local/share/erhai-npu";
+    const char *shell_path = "/usr/local/share/erhai-npu/fastrpc_shell_unsigned_3";
     const char *gguf_path = NULL;
     const char *only_model = NULL;
     const char *prompt = NULL;
@@ -1932,6 +2194,7 @@ int main(int argc, char **argv) {
     int bench_gguf = 0;
     int raw_prompt = 0;
     int verify_cpu = 0;
+    int lm_head_mode = 0; /* 0=cdsp_q4_0, 1=cdsp_q8_0, 2=cpu */
     uint32_t max_new_tokens = 64u;
     int mock = 0;
     int quick = 0;
@@ -1952,6 +2215,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--bench-gguf") == 0) bench_gguf = 1;
         else if (strcmp(argv[i], "--raw-prompt") == 0) raw_prompt = 1;
         else if (strcmp(argv[i], "--verify-cpu") == 0) verify_cpu = 1;
+        else if (strcmp(argv[i], "--lm-head-quant") == 0 && i + 1 < argc) {
+            const char *q = argv[++i];
+            if (strcmp(q, "q8_0") == 0 || strcmp(q, "q8") == 0) lm_head_mode = 1;
+            else if (strcmp(q, "cpu") == 0) lm_head_mode = 2;
+            else lm_head_mode = 0;
+        }
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) prefill_threads = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--decode-threads") == 0 && i + 1 < argc) decode_threads = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
@@ -1986,7 +2255,7 @@ int main(int argc, char **argv) {
         reassert_turbo_boost(&rpc);
         int rc = run_gguf_npu(&rpc, gguf_path, bench_gguf, prompt, sys_prompt,
                               raw_prompt, max_new_tokens, n_prefill, n_decode, rounds,
-                              prefill_threads, decode_threads, disable_hmx, verify_cpu);
+                              prefill_threads, decode_threads, disable_hmx, verify_cpu, lm_head_mode);
         llm_rpc_close(&rpc);
         if (rc != 0) return 1;
         printf("\nerhai-npu-llm: GGUF-NPU PASS (peak_RSS=%.1f MiB)\n", peak_rss_mib());

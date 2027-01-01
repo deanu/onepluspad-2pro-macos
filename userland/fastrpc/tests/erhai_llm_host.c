@@ -1780,6 +1780,165 @@ static void test_power_ctrl_off_when_closed_is_noop(void) {
     assert(g_llm_ctx.initialized == 0);
 }
 
+static void test_cdsp_lm_head_argmax(void) {
+    uint64_t h = 0;
+    erhai_remote_arg_t oargs[1] = { {.buf = {&h, sizeof(h)}} };
+    assert(erhai_llm_skel_handle_invoke(0, make_sc(ERHAI_LLM_METHOD_OPEN, 0, 1), oargs) == 0);
+
+    const uint32_t dim = 1536u;       /* Qwen2.5-1.5B dim (1024 + 2*256 tail) */
+    const uint32_t vocab = 131u;      /* Non-multiple of 4 to verify padding mask */
+    const uint32_t vocab_pad = 132u;
+    const uint32_t winner = 97u;
+    uint32_t rng = 0x51A7C0DEu;
+
+    float *w_f32 = (float *)malloc((size_t)vocab_pad * dim * sizeof(float));
+    float *x_f32 = (float *)malloc((size_t)dim * sizeof(float));
+    float *norm_w = (float *)malloc((size_t)dim * sizeof(float));
+    float *x_norm = (float *)malloc((size_t)dim * sizeof(float));
+    assert(w_f32 && x_f32 && norm_w && x_norm);
+
+    for (uint32_t k = 0u; k < dim; ++k) {
+        rng = rng * 1664525u + 1013904223u;
+        x_f32[k] = ((float)(int32_t)(rng >> 16) / 32768.0f) * 0.8f;
+        rng = rng * 1664525u + 1013904223u;
+        norm_w[k] = 0.7f + 0.6f * ((float)(rng >> 16) / 65536.0f);
+    }
+    erhai_skel_rmsnorm(x_f32, norm_w, x_norm, dim, 1.0f / (float)dim, 1e-6f);
+
+    for (uint32_t r = 0u; r < vocab; ++r) {
+        for (uint32_t k = 0u; k < dim; ++k) {
+            rng = rng * 1664525u + 1013904223u;
+            w_f32[(size_t)r * dim + k] = ((float)(int32_t)(rng >> 16) / 32768.0f) * 0.08f;
+        }
+    }
+    /* Plant a clear winner at row 97 and a huge trap at padded row 131 (must be ignored!) */
+    for (uint32_t k = 0u; k < dim; ++k) {
+        w_f32[(size_t)winner * dim + k] = (x_norm[k] >= 0.0f) ? 0.35f : -0.35f;
+        w_f32[(size_t)(vocab_pad - 1u) * dim + k] = (x_norm[k] >= 0.0f) ? 1.5f : -1.5f;
+    }
+
+    /* Reference FP32 argmax */
+    uint32_t ref_id = 0u;
+    float ref_val = -1e30f;
+    for (uint32_t r = 0u; r < vocab; ++r) {
+        float s = 0.0f;
+        for (uint32_t k = 0u; k < dim; ++k) s += w_f32[(size_t)r * dim + k] * x_norm[k];
+        if (s > ref_val) { ref_val = s; ref_id = r; }
+    }
+    assert(ref_id == winner);
+
+    /* Test standalone ERHAI_LLM_METHOD_LM_HEAD_ARGMAX for both Q4_0 and Q8_0 in V128_4ROW */
+    const uint32_t quants[2] = { ERHAI_QUANT_Q4_0, ERHAI_QUANT_Q8_0 };
+    for (int qi = 0; qi < 2; ++qi) {
+        uint32_t qt = quants[qi];
+        size_t p_sz = erhai_llm_matrix_bytes(vocab_pad, dim, qt, ERHAI_LAYOUT_PLANAR);
+        size_t v_sz = erhai_llm_matrix_bytes(vocab_pad, dim, qt, ERHAI_LAYOUT_V128_4ROW);
+        uint8_t *wg = (uint8_t *)malloc(p_sz);
+        uint8_t *wp = (uint8_t *)malloc(p_sz);
+        uint8_t *wv = (uint8_t *)malloc(v_sz);
+        assert(wg && wp && wv);
+        if (qt == ERHAI_QUANT_Q4_0) {
+            erhai_llm_quantize_q4_0(w_f32, (erhai_block_q4_0_t *)wg, vocab_pad * dim);
+            erhai_llm_repack_q4_0_ggml_to_planar(wg, wp, vocab_pad, dim);
+            erhai_llm_repack_q4_0_planar_to_v128(wp, wv, vocab_pad, dim);
+        } else {
+            erhai_llm_quantize_q8_0(w_f32, (erhai_block_q8_0_t *)wg, vocab_pad * dim);
+            erhai_llm_repack_q8_0_ggml_to_planar(wg, wp, vocab_pad, dim);
+            erhai_llm_repack_q8_0_planar_to_v128(wp, wv, vocab_pad, dim);
+        }
+        free(wg);
+
+        erhai_llm_lm_head_cfg_t lcfg;
+        memset(&lcfg, 0, sizeof(lcfg));
+        lcfg.dim = dim;
+        lcfg.vocab_size = vocab;
+        lcfg.vocab_padded = vocab_pad;
+        lcfg.quant_type = qt;
+        lcfg.weight_layout = ERHAI_LAYOUT_V128_4ROW;
+        lcfg.n_threads = 6u;
+        lcfg.use_vtcm = 1u;
+        lcfg.apply_rmsnorm = 1u;
+        lcfg.rms_eps = 1e-6f;
+
+        erhai_llm_lm_head_out_t lout;
+        memset(&lout, 0, sizeof(lout));
+        erhai_remote_arg_t largs[5] = {
+            {.buf = {&lcfg, sizeof(lcfg)}},
+            {.buf = {wv, v_sz}},
+            {.buf = {x_f32, dim * sizeof(float)}},
+            {.buf = {norm_w, dim * sizeof(float)}},
+            {.buf = {&lout, sizeof(lout)}}
+        };
+        assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_LM_HEAD_ARGMAX, 4, 1), largs) == 0);
+        assert(lout.status == 0);
+        assert(lout.token_id == ref_id);
+        assert(fabsf(lout.max_logit - ref_val) / (fabsf(ref_val) + 1e-5f) < (qt == ERHAI_QUANT_Q8_0 ? 0.02f : 0.08f));
+
+        /* Also verify fused TRANSFORMER_STEP + ERHAI_LLM_PHASE_LM_HEAD (prefill=4 & decode=1) */
+        const uint32_t hidden = 256u, n_heads = 12u, n_kv = 2u, hd = 128u, kv_dim = n_kv * hd, max_seq = 16u;
+        size_t sz_wq = erhai_llm_matrix_bytes(dim, dim, ERHAI_QUANT_Q4_0, ERHAI_LAYOUT_V128_4ROW);
+        size_t sz_wk = erhai_llm_matrix_bytes(kv_dim, dim, ERHAI_QUANT_Q4_0, ERHAI_LAYOUT_V128_4ROW);
+        size_t sz_wg = erhai_llm_matrix_bytes(hidden, dim, ERHAI_QUANT_Q4_0, ERHAI_LAYOUT_V128_4ROW);
+        size_t sz_wd = erhai_llm_matrix_bytes(dim, hidden, ERHAI_QUANT_Q4_0, ERHAI_LAYOUT_V128_4ROW);
+        uint8_t *attn_v = (uint8_t *)calloc(1, sz_wq + sz_wk + sz_wk + sz_wq);
+        uint8_t *ffn_v  = (uint8_t *)calloc(1, sz_wg + sz_wg);
+        uint8_t *ffn_dn = (uint8_t *)calloc(1, sz_wd);
+        size_t out_norm_off = 2u * dim + 2u * max_seq * (hd / 2u);
+        float *norms = (float *)calloc(out_norm_off + dim, sizeof(float));
+        for (uint32_t k = 0u; k < 2u * dim; ++k) norms[k] = 1.0f;
+        erhai_llm_precompute_rope(norms + 2u * dim, norms + 2u * dim + max_seq * (hd / 2u), max_seq, hd, 1000000.0f);
+        memcpy(norms + out_norm_off, norm_w, dim * sizeof(float));
+
+        /* With zero layer weights, output hidden == input hidden, so fused lm_head argmax == ref_id! */
+        float *h_buf = (float *)calloc(4u * dim, sizeof(float));
+        memcpy(h_buf + 3u * dim, x_f32, dim * sizeof(float));
+        uint16_t *kv = (uint16_t *)calloc(2u * max_seq * kv_dim, sizeof(uint16_t));
+        erhai_llm_step_cfg_t scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.dim = dim; scfg.hidden_dim = hidden;
+        scfg.n_heads = n_heads; scfg.n_kv_heads = n_kv; scfg.head_dim = hd;
+        scfg.max_seq_len = max_seq; scfg.n_layers = 1u; scfg.layer_count = 1u;
+        scfg.seq_pos = 0u; scfg.n_tokens = 4u; scfg.decode_steps = 1u;
+        scfg.weight_quant = ERHAI_QUANT_Q4_0; scfg.weight_layout = ERHAI_LAYOUT_V128_4ROW;
+        scfg.phase_mask = ERHAI_LLM_PHASE_ALL | ERHAI_LLM_PHASE_ROPE_NEOX | ERHAI_LLM_PHASE_LM_HEAD;
+        scfg.n_threads = 6u; scfg.use_vtcm = 1u; scfg.rms_eps = 1e-6f;
+        scfg.off_wk = (uint32_t)sz_wq; scfg.off_wv = (uint32_t)(sz_wq + sz_wk); scfg.off_wo = (uint32_t)(sz_wq + 2u * sz_wk);
+        scfg.off_wup = (uint32_t)sz_wg;
+        scfg.lm_vocab_size = vocab; scfg.lm_vocab_padded = vocab_pad;
+        scfg.lm_weight_quant = qt; scfg.lm_weight_layout = ERHAI_LAYOUT_V128_4ROW;
+        scfg.lm_out_norm_off = (uint32_t)out_norm_off;
+
+        erhai_llm_step_stats_t sst;
+        memset(&sst, 0, sizeof(sst));
+        erhai_remote_arg_t sargs[9] = {
+            {.buf = {&scfg, sizeof(scfg)}},
+            {.buf = {attn_v, sz_wq + sz_wk + sz_wk + sz_wq}},
+            {.buf = {ffn_v, sz_wg + sz_wg}},
+            {.buf = {norms, (out_norm_off + dim) * sizeof(float)}},
+            {.buf = {ffn_dn, sz_wd}},
+            {.buf = {wv, v_sz}},
+            {.buf = {h_buf, 4u * dim * sizeof(float)}},
+            {.buf = {kv, 2u * max_seq * kv_dim * sizeof(uint16_t)}},
+            {.buf = {&sst, sizeof(sst)}}
+        };
+        assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 6, 3), sargs) == 0);
+        assert(sst.status == 0 && sst.argmax_token_id == ref_id);
+
+        /* Decode 1 token */
+        memcpy(h_buf, x_f32, dim * sizeof(float));
+        scfg.seq_pos = 4u; scfg.n_tokens = 1u;
+        sargs[6].buf.nLen = dim * sizeof(float);
+        assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_TRANSFORMER_STEP, 6, 3), sargs) == 0);
+        assert(sst.status == 0 && sst.argmax_token_id == ref_id);
+
+        free(attn_v); free(ffn_v); free(ffn_dn); free(norms); free(h_buf); free(kv);
+        free(wp); free(wv);
+    }
+
+    assert(erhai_llm_skel_handle_invoke(h, make_sc(ERHAI_LLM_METHOD_CLOSE, 0, 0), NULL) == 0);
+    free(w_f32); free(x_f32); free(norm_w); free(x_norm);
+}
+
 int main(void) {
     test_fp16_and_math();
     test_gemv_q4_q8_i8();
@@ -1804,6 +1963,7 @@ int main(void) {
     test_pr07_hmx_prefill_128_tails_planar_and_tok1();
     test_pr10_qwen2_qkv_bias_neox_and_k256_v128();
     test_power_ctrl_off_when_closed_is_noop();
+    test_cdsp_lm_head_argmax();
     printf("erhai_llm_host: ALL PASS\n");
     return 0;
 }

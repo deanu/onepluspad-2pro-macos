@@ -145,6 +145,7 @@ typedef struct {
 typedef struct {
     int                 used;
     uint64_t            program_handle;
+    uint64_t            last_used_us;
     uint32_t            cache_tag;
     uint32_t            cached_vtcm_epoch;
     int                 surface_local_miss;
@@ -172,6 +173,7 @@ typedef struct {
 typedef struct {
     int                  used;
     uint64_t             program_handle;
+    uint64_t             last_used_us;
     int                  surface_local_miss;
     erhai_ml_vis_plan_t  plan;
     uint32_t             num_inputs;
@@ -3976,10 +3978,18 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                     if (!d->ane_mlps[i].used) { slot = &d->ane_mlps[i]; break; }
                 }
                 if (!slot) {
-                    load_rc = ENOSPC;
-                } else {
+                    /* Reclaim least-recently-used slot so leaked MLComputePlan/short-lived clients cannot exhaust slots */
+                    npud_mlp_slot_t *lru = &d->ane_mlps[0];
+                    for (uint32_t i = 1u; i < 16u; ++i) {
+                        if (d->ane_mlps[i].last_used_us < lru->last_used_us) lru = &d->ane_mlps[i];
+                    }
+                    npud_mlp_slot_free_locked(d, lru);
+                    slot = lru;
+                }
+                {
                     memset(slot, 0, sizeof(*slot));
                     slot->used = 1;
+                    slot->last_used_us = npud_now_us();
                     slot->plan = plan;
                     slot->in_bytes  = plan.M * plan.layers[0].K * 2u;
                     slot->out_bytes = plan.M * plan.layers[plan.num_layers - 1u].N * 2u;
@@ -4024,10 +4034,18 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                     if (!d->ane_visions[i].used) { vslot = &d->ane_visions[i]; break; }
                 }
                 if (!vslot) {
-                    load_rc = ENOSPC;
-                } else {
+                    /* Reclaim least-recently-used slot so leaked MLComputePlan/short-lived clients cannot exhaust slots */
+                    npud_vision_slot_t *lru = &d->ane_visions[0];
+                    for (uint32_t i = 1u; i < 8u; ++i) {
+                        if (d->ane_visions[i].last_used_us < lru->last_used_us) lru = &d->ane_visions[i];
+                    }
+                    npud_vision_slot_free_locked(d, lru);
+                    vslot = lru;
+                }
+                {
                     memset(vslot, 0, sizeof(*vslot));
                     vslot->used = 1;
+                    vslot->last_used_us = npud_now_us();
                     uint32_t n_in = (vplan.num_inputs >= 1u && vplan.num_inputs <= ERHAI_ML_VIS_MAX_IO) ? vplan.num_inputs : 1u;
                     uint32_t n_out = (vplan.num_outputs >= 1u && vplan.num_outputs <= ERHAI_ML_VIS_MAX_IO) ? vplan.num_outputs : 1u;
                     vslot->num_inputs = n_in;
@@ -4228,6 +4246,7 @@ static void npud_ane_handle_virt_eval(npud_daemon_t *d, const ErhaiAneBrokerJobO
     if (!slot && !vslot) {
         rc = ENOENT;
     } else if (slot) {
+        slot->last_used_us = t0;
         d->active_dsp_ops++;
         npud_ensure_awake_locked(d);
         uint64_t t_lock = prof ? npud_now_us() : 0ull;
@@ -4289,6 +4308,7 @@ static void npud_ane_handle_virt_eval(npud_daemon_t *d, const ErhaiAneBrokerJobO
         if (req_in != vslot->num_inputs || req_out != vslot->num_outputs) {
             rc = EINVAL;
         } else {
+            vslot->last_used_us = t0;
             d->active_dsp_ops++;
             npud_ensure_awake_locked(d);
             uint64_t t_lock = prof ? npud_now_us() : 0ull;
