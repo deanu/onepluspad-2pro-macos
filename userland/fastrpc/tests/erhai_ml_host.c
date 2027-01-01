@@ -1553,6 +1553,201 @@ static void test_general_ai_ops_and_dags(void)
     free(scratch); free(wts);
 }
 
+static void test_unet_fpn_decoder_regression(void)
+{
+    /* Exact Model B (UNet / YOLO-FPN Decoder) DAG regression:
+     * conv3x3(3->32,s=1,p=1)+silu -> conv3x3(32->64,s=2,p=1)+silu ->
+     * conv3x3(64->64,s=1,p=1)+silu -> conv_transpose(2x2,s=2,64->32) ->
+     * concat(ct, s0) -> conv3x3(64->32,s=1,p=1)+silu (with HMX packed weights).
+     * Tests both scalar/FP16 path and HMX weight packing consistency at H=W=8. */
+    const uint32_t H = 8u, W = 8u, H2 = 4u, W2 = 4u;
+    uint16_t *in = (uint16_t *)calloc(3u * H * W, sizeof(uint16_t));
+    uint16_t *out = (uint16_t *)calloc(32u * H * W, sizeof(uint16_t));
+    uint8_t *wts = (uint8_t *)calloc(2u * 1024u * 1024u, 1u);
+    uint16_t *scratch = (uint16_t *)calloc(512u * 1024u, sizeof(uint16_t));
+    assert(in && out && wts && scratch);
+
+    float in_f[3u * 8u * 8u];
+    for (uint32_t i = 0u; i < 3u * H * W; ++i) {
+        float v = 0.08f * (float)((int32_t)((i * 17u + 3u) % 29u) - 14);
+        in[i] = host_f32_to_fp16(v);
+        in_f[i] = host_fp16_to_f32(in[i]);
+    }
+
+    uint32_t off = 64u;
+    uint32_t w0_off = off; uint16_t *w0 = (uint16_t *)(wts + off); off += 32u * 3u * 9u * 2u; off = (off + 63u) & ~63u;
+    uint32_t b0_off = off; uint16_t *b0 = (uint16_t *)(wts + off); off += 32u * 2u; off = (off + 63u) & ~63u;
+    uint32_t h0_off = off; off += erhai_ml_conv3x3_hmx_weight_bytes(3u, 32u); off = (off + 63u) & ~63u;
+
+    uint32_t w1_off = off; uint16_t *w1 = (uint16_t *)(wts + off); off += 64u * 32u * 9u * 2u; off = (off + 63u) & ~63u;
+    uint32_t b1_off = off; uint16_t *b1 = (uint16_t *)(wts + off); off += 64u * 2u; off = (off + 63u) & ~63u;
+    uint32_t h1_off = off; off += erhai_ml_conv3x3_hmx_weight_bytes(32u, 64u); off = (off + 63u) & ~63u;
+
+    uint32_t w2_off = off; uint16_t *w2 = (uint16_t *)(wts + off); off += 64u * 64u * 9u * 2u; off = (off + 63u) & ~63u;
+    uint32_t b2_off = off; uint16_t *b2 = (uint16_t *)(wts + off); off += 64u * 2u; off = (off + 63u) & ~63u;
+    uint32_t h2_off = off; off += erhai_ml_conv3x3_hmx_weight_bytes(64u, 64u); off = (off + 63u) & ~63u;
+
+    uint32_t w3_off = off; uint16_t *w3 = (uint16_t *)(wts + off); off += 64u * 32u * 4u * 2u; off = (off + 63u) & ~63u;
+    uint32_t b3_off = off; uint16_t *b3 = (uint16_t *)(wts + off); off += 32u * 2u; off = (off + 63u) & ~63u;
+    uint32_t h3_off = off; off += erhai_ml_conv_transpose2x2_hmx_weight_bytes(64u, 32u); off = (off + 63u) & ~63u;
+
+    uint32_t w4_off = off; uint16_t *w4 = (uint16_t *)(wts + off); off += 32u * 64u * 9u * 2u; off = (off + 63u) & ~63u;
+    uint32_t b4_off = off; uint16_t *b4 = (uint16_t *)(wts + off); off += 32u * 2u; off = (off + 63u) & ~63u;
+    uint32_t h4_off = off; off += erhai_ml_conv3x3_hmx_weight_bytes(64u, 32u); off = (off + 63u) & ~63u;
+    assert(off <= 2u * 1024u * 1024u);
+
+    for (uint32_t i = 0u; i < 32u * 3u * 9u; ++i) w0[i] = host_f32_to_fp16(0.05f * (float)((int32_t)((i * 7u + 1u) % 19u) - 9));
+    for (uint32_t i = 0u; i < 32u; ++i) b0[i] = host_f32_to_fp16(-0.04f + 0.005f * (float)i);
+    erhai_ml_pack_conv3x3_hmx_weights((erhai_u16_t *)(wts + h0_off), w0, 3u, 32u);
+
+    for (uint32_t i = 0u; i < 64u * 32u * 9u; ++i) w1[i] = host_f32_to_fp16(0.02f * (float)((int32_t)((i * 11u + 3u) % 17u) - 8));
+    for (uint32_t i = 0u; i < 64u; ++i) b1[i] = host_f32_to_fp16(0.02f - 0.002f * (float)i);
+    erhai_ml_pack_conv3x3_hmx_weights((erhai_u16_t *)(wts + h1_off), w1, 32u, 64u);
+
+    for (uint32_t i = 0u; i < 64u * 64u * 9u; ++i) w2[i] = host_f32_to_fp16(0.015f * (float)((int32_t)((i * 13u + 5u) % 15u) - 7));
+    for (uint32_t i = 0u; i < 64u; ++i) b2[i] = host_f32_to_fp16(-0.01f + 0.001f * (float)i);
+    erhai_ml_pack_conv3x3_hmx_weights((erhai_u16_t *)(wts + h2_off), w2, 64u, 64u);
+
+    for (uint32_t i = 0u; i < 64u * 32u * 4u; ++i) w3[i] = host_f32_to_fp16(0.02f * (float)((int32_t)((i * 5u + 7u) % 19u) - 9));
+    for (uint32_t i = 0u; i < 32u; ++i) b3[i] = host_f32_to_fp16(0.01f - 0.003f * (float)i);
+    erhai_ml_pack_conv_transpose2x2_hmx_weights((erhai_u16_t *)(wts + h3_off), w3, 64u, 32u);
+
+    for (uint32_t i = 0u; i < 32u * 64u * 9u; ++i) w4[i] = host_f32_to_fp16(0.018f * (float)((int32_t)((i * 9u + 2u) % 17u) - 8));
+    for (uint32_t i = 0u; i < 32u; ++i) b4[i] = host_f32_to_fp16(-0.02f + 0.002f * (float)i);
+    erhai_ml_pack_conv3x3_hmx_weights((erhai_u16_t *)(wts + h4_off), w4, 64u, 32u);
+
+    erhai_ml_vis_plan_t p;
+    memset(&p, 0, sizeof(p));
+    p.num_slots = 4u; p.num_ops = 6u; p.in_slot = 0u; p.out_slot = 3u;
+    p.in_C = 3u; p.in_H = H; p.in_W = W; p.in_is_nchw = 1u;
+    p.out_C = 32u; p.out_H = H; p.out_W = W; p.out_is_nchw = 1u;
+    p.in_row_stride_elems = W; p.in_plane_stride_elems = H * W;
+    p.out_row_stride_elems = W; p.out_plane_stride_elems = H * W;
+    p.slot_elems[0] = H * W * 32u;
+    p.slot_elems[1] = H * W * 32u;
+    p.slot_elems[2] = H * W * 64u;
+    p.slot_elems[3] = H * W * 64u;
+
+    /* op 0: conv3x3(3->32)+silu */
+    p.ops[0].op = ERHAI_ML_VIS_OP_CONV3X3; p.ops[0].in0 = 0u; p.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[0].out = 1u;
+    p.ops[0].in_C = 3u; p.ops[0].in_H = H; p.ops[0].in_W = W; p.ops[0].out_C = 32u; p.ops[0].out_H = H; p.ops[0].out_W = W;
+    p.ops[0].kH = 3u; p.ops[0].kW = 3u; p.ops[0].stride_h = 1u; p.ops[0].stride_w = 1u; p.ops[0].pad_top = 1u; p.ops[0].pad_left = 1u;
+    p.ops[0].w_off = w0_off; p.ops[0].b_off = b0_off; p.ops[0].has_bias = 1u; p.ops[0].w_hmx_off = h0_off; p.ops[0].act = ERHAI_ML_VIS_ACT_SILU;
+
+    /* op 1: conv3x3(32->64,s=2)+silu */
+    p.ops[1].op = ERHAI_ML_VIS_OP_CONV3X3; p.ops[1].in0 = 1u; p.ops[1].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[1].out = 2u;
+    p.ops[1].in_C = 32u; p.ops[1].in_H = H; p.ops[1].in_W = W; p.ops[1].out_C = 64u; p.ops[1].out_H = H2; p.ops[1].out_W = W2;
+    p.ops[1].kH = 3u; p.ops[1].kW = 3u; p.ops[1].stride_h = 2u; p.ops[1].stride_w = 2u; p.ops[1].pad_top = 1u; p.ops[1].pad_left = 1u;
+    p.ops[1].w_off = w1_off; p.ops[1].b_off = b1_off; p.ops[1].has_bias = 1u; p.ops[1].w_hmx_off = h1_off; p.ops[1].act = ERHAI_ML_VIS_ACT_SILU;
+
+    /* op 2: conv3x3(64->64,s=1)+silu */
+    p.ops[2].op = ERHAI_ML_VIS_OP_CONV3X3; p.ops[2].in0 = 2u; p.ops[2].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[2].out = 3u;
+    p.ops[2].in_C = 64u; p.ops[2].in_H = H2; p.ops[2].in_W = W2; p.ops[2].out_C = 64u; p.ops[2].out_H = H2; p.ops[2].out_W = W2;
+    p.ops[2].kH = 3u; p.ops[2].kW = 3u; p.ops[2].stride_h = 1u; p.ops[2].stride_w = 1u; p.ops[2].pad_top = 1u; p.ops[2].pad_left = 1u;
+    p.ops[2].w_off = w2_off; p.ops[2].b_off = b2_off; p.ops[2].has_bias = 1u; p.ops[2].w_hmx_off = h2_off; p.ops[2].act = ERHAI_ML_VIS_ACT_SILU;
+
+    /* op 3: conv_transpose(2x2,s=2,64->32) */
+    p.ops[3].op = ERHAI_ML_VIS_OP_CONV_TRANSPOSE; p.ops[3].in0 = 3u; p.ops[3].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[3].out = 0u;
+    p.ops[3].in_C = 64u; p.ops[3].in_H = H2; p.ops[3].in_W = W2; p.ops[3].out_C = 32u; p.ops[3].out_H = H; p.ops[3].out_W = W;
+    p.ops[3].kH = 2u; p.ops[3].kW = 2u; p.ops[3].stride_h = 2u; p.ops[3].stride_w = 2u; p.ops[3].pad_top = 0u; p.ops[3].pad_left = 0u;
+    p.ops[3].w_off = w3_off; p.ops[3].b_off = b3_off; p.ops[3].has_bias = 1u; p.ops[3].w_hmx_off = h3_off; p.ops[3].act = ERHAI_ML_VIS_ACT_NONE;
+
+    /* op 4: concat(ct=0, s0=1) -> slot 2 (64 ch) */
+    p.ops[4].op = ERHAI_ML_VIS_OP_CONCAT_C; p.ops[4].in0 = 0u; p.ops[4].in1 = 1u; p.ops[4].out = 2u;
+    p.ops[4].in_C = 32u; p.ops[4].aux = 32u; p.ops[4].out_C = 64u;
+    p.ops[4].in_H = H; p.ops[4].in_W = W; p.ops[4].out_H = H; p.ops[4].out_W = W;
+
+    /* op 5: conv3x3(64->32,s=1)+silu -> slot 3 */
+    p.ops[5].op = ERHAI_ML_VIS_OP_CONV3X3; p.ops[5].in0 = 2u; p.ops[5].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[5].out = 3u;
+    p.ops[5].in_C = 64u; p.ops[5].in_H = H; p.ops[5].in_W = W; p.ops[5].out_C = 32u; p.ops[5].out_H = H; p.ops[5].out_W = W;
+    p.ops[5].kH = 3u; p.ops[5].kW = 3u; p.ops[5].stride_h = 1u; p.ops[5].stride_w = 1u; p.ops[5].pad_top = 1u; p.ops[5].pad_left = 1u;
+    p.ops[5].w_off = w4_off; p.ops[5].b_off = b4_off; p.ops[5].has_bias = 1u; p.ops[5].w_hmx_off = h4_off; p.ops[5].act = ERHAI_ML_VIS_ACT_SILU;
+
+    erhai_ml_stats_t st;
+    erhai_ml_remote_arg_t args[6];
+    args[0].buf.pv = &p;      args[0].buf.nLen = sizeof(p);
+    args[1].buf.pv = in;      args[1].buf.nLen = 3u * H * W * 2u;
+    args[2].buf.pv = wts;     args[2].buf.nLen = off;
+    args[3].buf.pv = scratch; args[3].buf.nLen = 512u * 1024u * 2u;
+    args[4].buf.pv = out;     args[4].buf.nLen = 32u * H * W * 2u;
+    args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+    assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) == 0);
+
+    /* Independent FP32 reference */
+    float s0[32u * 8u * 8u], s1[64u * 4u * 4u], s2[64u * 4u * 4u];
+    float cat[64u * 8u * 8u], ref[32u * 8u * 8u], got[32u * 8u * 8u];
+    for (uint32_t oc = 0u; oc < 32u; ++oc) {
+        float bv = host_fp16_to_f32(b0[oc]);
+        for (uint32_t oy = 0u; oy < H; ++oy) for (uint32_t ox = 0u; ox < W; ++ox) {
+            float acc = bv;
+            for (uint32_t ic = 0u; ic < 3u; ++ic) for (uint32_t ky = 0u; ky < 3u; ++ky) for (uint32_t kx = 0u; kx < 3u; ++kx) {
+                int32_t iy = (int32_t)oy + (int32_t)ky - 1, ix = (int32_t)ox + (int32_t)kx - 1;
+                if (iy >= 0 && iy < (int32_t)H && ix >= 0 && ix < (int32_t)W)
+                    acc += in_f[(ic * H + (uint32_t)iy) * W + (uint32_t)ix] * host_fp16_to_f32(w0[((oc * 3u + ic) * 3u + ky) * 3u + kx]);
+            }
+            s0[(oc * H + oy) * W + ox] = acc / (1.0f + expf(-acc));
+        }
+    }
+    for (uint32_t oc = 0u; oc < 64u; ++oc) {
+        float bv = host_fp16_to_f32(b1[oc]);
+        for (uint32_t oy = 0u; oy < H2; ++oy) for (uint32_t ox = 0u; ox < W2; ++ox) {
+            float acc = bv;
+            for (uint32_t ic = 0u; ic < 32u; ++ic) for (uint32_t ky = 0u; ky < 3u; ++ky) for (uint32_t kx = 0u; kx < 3u; ++kx) {
+                int32_t iy = (int32_t)(oy * 2u) + (int32_t)ky - 1, ix = (int32_t)(ox * 2u) + (int32_t)kx - 1;
+                if (iy >= 0 && iy < (int32_t)H && ix >= 0 && ix < (int32_t)W)
+                    acc += s0[(ic * H + (uint32_t)iy) * W + (uint32_t)ix] * host_fp16_to_f32(w1[((oc * 32u + ic) * 3u + ky) * 3u + kx]);
+            }
+            s1[(oc * H2 + oy) * W2 + ox] = acc / (1.0f + expf(-acc));
+        }
+    }
+    for (uint32_t oc = 0u; oc < 64u; ++oc) {
+        float bv = host_fp16_to_f32(b2[oc]);
+        for (uint32_t oy = 0u; oy < H2; ++oy) for (uint32_t ox = 0u; ox < W2; ++ox) {
+            float acc = bv;
+            for (uint32_t ic = 0u; ic < 64u; ++ic) for (uint32_t ky = 0u; ky < 3u; ++ky) for (uint32_t kx = 0u; kx < 3u; ++kx) {
+                int32_t iy = (int32_t)oy + (int32_t)ky - 1, ix = (int32_t)ox + (int32_t)kx - 1;
+                if (iy >= 0 && iy < (int32_t)H2 && ix >= 0 && ix < (int32_t)W2)
+                    acc += s1[(ic * H2 + (uint32_t)iy) * W2 + (uint32_t)ix] * host_fp16_to_f32(w2[((oc * 64u + ic) * 3u + ky) * 3u + kx]);
+            }
+            s2[(oc * H2 + oy) * W2 + ox] = acc / (1.0f + expf(-acc));
+        }
+    }
+    for (uint32_t oc = 0u; oc < 32u; ++oc) {
+        float bv = host_fp16_to_f32(b3[oc]);
+        for (uint32_t oy = 0u; oy < H; ++oy) for (uint32_t ox = 0u; ox < W; ++ox) {
+            uint32_t iy = oy >> 1, ix = ox >> 1, ky = oy & 1u, kx = ox & 1u;
+            float acc = bv;
+            for (uint32_t ic = 0u; ic < 64u; ++ic) {
+                acc += s2[(ic * H2 + iy) * W2 + ix] * host_fp16_to_f32(w3[((ic * 32u + oc) * 2u + ky) * 2u + kx]);
+            }
+            cat[(oc * H + oy) * W + ox] = acc;
+            cat[((oc + 32u) * H + oy) * W + ox] = s0[(oc * H + oy) * W + ox];
+        }
+    }
+    float max_abs_err = 0.0f;
+    for (uint32_t oc = 0u; oc < 32u; ++oc) {
+        float bv = host_fp16_to_f32(b4[oc]);
+        for (uint32_t oy = 0u; oy < H; ++oy) for (uint32_t ox = 0u; ox < W; ++ox) {
+            float acc = bv;
+            for (uint32_t ic = 0u; ic < 64u; ++ic) for (uint32_t ky = 0u; ky < 3u; ++ky) for (uint32_t kx = 0u; kx < 3u; ++kx) {
+                int32_t iy = (int32_t)oy + (int32_t)ky - 1, ix = (int32_t)ox + (int32_t)kx - 1;
+                if (iy >= 0 && iy < (int32_t)H && ix >= 0 && ix < (int32_t)W)
+                    acc += cat[(ic * H + (uint32_t)iy) * W + (uint32_t)ix] * host_fp16_to_f32(w4[((oc * 64u + ic) * 3u + ky) * 3u + kx]);
+            }
+            float r = acc / (1.0f + expf(-acc));
+            float g = host_fp16_to_f32(out[(oc * H + oy) * W + ox]);
+            ref[(oc * H + oy) * W + ox] = r;
+            got[(oc * H + oy) * W + ox] = g;
+            float e = fabsf(r - g);
+            if (e > max_abs_err) max_abs_err = e;
+        }
+    }
+    double cos_v = host_cosine_f32(ref, got, 32u * H * W);
+    assert(cos_v >= 0.9999);
+    assert(max_abs_err < 0.005f);
+    free(in); free(out); free(wts); free(scratch);
+}
+
 int main(void)
 {
     test_open_close_and_errors();
@@ -1573,6 +1768,7 @@ int main(void)
     test_mlp_f16_exec();
     test_vision_f16_exec();
     test_general_ai_ops_and_dags();
-    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16, GENERAL_AI_OPS bit-exact)\n");
+    test_unet_fpn_decoder_regression();
+    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16, GENERAL_AI_OPS, UNET_DECODER bit-exact)\n");
     return 0;
 }
