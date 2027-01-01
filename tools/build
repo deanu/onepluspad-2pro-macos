@@ -326,7 +326,15 @@ def power_version():
 
 
 def adsp_version():
-    return driver_key('adsp', board()['adsp'], REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power')
+    return driver_key('adsp', [board()['adsp'], board()['cdsp'], board()['sensors']['reserved']],
+                       REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power',
+                       REPO / 'drivers/common/fastrpc',
+                       REPO / 'drivers/common/ane',
+                       REPO / 'drivers/common/smmu/Sm8750Dsp/CdspStage1.h',
+                       REPO / 'drivers/common/smmu/SmmuStage1Window.h',
+                       REPO / 'drivers/common/smmu/SmmuAsid.h',
+                       REPO / 'drivers/common/smmu/Sm8750SmmuLock.h',
+                       REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h')
 
 
 @functools.cache
@@ -354,7 +362,9 @@ def video_version():
 
 def sensors_version():
     audio = board()['audio']
-    return driver_key('sensors', [board()['sensors'], audio['smmu'], audio['smmu_size']], REPO / 'drivers/soc/sensors')
+    return driver_key('sensors', [board()['sensors'], audio['smmu'], audio['smmu_size']], REPO / 'drivers/soc/sensors',
+                      REPO / 'drivers/common/fastrpc/FastRpcWire.h',
+                      REPO / 'drivers/common/smmu/SmmuStage1Window.h')
 
 
 def bluetooth_version():
