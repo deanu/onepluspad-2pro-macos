@@ -28,6 +28,7 @@ enum {
 /* GGML-compatible quantization type IDs + N6-4 Apple FM LUT Palettization */
 enum {
     ERHAI_QUANT_F32    = 0u,
+    ERHAI_QUANT_F16    = 1u,
     ERHAI_QUANT_Q4_0   = 2u,
     ERHAI_QUANT_Q8_0   = 8u,
     ERHAI_QUANT_Q4_128 = 12u, /* 128-elem HVX super-block (4.125 bpw planar / 2176B V128 chunk) */
@@ -67,8 +68,9 @@ enum {
 #define ERHAI_LLM_PHASE_FORCE_TOK1  (1u << 5) /* Force per-token HVX path (bypass HMX & 4-tok batch) */
 #define ERHAI_LLM_PHASE_ROPE_NEOX   (1u << 6) /* Half-split NeoX RoPE (Qwen2/Qwen2.5) instead of interleaved */
 #define ERHAI_LLM_PHASE_QKV_BIAS    (1u << 7) /* Optional per-layer Q/K/V biases appended after rope_sin */
-#define ERHAI_LLM_PHASE_LM_HEAD     (1u << 8) /* Fused final RMSNorm + CDSP lm_head + on-chip argmax */
-#define ERHAI_LLM_PHASE_ALL         (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
+#define ERHAI_LLM_PHASE_LM_HEAD           (1u << 8) /* Fused final RMSNorm + CDSP lm_head + on-chip argmax */
+#define ERHAI_LLM_PHASE_AUTONOMOUS_DECODE (1u << 9) /* On-chip multi-token autoregressive decode loop */
+#define ERHAI_LLM_PHASE_ALL               (ERHAI_LLM_PHASE_ATTN | ERHAI_LLM_PHASE_FFN_UP | ERHAI_LLM_PHASE_FFN_DOWN)
 
 /* N6-4 LUT Palettization group sizes */
 #define ERHAI_QK_LUT2 512u /* 128B packed 2-bit indices + 8B (4 x fp16) LUT = 136B/group */
@@ -224,6 +226,11 @@ typedef struct {
     uint32_t lm_weight_quant;      /* ERHAI_QUANT_Q4_0 or ERHAI_QUANT_Q8_0 */
     uint32_t lm_weight_layout;     /* ERHAI_LAYOUT_PLANAR or ERHAI_LAYOUT_V128_4ROW */
     uint32_t lm_out_norm_off;      /* float offset of output_norm.weight inside norms_and_rope */
+
+    /* Optional on-chip autonomous multi-token decode (ERHAI_LLM_PHASE_AUTONOMOUS_DECODE) */
+    uint32_t emb_quant_type;       /* ERHAI_QUANT_F32 / F16 / Q4_0 / Q8_0 for in[6] emb_table */
+    uint32_t n_eos_tokens;         /* 0..4 EOS stop token IDs checked after each argmax */
+    uint32_t eos_tokens[4];
 } erhai_llm_step_cfg_t;
 
 typedef struct {

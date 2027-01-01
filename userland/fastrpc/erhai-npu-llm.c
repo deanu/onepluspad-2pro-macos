@@ -1631,9 +1631,11 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     size_t kv_cnt = (size_t)n_layers * 2u * max_seq * kv_dim;
     uint32_t max_batch_tok = (n_prefill > 256u) ? n_prefill : 256u;
 
-    dma_buf_t cfg_b, attn_b, ffn_b, ffn_dn_b, lm_head_b, norms_b, hidden_b, kv_b, st_b, scratch_b;
+    dma_buf_t cfg_b, attn_b, ffn_b, ffn_dn_b, lm_head_b, emb_b, norms_b, hidden_b, kv_b, st_b, scratch_b, tok_out_b;
     memset(&lm_head_b, 0, sizeof(lm_head_b));
+    memset(&emb_b, 0, sizeof(emb_b));
     memset(&scratch_b, 0, sizeof(scratch_b));
+    memset(&tok_out_b, 0, sizeof(tok_out_b));
     if (dma_buf_alloc(r, &cfg_b, sizeof(erhai_llm_step_cfg_t), SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &attn_b, total_attn_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
         dma_buf_alloc(r, &ffn_b, total_ffn_up_sz, SM8750_FASTRPC_MAP_READ) != 0 ||
@@ -1651,6 +1653,29 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             fprintf(stderr, "[GGUF-NPU] warn: lm_head DMA alloc (%.1f MiB) failed, falling back to CPU lm_head\n",
                     (double)lm_head_sz / (1024.0 * 1024.0));
             use_cdsp_lm_head = 0;
+        }
+    }
+
+    uint32_t emb_quant = 0xFFFFFFFFu;
+    size_t emb_row_bytes = 0u;
+    if (t_emb->ggml_type == 0u)      { emb_quant = ERHAI_QUANT_F32;  emb_row_bytes = (size_t)dim * sizeof(float); }
+    else if (t_emb->ggml_type == 1u) { emb_quant = ERHAI_QUANT_F16;  emb_row_bytes = (size_t)dim * sizeof(uint16_t); }
+    else if (t_emb->ggml_type == 2u) { emb_quant = ERHAI_QUANT_Q4_0; emb_row_bytes = (size_t)(dim >> 5) * sizeof(erhai_block_q4_0_t); }
+    else if (t_emb->ggml_type == 8u) { emb_quant = ERHAI_QUANT_Q8_0; emb_row_bytes = (size_t)(dim >> 5) * sizeof(erhai_block_q8_0_t); }
+
+    uint32_t max_auto_toks = (n_decode > max_new_tokens) ? n_decode : max_new_tokens;
+    if (max_auto_toks < 64u) max_auto_toks = 64u;
+    int use_auto_decode = 0;
+    if (use_cdsp_lm_head && emb_quant != 0xFFFFFFFFu && emb_row_bytes > 0u) {
+        size_t emb_sz = (size_t)vocab * emb_row_bytes;
+        if (dma_buf_alloc(r, &emb_b, emb_sz, SM8750_FASTRPC_MAP_READ) == 0 &&
+            dma_buf_alloc(r, &tok_out_b, (size_t)max_auto_toks * sizeof(uint32_t),
+                          SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) == 0) {
+            memcpy(emb_b.buf, data_base + t_emb->offset, emb_sz);
+            use_auto_decode = 1;
+        } else {
+            if (emb_b.buf) dma_buf_free(r, &emb_b);
+            if (tok_out_b.buf) dma_buf_free(r, &tok_out_b);
         }
     }
 
@@ -1802,8 +1827,11 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         cfg->lm_weight_layout = ERHAI_LAYOUT_V128_4ROW;
         cfg->lm_out_norm_off = (uint32_t)out_norm_off;
     }
+    if (use_auto_decode) {
+        cfg->emb_quant_type = emb_quant;
+    }
 
-    dma_buf_t ins[6] = { cfg_b, attn_b, ffn_b, norms_b, ffn_dn_b, lm_head_b };
+    dma_buf_t ins[7] = { cfg_b, attn_b, ffn_b, norms_b, ffn_dn_b, lm_head_b, emb_b };
     int n_in = use_cdsp_lm_head ? 6 : 5;
     dma_buf_t outs[4] = { hidden_b, kv_b, st_b, scratch_b };
     int n_out = has_scratch ? 4 : 3;
@@ -1921,28 +1949,50 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
                 memcpy(kv_b.buf, kv_snap, kv_cnt * sizeof(uint16_t));
                 uint32_t cur_tok = seed_tok;
                 uint64_t npu_us = 0, lm_us = 0, ticks = 0, lm_ticks = 0;
-                for (uint32_t d = 0u; d < n_decode; ++d) {
+                if (use_auto_decode) {
                     ggml_dequant_embed_row(emb_data, t_emb->ggml_type, cur_tok, dim, (float *)hidden_b.buf);
-                    cfg->seq_pos = n_prefill + d;
+                    cfg->phase_mask = base_phase_mask | ERHAI_LLM_PHASE_LM_HEAD | ERHAI_LLM_PHASE_AUTONOMOUS_DECODE;
+                    cfg->seq_pos = n_prefill;
                     cfg->n_tokens = 1u;
-                    cfg->decode_steps = 1u;
+                    cfg->decode_steps = n_decode;
+                    cfg->n_eos_tokens = 0u;
+                    outs[3] = tok_out_b;
                     uint64_t t0 = now_us();
-                    if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
+                    int rc_dec = llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, 7, outs, 4);
                     uint64_t t1 = now_us();
-                    if (use_cdsp_lm_head) {
-                        cur_tok = st->argmax_token_id;
-                        npu_us += (t1 - t0);
-                        ticks  += st->dsp_ticks;
-                        lm_ticks += st->prof_lm_head_ticks;
-                    } else {
-                        cur_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
-                        uint64_t t2 = now_us();
-                        npu_us += (t1 - t0);
-                        lm_us  += (t2 - t1);
-                        ticks  += st->dsp_ticks;
-                    }
-                    wbytes = st->weight_bytes_read;
+                    outs[3] = scratch_b;
+                    cfg->phase_mask = base_phase_mask | ERHAI_LLM_PHASE_LM_HEAD;
+                    if (rc_dec != 0) return -1;
+                    npu_us   = (t1 - t0);
+                    ticks    = st->dsp_ticks;
+                    lm_ticks = st->prof_lm_head_ticks;
+                    uint32_t n_exec = st->tokens_executed ? st->tokens_executed : n_decode;
+                    wbytes   = st->weight_bytes_read / n_exec;
                     for (uint32_t pi = 0u; pi < ERHAI_PROF_COUNT; ++pi) dec_prof[pi] += st->prof_ticks[pi];
+                } else {
+                    for (uint32_t d = 0u; d < n_decode; ++d) {
+                        ggml_dequant_embed_row(emb_data, t_emb->ggml_type, cur_tok, dim, (float *)hidden_b.buf);
+                        cfg->seq_pos = n_prefill + d;
+                        cfg->n_tokens = 1u;
+                        cfg->decode_steps = 1u;
+                        uint64_t t0 = now_us();
+                        if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) return -1;
+                        uint64_t t1 = now_us();
+                        if (use_cdsp_lm_head) {
+                            cur_tok = st->argmax_token_id;
+                            npu_us += (t1 - t0);
+                            ticks  += st->dsp_ticks;
+                            lm_ticks += st->prof_lm_head_ticks;
+                        } else {
+                            cur_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
+                            uint64_t t2 = now_us();
+                            npu_us += (t1 - t0);
+                            lm_us  += (t2 - t1);
+                            ticks  += st->dsp_ticks;
+                        }
+                        wbytes = st->weight_bytes_read;
+                        for (uint32_t pi = 0u; pi < ERHAI_PROF_COUNT; ++pi) dec_prof[pi] += st->prof_ticks[pi];
+                    }
                 }
                 dw_1s[rd] = (double)npu_us / 1000.0 / (double)n_decode;
                 dp_1s[rd] = (double)ticks / 19200.0 / (double)n_decode;
@@ -1962,7 +2012,7 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
             double eff_bw = (p1 > 0.0) ? ((double)wbytes / (p1 * 1e6)) : 0.0;
 
             printf("  [DECODE D=%u, %uT, 100%% NPU 28L%s]\n", n_decode, dec_nth,
-                   use_cdsp_lm_head ? "+CDSP-lm_head" : "");
+                   use_auto_decode ? "+CDSP-lm_head+AUTO" : (use_cdsp_lm_head ? "+CDSP-lm_head" : ""));
             if (use_cdsp_lm_head) {
                 printf("    Full-E2E(CDSP)  : P50=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms/tok (%.2f tok/s) | 28L_DSP=%.2f ms + lm_head_DSP=%.2f ms | eff_BW=%.2f GB/s\n",
                        we, 1000.0 / we, p1, (p1 > 0.0) ? (1000.0 / p1) : 0.0, p1 - lm, lm, eff_bw);
@@ -2019,6 +2069,8 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         memset(kv_b.buf, 0, kv_cnt * sizeof(uint16_t));
         hidden_b.len = (size_t)n_ptok * dim * sizeof(float);
         outs[0] = hidden_b;
+        outs[3] = scratch_b;
+        cfg->phase_mask = base_phase_mask | (use_cdsp_lm_head ? ERHAI_LLM_PHASE_LM_HEAD : 0u);
         cfg->seq_pos = 0u;
         cfg->n_tokens = n_ptok;
         cfg->decode_steps = 1u;
@@ -2049,17 +2101,16 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         uint32_t *gen_ids = (uint32_t *)malloc((size_t)(max_new_tokens + 1u) * sizeof(uint32_t));
         uint32_t n_gen = 0u;
         uint64_t dec_npu_us = 0u, dec_lm_us = 0u, dec_ticks = 0u, dec_lm_ticks = 0u;
+        uint32_t dec_steps = 0u;
 
         printf("Output: ");
         fflush(stdout);
         hidden_b.len = (size_t)dim * sizeof(float);
         outs[0] = hidden_b;
         cfg->n_threads = dec_nth;
-        for (uint32_t step = 0u; step < max_new_tokens; ++step) {
-            if ((int32_t)next_tok == bpe.im_end_id || (int32_t)next_tok == bpe.eot_id ||
-                (g.has_eos && next_tok == g.eos_token_id)) {
-                break;
-            }
+        int first_is_eos = ((int32_t)next_tok == bpe.im_end_id || (int32_t)next_tok == bpe.eot_id ||
+                            (g.has_eos && next_tok == g.eos_token_id));
+        if (use_auto_decode && !first_is_eos && max_new_tokens >= 1u) {
             gen_ids[n_gen++] = next_tok;
             uint8_t piece[256];
             size_t plen = erhai_gguf_bpe_decode_token(&bpe, next_tok, piece, sizeof(piece) - 1u);
@@ -2067,29 +2118,82 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
                 fwrite(piece, 1, plen, stdout);
                 fflush(stdout);
             }
-            if (step + 1u >= max_new_tokens) break;
-            ggml_dequant_embed_row(emb_data, t_emb->ggml_type, next_tok, dim, (float *)hidden_b.buf);
-            cfg->seq_pos = n_ptok + step;
-            cfg->n_tokens = 1u;
-            cfg->decode_steps = 1u;
-            uint64_t td0 = now_us();
-            if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) break;
-            uint64_t td1 = now_us();
-            if (use_cdsp_lm_head) {
-                next_tok = st->argmax_token_id;
-                dec_npu_us += (td1 - td0);
-                dec_ticks  += st->dsp_ticks;
-                dec_lm_ticks += st->prof_lm_head_ticks;
-            } else {
-                next_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
-                uint64_t td2 = now_us();
-                dec_npu_us += (td1 - td0);
-                dec_lm_us  += (td2 - td1);
-                dec_ticks  += st->dsp_ticks;
+            if (max_new_tokens > 1u) {
+                ggml_dequant_embed_row(emb_data, t_emb->ggml_type, next_tok, dim, (float *)hidden_b.buf);
+                uint32_t n_eos = 0u;
+                if (bpe.im_end_id >= 0 && n_eos < 4u) cfg->eos_tokens[n_eos++] = (uint32_t)bpe.im_end_id;
+                if (bpe.eot_id >= 0 && n_eos < 4u)    cfg->eos_tokens[n_eos++] = (uint32_t)bpe.eot_id;
+                if (g.has_eos && n_eos < 4u)          cfg->eos_tokens[n_eos++] = g.eos_token_id;
+                cfg->n_eos_tokens = n_eos;
+                cfg->phase_mask = base_phase_mask | ERHAI_LLM_PHASE_LM_HEAD | ERHAI_LLM_PHASE_AUTONOMOUS_DECODE;
+                cfg->seq_pos = n_ptok;
+                cfg->n_tokens = 1u;
+                cfg->decode_steps = max_new_tokens - 1u;
+                outs[3] = tok_out_b;
+                uint64_t td0 = now_us();
+                int rc_gen = llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, 7, outs, 4);
+                uint64_t td1 = now_us();
+                outs[3] = scratch_b;
+                cfg->phase_mask = base_phase_mask | ERHAI_LLM_PHASE_LM_HEAD;
+                if (rc_gen == 0) {
+                    dec_npu_us   = (td1 - td0);
+                    dec_ticks    = st->dsp_ticks;
+                    dec_lm_ticks = st->prof_lm_head_ticks;
+                    dec_steps    = st->tokens_executed;
+                    const uint32_t *out_ids = (const uint32_t *)tok_out_b.buf;
+                    for (uint32_t gi = 0u; gi < dec_steps && n_gen < max_new_tokens; ++gi) {
+                        uint32_t tid = out_ids[gi];
+                        if ((int32_t)tid == bpe.im_end_id || (int32_t)tid == bpe.eot_id ||
+                            (g.has_eos && tid == g.eos_token_id)) {
+                            break;
+                        }
+                        gen_ids[n_gen++] = tid;
+                        plen = erhai_gguf_bpe_decode_token(&bpe, tid, piece, sizeof(piece) - 1u);
+                        if (plen > 0u) {
+                            fwrite(piece, 1, plen, stdout);
+                        }
+                    }
+                    fflush(stdout);
+                }
+            }
+        } else {
+            for (uint32_t step = 0u; step < max_new_tokens; ++step) {
+                if ((int32_t)next_tok == bpe.im_end_id || (int32_t)next_tok == bpe.eot_id ||
+                    (g.has_eos && next_tok == g.eos_token_id)) {
+                    break;
+                }
+                gen_ids[n_gen++] = next_tok;
+                uint8_t piece[256];
+                size_t plen = erhai_gguf_bpe_decode_token(&bpe, next_tok, piece, sizeof(piece) - 1u);
+                if (plen > 0u) {
+                    fwrite(piece, 1, plen, stdout);
+                    fflush(stdout);
+                }
+                if (step + 1u >= max_new_tokens) break;
+                ggml_dequant_embed_row(emb_data, t_emb->ggml_type, next_tok, dim, (float *)hidden_b.buf);
+                cfg->seq_pos = n_ptok + step;
+                cfg->n_tokens = 1u;
+                cfg->decode_steps = 1u;
+                uint64_t td0 = now_us();
+                if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, 3) != 0) break;
+                uint64_t td1 = now_us();
+                dec_steps++;
+                if (use_cdsp_lm_head) {
+                    next_tok = st->argmax_token_id;
+                    dec_npu_us += (td1 - td0);
+                    dec_ticks  += st->dsp_ticks;
+                    dec_lm_ticks += st->prof_lm_head_ticks;
+                } else {
+                    next_tok = lm_head_argmax(&lm_pool, (const float *)hidden_b.buf, out_norm_w, x_norm_tmp, g.rms_eps, NULL);
+                    uint64_t td2 = now_us();
+                    dec_npu_us += (td1 - td0);
+                    dec_lm_us  += (td2 - td1);
+                    dec_ticks  += st->dsp_ticks;
+                }
             }
         }
         printf("\n");
-        uint32_t dec_steps = (n_gen > 1u) ? (n_gen - 1u) : 1u;
+        if (dec_steps == 0u) dec_steps = 1u;
         double e2e_ms = (double)(dec_npu_us + dec_lm_us) / 1000.0 / (double)dec_steps;
         double npu_ms = (double)dec_npu_us / 1000.0 / (double)dec_steps;
         double lm_ms  = use_cdsp_lm_head ? ((double)dec_lm_ticks / 19200.0 / (double)dec_steps)
@@ -2099,8 +2203,9 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
                n_ptok, pre_ms, (double)n_ptok * 1000.0 / pre_ms,
                pre_pure_ms, (pre_pure_ms > 0.0) ? ((double)n_ptok * 1000.0 / pre_pure_ms) : 0.0);
         if (use_cdsp_lm_head) {
-            printf("  [GEN STATS] Decode(%u tok, CDSP-lm_head): E2E=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms (%.2f tok/s) [28L=%.2f + lm_head=%.2f ms]\n",
-                   n_gen, e2e_ms, 1000.0 / e2e_ms,
+            printf("  [GEN STATS] Decode(%u tok, %s): E2E=%.2f ms/tok (%.2f tok/s) | pureDSP=%.2f ms (%.2f tok/s) [28L=%.2f + lm_head=%.2f ms]\n",
+                   n_gen, use_auto_decode ? "CDSP-lm_head+AUTO" : "CDSP-lm_head",
+                   e2e_ms, 1000.0 / e2e_ms,
                    dsp_ms, (dsp_ms > 0.0) ? (1000.0 / dsp_ms) : 0.0, dsp_ms - lm_ms, lm_ms);
         } else {
             printf("  [GEN STATS] Decode(%u tok): E2E=%.2f ms/tok (%.2f tok/s) | NPU=%.2f ms (%.2f tok/s) + lm_head=%.2f ms | pureDSP=%.2f ms (%.2f tok/s)\n",
@@ -2160,6 +2265,7 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
     dma_buf_free(r, &ffn_dn_b); dma_buf_free(r, &norms_b); dma_buf_free(r, &hidden_b);
     dma_buf_free(r, &kv_b); dma_buf_free(r, &st_b);
     if (use_cdsp_lm_head) dma_buf_free(r, &lm_head_b);
+    if (use_auto_decode) { dma_buf_free(r, &emb_b); dma_buf_free(r, &tok_out_b); }
     if (has_scratch) dma_buf_free(r, &scratch_b);
     erhai_gguf_free(&g);
     munmap((void *)fmap, fsize);
