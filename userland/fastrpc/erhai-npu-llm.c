@@ -569,6 +569,15 @@ static int run_hmx_turbo_probe(llm_rpc_t *r, int quick) {
 }
 
 static void reassert_turbo_boost(llm_rpc_t *r) {
+    if (!r->mock) {
+        struct Sm8750FastRpcControlIn cin;
+        struct Sm8750FastRpcControlOut cout;
+        memset(&cin, 0, sizeof(cin));
+        memset(&cout, 0, sizeof(cout));
+        cin.request = Sm8750FastRpcControlSetPerf;
+        cin.perfLevel = Sm8750FastRpcPerfTurbo;
+        (void)cdsprpc_control(&r->sess, &cin, &cout);
+    }
     dma_buf_t pin_b, pout_b;
     if (dma_buf_alloc(r, &pin_b, sizeof(erhai_llm_power_in_t), SM8750_FASTRPC_MAP_READ) != 0) return;
     if (dma_buf_alloc(r, &pout_b, sizeof(erhai_llm_power_out_t), SM8750_FASTRPC_MAP_READ | SM8750_FASTRPC_MAP_WRITE) != 0) {
@@ -1824,6 +1833,7 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         uint64_t pre_prof[ERHAI_PROF_COUNT];
         memset(pre_prof, 0, sizeof(pre_prof));
 
+        reassert_turbo_boost(r);
         hidden_b.len = (size_t)n_prefill * dim * sizeof(float);
         outs[0] = hidden_b;
         cfg->n_threads = prefill_threads;
@@ -2013,6 +2023,7 @@ static int run_gguf_npu(llm_rpc_t *r, const char *gguf_path,
         cfg->n_tokens = n_ptok;
         cfg->decode_steps = 1u;
         cfg->n_threads = prefill_threads;
+        reassert_turbo_boost(r);
 
         uint64_t tp0 = now_us();
         if (llm_rpc_invoke(r, ERHAI_LLM_METHOD_TRANSFORMER_STEP, ins, n_in, outs, n_out) != 0) {

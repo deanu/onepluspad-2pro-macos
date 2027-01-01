@@ -204,6 +204,39 @@ typedef struct {
     uint32_t                packed_wts_len;
 } npud_compiled_vision_t;
 
+#define NPUD_ESPRESSO_MAX_IO 16u
+
+typedef struct {
+    char     name[128];
+    uint32_t w;
+    uint32_t h;
+    uint32_t c;
+    uint32_t n;
+    uint32_t row_stride;
+    uint32_t plane_stride;
+    uint32_t total_bytes;
+} npud_espresso_tensor_t;
+
+typedef struct {
+    int                    used;
+    uint64_t               program_handle;
+    uint64_t               last_used_us;
+    int                    surface_local_miss;
+    void                  *ctx;
+    void                  *plan;
+    void                  *net_plan;
+    int                    net_idx;
+    uint32_t               num_inputs;
+    uint32_t               num_outputs;
+    npud_espresso_tensor_t inputs[NPUD_ESPRESSO_MAX_IO];
+    npud_espresso_tensor_t outputs[NPUD_ESPRESSO_MAX_IO];
+    void                  *cv_pb;
+    uint8_t               *in_staging;
+    uint32_t               in_staging_cap;
+    uint8_t               *out_staging;
+    uint32_t               out_staging_cap;
+} npud_espresso_slot_t;
+
 typedef struct npud_daemon npud_daemon_t;
 
 typedef struct {
@@ -286,6 +319,7 @@ struct npud_daemon {
     npud_compiled_mlp_t    ane_compiled_mlps[16];
     npud_vision_slot_t     ane_visions[8];
     npud_compiled_vision_t ane_compiled_visions[8];
+    npud_espresso_slot_t   ane_espressos[8];
 };
 
 static int npud_dma_alloc_locked(npud_daemon_t *d, npud_dma_t *m, size_t len, uint32_t flags) {
@@ -2934,6 +2968,139 @@ static npud_vision_slot_t *npud_ane_find_vision_locked(npud_daemon_t *d, uint64_
     return NULL;
 }
 
+/* ---- Espresso v1 (.espresso.net) CPU fallback for system Vision frameworks (e.g. VNClassifyImageRequest) ---- */
+typedef struct { void *plan; int idx; } npud_espresso_network_t;
+typedef struct {
+    void  *data;
+    void  *reserved;
+    size_t dim[4];
+    size_t width, height, channels, batch_number, sequence_length;
+    size_t stride_width, stride_height, stride_channels, stride_batch_number, stride_sequence_length;
+    int    storage_type;
+} npud_espresso_buffer_t;
+
+typedef struct {
+    int    loaded;
+    void  *(*create_ctx)(int, int);
+    void  *(*create_plan)(void *, int);
+    int    (*add_net)(void *, const char *, int, npud_espresso_network_t *);
+    int    (*plan_build)(void *);
+    const char *(*get_in)(npud_espresso_network_t, int);
+    const char *(*get_out)(npud_espresso_network_t, int);
+    int    (*query_dims)(npud_espresso_network_t, const char *, size_t[4]);
+    int    (*bind_cvpb)(npud_espresso_network_t, const char *, uint64_t, void *);
+    int    (*bind_buf)(npud_espresso_network_t, const char *, npud_espresso_buffer_t *, int, int, int);
+    int    (*exec_sync)(void *);
+    int    (*plan_destroy)(void *);
+    int    (*ctx_destroy)(void *);
+    int32_t (*cvpb_create)(CFAllocatorRef, size_t, size_t, uint32_t, CFDictionaryRef, void **);
+    int32_t (*cvpb_lock)(void *, uint64_t);
+    int32_t (*cvpb_unlock)(void *, uint64_t);
+    void  *(*cvpb_base)(void *);
+    size_t (*cvpb_bpr)(void *);
+    void   (*cvpb_release)(void *);
+    CFStringRef *k_cvpb_iosurf_key;
+} npud_espresso_api_t;
+
+static npud_espresso_api_t g_espresso_api;
+
+static int npud_espresso_init_api(void) {
+    if (g_espresso_api.loaded > 0) return 0;
+    if (g_espresso_api.loaded < 0) return ENOTSUP;
+    void *eh = dlopen("/System/Library/PrivateFrameworks/Espresso.framework/Espresso", RTLD_LAZY);
+    void *ch = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+    if (!eh || !ch) { g_espresso_api.loaded = -1; return ENOTSUP; }
+    *(void **)(&g_espresso_api.create_ctx)   = dlsym(eh, "espresso_create_context");
+    *(void **)(&g_espresso_api.create_plan)  = dlsym(eh, "espresso_create_plan");
+    *(void **)(&g_espresso_api.add_net)      = dlsym(eh, "espresso_plan_add_network");
+    *(void **)(&g_espresso_api.plan_build)   = dlsym(eh, "espresso_plan_build");
+    *(void **)(&g_espresso_api.get_in)       = dlsym(eh, "espresso_get_input_blob_name");
+    *(void **)(&g_espresso_api.get_out)      = dlsym(eh, "espresso_get_output_blob_name");
+    *(void **)(&g_espresso_api.query_dims)   = dlsym(eh, "espresso_network_query_blob_dimensions");
+    *(void **)(&g_espresso_api.bind_cvpb)    = dlsym(eh, "espresso_network_bind_cvpixelbuffer");
+    *(void **)(&g_espresso_api.bind_buf)     = dlsym(eh, "espresso_network_bind_buffer");
+    *(void **)(&g_espresso_api.exec_sync)    = dlsym(eh, "espresso_plan_execute_sync");
+    *(void **)(&g_espresso_api.plan_destroy) = dlsym(eh, "espresso_plan_destroy");
+    *(void **)(&g_espresso_api.ctx_destroy)  = dlsym(eh, "espresso_context_destroy");
+    *(void **)(&g_espresso_api.cvpb_create)  = dlsym(ch, "CVPixelBufferCreate");
+    *(void **)(&g_espresso_api.cvpb_lock)    = dlsym(ch, "CVPixelBufferLockBaseAddress");
+    *(void **)(&g_espresso_api.cvpb_unlock)  = dlsym(ch, "CVPixelBufferUnlockBaseAddress");
+    *(void **)(&g_espresso_api.cvpb_base)    = dlsym(ch, "CVPixelBufferGetBaseAddress");
+    *(void **)(&g_espresso_api.cvpb_bpr)     = dlsym(ch, "CVPixelBufferGetBytesPerRow");
+    *(void **)(&g_espresso_api.cvpb_release) = dlsym(ch, "CVPixelBufferRelease");
+    g_espresso_api.k_cvpb_iosurf_key = (CFStringRef *)dlsym(ch, "kCVPixelBufferIOSurfacePropertiesKey");
+    if (!g_espresso_api.create_ctx || !g_espresso_api.create_plan || !g_espresso_api.add_net ||
+        !g_espresso_api.plan_build || !g_espresso_api.get_in || !g_espresso_api.get_out ||
+        !g_espresso_api.query_dims || !g_espresso_api.bind_cvpb || !g_espresso_api.bind_buf ||
+        !g_espresso_api.exec_sync || !g_espresso_api.cvpb_create || !g_espresso_api.cvpb_lock ||
+        !g_espresso_api.cvpb_unlock || !g_espresso_api.cvpb_base || !g_espresso_api.cvpb_bpr ||
+        !g_espresso_api.cvpb_release) {
+        g_espresso_api.loaded = -1;
+        return ENOTSUP;
+    }
+    g_espresso_api.loaded = 1;
+    return 0;
+}
+
+static inline float npud_f16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t m = (uint32_t)(h & 0x3FFu);
+    uint32_t f;
+    if (e == 0u) {
+        if (m == 0u) {
+            f = s;
+        } else {
+            e = 127u - 14u;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            f = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        f = s | 0x7F800000u | (m << 13);
+    } else {
+        f = s | ((e + (127u - 15u)) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+static inline uint16_t npud_f32_to_f16(float val) {
+    uint32_t f;
+    memcpy(&f, &val, sizeof(f));
+    uint16_t s = (uint16_t)((f >> 16) & 0x8000u);
+    int32_t  e = (int32_t)((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = f & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return s;
+        m = (m | 0x800000u) >> (1 - e);
+        return (uint16_t)(s | ((m + 0x1000u) >> 13));
+    }
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13));
+}
+
+static void npud_espresso_slot_free_locked(npud_espresso_slot_t *slot) {
+    if (!slot || !slot->used) return;
+    if (slot->cv_pb && g_espresso_api.cvpb_release) g_espresso_api.cvpb_release(slot->cv_pb);
+    if (slot->plan && g_espresso_api.plan_destroy) g_espresso_api.plan_destroy(slot->plan);
+    if (slot->ctx && g_espresso_api.ctx_destroy) g_espresso_api.ctx_destroy(slot->ctx);
+    free(slot->in_staging);
+    free(slot->out_staging);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static npud_espresso_slot_t *npud_ane_find_espresso_locked(npud_daemon_t *d, uint64_t handle) {
+    if (handle == 0ull) return NULL;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        if (d->ane_espressos[i].used && d->ane_espressos[i].program_handle == handle) {
+            return &d->ane_espressos[i];
+        }
+    }
+    return NULL;
+}
+
 static CFStringRef npud_cf_ane_sym(void *h, const char *sym, CFStringRef fallback) {
     if (h) {
         CFStringRef *p = (CFStringRef *)dlsym(h, sym);
@@ -3525,6 +3692,146 @@ static CFDataRef npud_build_vision_model_attrs_bplist(const erhai_mil_vision_inf
     CFRelease(desc); CFRelease(procMap); CFRelease(procsArr); CFRelease(proc0);
     CFRelease(outIdxArr); CFRelease(inIdxArr); CFRelease(outSymsArr); CFRelease(inSymsArr);
     CFRelease(num0);
+    return json_data;
+}
+
+static CFDataRef npud_build_espresso_model_attrs_bplist(const npud_espresso_slot_t *slot) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_LAZY);
+    CFStringRef kDesc    = npud_cf_ane_sym(h, "kANEFModelDescriptionKey", CFSTR("ANEFModelDescription"));
+    CFStringRef kProcs   = npud_cf_ane_sym(h, "kANEFModelProceduresArrayKey", CFSTR("ANEFModelProcedures"));
+    CFStringRef kInSyms  = npud_cf_ane_sym(h, "kANEFModelInputSymbolsArrayKey", CFSTR("kANEFModelInputSymbolsArrayKey"));
+    CFStringRef kOutSyms = npud_cf_ane_sym(h, "kANEFModelOutputSymbolsArrayKey", CFSTR("kANEFModelOutputSymbolsArrayKey"));
+    CFStringRef kInIdx   = npud_cf_ane_sym(h, "kANEFModelInputSymbolIndexArrayKey", CFSTR("kANEFModelInputSymbolIndexArray"));
+    CFStringRef kOutIdx  = npud_cf_ane_sym(h, "kANEFModelOutputSymbolIndexArrayKey", CFSTR("kANEFModelOutputSymbolIndexArray"));
+    CFStringRef kProcMap = npud_cf_ane_sym(h, "kANEFModelProcedureNameToIDMapKey", CFSTR("kANEFModelProcedureNameToIDMapKey"));
+
+    int32_t zero32 = 0;
+    CFNumberRef num0 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &zero32);
+    CFMutableArrayRef inSymsArr  = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_inputs, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef inIdxArr   = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_inputs, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef liArr      = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_inputs, &kCFTypeArrayCallBacks);
+    for (uint32_t i = 0u; i < slot->num_inputs; ++i) {
+        const npud_espresso_tensor_t *t = &slot->inputs[i];
+        CFStringRef sym = CFStringCreateWithCString(kCFAllocatorDefault, t->name, kCFStringEncodingUTF8);
+        int32_t idx32 = (int32_t)i;
+        CFNumberRef idxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idx32);
+        CFArrayAppendValue(inSymsArr, sym);
+        CFArrayAppendValue(inIdxArr, idxNum);
+        CFMutableDictionaryRef liveIn = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                                  &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(liveIn, CFSTR("Name"), sym);
+        CFDictionarySetValue(liveIn, CFSTR("Symbol"), sym);
+        CFDictionarySetValue(liveIn, CFSTR("Type"), CFSTR("Float16"));
+        npud_cf_dict_set_s32(liveIn, CFSTR("BatchSize"), (int32_t)t->n);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Channels"), (int32_t)t->c);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Height"), (int32_t)t->h);
+        npud_cf_dict_set_s32(liveIn, CFSTR("Width"), (int32_t)t->w);
+        npud_cf_dict_set_s32(liveIn, CFSTR("RowStride"), (int32_t)t->row_stride);
+        npud_cf_dict_set_s32(liveIn, CFSTR("PlaneStride"), (int32_t)t->plane_stride);
+        CFArrayAppendValue(liArr, liveIn);
+        CFRelease(liveIn); CFRelease(idxNum); CFRelease(sym);
+    }
+
+    CFMutableArrayRef outSymsArr = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_outputs, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef outIdxArr  = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_outputs, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef loArr      = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)slot->num_outputs, &kCFTypeArrayCallBacks);
+    for (uint32_t o = 0u; o < slot->num_outputs; ++o) {
+        const npud_espresso_tensor_t *t = &slot->outputs[o];
+        CFStringRef sym = CFStringCreateWithCString(kCFAllocatorDefault, t->name, kCFStringEncodingUTF8);
+        int32_t idx32 = (int32_t)o;
+        CFNumberRef idxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &idx32);
+        CFArrayAppendValue(outSymsArr, sym);
+        CFArrayAppendValue(outIdxArr, idxNum);
+        CFMutableDictionaryRef liveOut = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                   &kCFTypeDictionaryKeyCallBacks,
+                                                                   &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(liveOut, CFSTR("Name"), sym);
+        CFDictionarySetValue(liveOut, CFSTR("Symbol"), sym);
+        CFDictionarySetValue(liveOut, CFSTR("Type"), CFSTR("Float16"));
+        npud_cf_dict_set_s32(liveOut, CFSTR("BatchSize"), (int32_t)t->n);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Channels"), (int32_t)t->c);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Height"), (int32_t)t->h);
+        npud_cf_dict_set_s32(liveOut, CFSTR("Width"), (int32_t)t->w);
+        npud_cf_dict_set_s32(liveOut, CFSTR("RowStride"), (int32_t)t->row_stride);
+        npud_cf_dict_set_s32(liveOut, CFSTR("PlaneStride"), (int32_t)t->plane_stride);
+        CFArrayAppendValue(loArr, liveOut);
+        CFRelease(liveOut); CFRelease(idxNum); CFRelease(sym);
+    }
+
+    CFMutableDictionaryRef proc0 = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                             &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(proc0, kInSyms, inSymsArr);
+    CFDictionarySetValue(proc0, kOutSyms, outSymsArr);
+    CFDictionarySetValue(proc0, kInIdx, inIdxArr);
+    CFDictionarySetValue(proc0, kOutIdx, outIdxArr);
+    CFDictionarySetValue(proc0, CFSTR("ANEFModelProcedureName"), CFSTR("main"));
+    CFDictionarySetValue(proc0, CFSTR("ANEFModelProcedureID"), num0);
+
+    const void *procsVals[1] = { proc0 };
+    CFArrayRef procsArr = CFArrayCreate(kCFAllocatorDefault, procsVals, 1, &kCFTypeArrayCallBacks);
+    CFMutableDictionaryRef procMap = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                               &kCFTypeDictionaryKeyCallBacks,
+                                                               &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(procMap, CFSTR("main"), num0);
+    CFMutableDictionaryRef desc = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                            &kCFTypeDictionaryKeyCallBacks,
+                                                            &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(desc, kInSyms, inSymsArr);
+    CFDictionarySetValue(desc, kOutSyms, outSymsArr);
+    CFDictionarySetValue(desc, kInIdx, inIdxArr);
+    CFDictionarySetValue(desc, kOutIdx, outIdxArr);
+    CFDictionarySetValue(desc, kProcs, procsArr);
+    CFDictionarySetValue(desc, kProcMap, procMap);
+    CFMutableDictionaryRef netSt = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                             &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(netSt, CFSTR("LiveInputList"), liArr);
+    CFDictionarySetValue(netSt, CFSTR("LiveOutputList"), loArr);
+    const void *nsVals[1] = { netSt };
+    CFArrayRef nsArr = CFArrayCreate(kCFAllocatorDefault, nsVals, 1, &kCFTypeArrayCallBacks);
+    CFMutableDictionaryRef root = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                            &kCFTypeDictionaryKeyCallBacks,
+                                                            &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(root, kDesc, desc);
+    CFDictionarySetValue(root, CFSTR("NetworkStatusList"), nsArr);
+
+    CFDataRef json_data = NULL;
+    void *fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    if (fnd && objc) {
+        typedef void *(*get_cls_fn)(const char *);
+        typedef void *(*sel_reg_fn)(const char *);
+        typedef void *(*pool_push_fn)(void);
+        typedef void  (*pool_pop_fn)(void *);
+        typedef void *(*json_send_fn)(void *, void *, void *, unsigned long, void **);
+        get_cls_fn get_cls = (get_cls_fn)dlsym(objc, "objc_getClass");
+        sel_reg_fn sel_reg = (sel_reg_fn)dlsym(objc, "sel_registerName");
+        pool_push_fn ppush = (pool_push_fn)dlsym(objc, "objc_autoreleasePoolPush");
+        pool_pop_fn ppop   = (pool_pop_fn)dlsym(objc, "objc_autoreleasePoolPop");
+        json_send_fn send  = (json_send_fn)dlsym(objc, "objc_msgSend");
+        if (get_cls && sel_reg && ppush && ppop && send) {
+            void *pool = ppush();
+            void *cls = get_cls("NSJSONSerialization");
+            void *sel = sel_reg("dataWithJSONObject:options:error:");
+            if (cls && sel) {
+                void *err = NULL;
+                void *nsd = send(cls, sel, (void *)root, 0ul, &err);
+                if (nsd) {
+                    json_data = (CFDataRef)CFRetain((CFTypeRef)nsd);
+                }
+            }
+            ppop(pool);
+        }
+    }
+    if (!json_data) {
+        json_data = CFPropertyListCreateData(kCFAllocatorDefault, root,
+                                             kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    }
+    CFRelease(root); CFRelease(nsArr); CFRelease(netSt); CFRelease(loArr); CFRelease(liArr);
+    CFRelease(desc); CFRelease(procMap); CFRelease(procsArr); CFRelease(proc0);
+    CFRelease(outIdxArr); CFRelease(inIdxArr); CFRelease(outSymsArr); CFRelease(inSymsArr); CFRelease(num0);
     return json_data;
 }
 
@@ -4127,13 +4434,126 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
         }
         free(packed_wts);
 
+        int is_espresso = 0;
+        npud_espresso_slot_t *loaded_eslot = NULL;
+        if (load_rc != 0) {
+            /* Fallback for system Espresso v1 (.espresso.net) models such as Vision VNClassifyImageRequest */
+            char epath[1024];
+            memset(epath, 0, sizeof(epath));
+            if (npud_cf_dict_get_cstr(req, CFSTR("modelFilePath"), epath, sizeof(epath))) {
+                size_t elen = strlen(epath);
+                if (elen > 13u && strcmp(epath + elen - 13u, ".espresso.net") == 0 &&
+                    access(epath, R_OK) == 0 && npud_espresso_init_api() == 0) {
+                    void *ectx = g_espresso_api.create_ctx(0, -1);
+                    void *eplan = ectx ? g_espresso_api.create_plan(ectx, 0) : NULL;
+                    npud_espresso_network_t enet = { NULL, 0 };
+                    if (eplan && g_espresso_api.add_net(eplan, epath, 65568, &enet) == 0 &&
+                        g_espresso_api.plan_build(eplan) == 0) {
+                        pthread_mutex_lock(&d->dsp_lock);
+                        npud_espresso_slot_t *eslot = NULL;
+                        for (uint32_t i = 0u; i < 8u; ++i) {
+                            if (!d->ane_espressos[i].used) { eslot = &d->ane_espressos[i]; break; }
+                        }
+                        if (!eslot) {
+                            npud_espresso_slot_t *lru = &d->ane_espressos[0];
+                            for (uint32_t i = 1u; i < 8u; ++i) {
+                                if (d->ane_espressos[i].last_used_us < lru->last_used_us) lru = &d->ane_espressos[i];
+                            }
+                            npud_espresso_slot_free_locked(lru);
+                            eslot = lru;
+                        }
+                        memset(eslot, 0, sizeof(*eslot));
+                        eslot->used = 1;
+                        eslot->last_used_us = npud_now_us();
+                        eslot->ctx = ectx;
+                        eslot->plan = eplan;
+                        eslot->net_plan = enet.plan;
+                        eslot->net_idx = enet.idx;
+                        uint32_t max_out_bytes = 4096u;
+                        for (uint32_t ii = 0u; ii < NPUD_ESPRESSO_MAX_IO; ++ii) {
+                            const char *nm = g_espresso_api.get_in(enet, (int)ii);
+                            if (!nm) break;
+                            size_t dm[4] = {1, 1, 1, 1};
+                            g_espresso_api.query_dims(enet, nm, dm);
+                            npud_espresso_tensor_t *t = &eslot->inputs[eslot->num_inputs++];
+                            snprintf(t->name, sizeof(t->name), "%s", nm);
+                            t->w = (uint32_t)(dm[0] ? dm[0] : 1u);
+                            t->h = (uint32_t)(dm[1] ? dm[1] : 1u);
+                            t->c = (uint32_t)(dm[2] ? dm[2] : 1u);
+                            t->n = (uint32_t)(dm[3] ? dm[3] : 1u);
+                            t->row_stride = (t->w * 2u + 63u) & ~63u;
+                            t->plane_stride = t->h * t->row_stride;
+                            t->total_bytes = t->n * t->c * t->plane_stride;
+                        }
+                        for (uint32_t oi = 0u; oi < NPUD_ESPRESSO_MAX_IO; ++oi) {
+                            const char *nm = g_espresso_api.get_out(enet, (int)oi);
+                            if (!nm) break;
+                            size_t dm[4] = {1, 1, 1, 1};
+                            g_espresso_api.query_dims(enet, nm, dm);
+                            npud_espresso_tensor_t *t = &eslot->outputs[eslot->num_outputs++];
+                            snprintf(t->name, sizeof(t->name), "%s", nm);
+                            t->w = (uint32_t)(dm[0] ? dm[0] : 1u);
+                            t->h = (uint32_t)(dm[1] ? dm[1] : 1u);
+                            t->c = (uint32_t)(dm[2] ? dm[2] : 1u);
+                            t->n = (uint32_t)(dm[3] ? dm[3] : 1u);
+                            t->row_stride = (t->w * 2u + 63u) & ~63u;
+                            t->plane_stride = t->h * t->row_stride;
+                            t->total_bytes = t->n * t->c * t->plane_stride;
+                            if (t->total_bytes > max_out_bytes) max_out_bytes = t->total_bytes;
+                        }
+                        if (eslot->num_inputs >= 1u && eslot->num_outputs >= 1u) {
+                            eslot->in_staging_cap = eslot->inputs[0].total_bytes ? eslot->inputs[0].total_bytes : 4096u;
+                            eslot->in_staging = (uint8_t *)malloc(eslot->in_staging_cap);
+                            eslot->out_staging_cap = max_out_bytes;
+                            eslot->out_staging = (uint8_t *)malloc(eslot->out_staging_cap);
+                            if (eslot->inputs[0].c == 3u && eslot->inputs[0].w > 1u && eslot->inputs[0].h > 1u) {
+                                CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+                                    kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+                                    &kCFTypeDictionaryValueCallBacks);
+                                CFDictionaryRef empty = CFDictionaryCreate(
+                                    kCFAllocatorDefault, NULL, NULL, 0,
+                                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                                if (attrs && empty && g_espresso_api.k_cvpb_iosurf_key) {
+                                    CFDictionarySetValue(attrs, *g_espresso_api.k_cvpb_iosurf_key, empty);
+                                }
+                                /* kCVPixelFormatType_32BGRA = 0x42475241 ('BGRA') */
+                                (void)g_espresso_api.cvpb_create(kCFAllocatorDefault,
+                                                                 eslot->inputs[0].w, eslot->inputs[0].h,
+                                                                 0x42475241u, attrs, &eslot->cv_pb);
+                                if (empty) CFRelease(empty);
+                                if (attrs) CFRelease(attrs);
+                            }
+                            if (eslot->in_staging && eslot->out_staging && eslot->cv_pb) {
+                                if (d->next_ane_program_handle < 0x1000ull) d->next_ane_program_handle = 0x1000ull;
+                                eslot->program_handle = ++d->next_ane_program_handle;
+                                handle = eslot->program_handle;
+                                loaded_eslot = eslot;
+                                is_espresso = 1;
+                                load_rc = 0;
+                            } else {
+                                npud_espresso_slot_free_locked(eslot);
+                            }
+                        } else {
+                            npud_espresso_slot_free_locked(eslot);
+                        }
+                        pthread_mutex_unlock(&d->dsp_lock);
+                    } else {
+                        if (eplan && g_espresso_api.plan_destroy) g_espresso_api.plan_destroy(eplan);
+                        if (ectx && g_espresso_api.ctx_destroy) g_espresso_api.ctx_destroy(ectx);
+                    }
+                }
+            }
+        }
+
         if (load_rc == 0 && handle != 0ull) {
             /* Populate ioSIDModelAttributes IOSurface if provided by _ANEVirtualClient */
             uint64_t attr_sid = 0ull;
             if (npud_cf_dict_get_u64(req, CFSTR("ioSIDModelAttributes"), &attr_sid) && attr_sid != 0ull) {
-                CFDataRef attrs = is_vision
-                    ? npud_build_vision_model_attrs_bplist(&vinfo)
-                    : npud_build_mlp_model_attrs_bplist(&info);
+                CFDataRef attrs = is_espresso
+                    ? npud_build_espresso_model_attrs_bplist(loaded_eslot)
+                    : (is_vision
+                        ? npud_build_vision_model_attrs_bplist(&vinfo)
+                        : npud_build_mlp_model_attrs_bplist(&info));
                 if (attrs) {
                     size_t alen = (size_t)CFDataGetLength(attrs);
                     int wrc = npud_write_iosurface(d, job->client_id, (uint32_t)attr_sid,
@@ -4155,7 +4575,12 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
             npud_cf_dict_set_s32(resp, CFSTR("state"), 3);
             npud_cf_dict_set_s32(resp, CFSTR("errorCode"), 0);
             npud_cf_dict_set_s32(resp, CFSTR("errorLength"), 0);
-            if (!is_vision) {
+            if (is_espresso && loaded_eslot) {
+                printf("[erhai-npud] virt-LOAD: handle=0x%llx Espresso-CPU fallback in=%u (%ux%ux%u) out=%u\n",
+                       (unsigned long long)handle, loaded_eslot->num_inputs,
+                       loaded_eslot->inputs[0].c, loaded_eslot->inputs[0].h, loaded_eslot->inputs[0].w,
+                       loaded_eslot->num_outputs);
+            } else if (!is_vision) {
                 printf("[erhai-npud] virt-LOAD: handle=0x%llx MLProgram MLP %u layers [%u,%u]->[%u,%u] packed_wts=%u B\n",
                        (unsigned long long)handle, plan.num_layers,
                        info.batch_m, info.in_k, info.batch_m, info.out_n, packed_wts_len);
@@ -4187,6 +4612,8 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
         if (slot) npud_mlp_slot_free_locked(d, slot);
         npud_vision_slot_t *vslot = npud_ane_find_vision_locked(d, handle);
         if (vslot) npud_vision_slot_free_locked(d, vslot);
+        npud_espresso_slot_t *eslot = npud_ane_find_espresso_locked(d, handle);
+        if (eslot) npud_espresso_slot_free_locked(eslot);
         pthread_mutex_unlock(&d->dsp_lock);
         CFDictionarySetValue(resp, CFSTR("success"), kCFBooleanTrue);
         npud_cf_dict_set_s32(resp, CFSTR("state"), 0);
@@ -4243,8 +4670,102 @@ static void npud_ane_handle_virt_eval(npud_daemon_t *d, const ErhaiAneBrokerJobO
     pthread_mutex_lock(&d->dsp_lock);
     npud_mlp_slot_t *slot = npud_ane_find_mlp_locked(d, ein->program_handle);
     npud_vision_slot_t *vslot = slot ? NULL : npud_ane_find_vision_locked(d, ein->program_handle);
-    if (!slot && !vslot) {
+    npud_espresso_slot_t *eslot = (slot || vslot) ? NULL : npud_ane_find_espresso_locked(d, ein->program_handle);
+    if (!slot && !vslot && !eslot) {
         rc = ENOENT;
+    } else if (eslot) {
+        eslot->last_used_us = t0;
+        uint32_t in_sid = ein->num_inputs ? ein->in_surface_ids[0] : ein->in_surface_id;
+        if (in_sid == 0u) {
+            rc = EINVAL;
+        } else {
+            const npud_espresso_tensor_t *it = &eslot->inputs[0];
+            rc = npud_read_iosurface_into(d, job->client_id, in_sid,
+                                          eslot->in_staging, it->total_bytes,
+                                          &eslot->surface_local_miss);
+            if (rc == 0) {
+                /* Detect input scale ([0,1] vs [0,255]) and pack FP16 (C=3,H,W) -> BGRA CVPixelBuffer */
+                float max_v = 0.0f;
+                uint32_t sample_n = (it->w < 64u) ? it->w : 64u;
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    const uint16_t *row0 = (const uint16_t *)(eslot->in_staging + c * it->plane_stride);
+                    for (uint32_t x = 0u; x < sample_n; ++x) {
+                        float fv = npud_f16_to_f32(row0[x]);
+                        if (fv > max_v) max_v = fv;
+                    }
+                }
+                float scale = (max_v > 0.0f && max_v <= 2.0f) ? 255.0f : 1.0f;
+                if (g_espresso_api.cvpb_lock(eslot->cv_pb, 0ull) == 0) {
+                    uint8_t *base = (uint8_t *)g_espresso_api.cvpb_base(eslot->cv_pb);
+                    size_t bpr = g_espresso_api.cvpb_bpr(eslot->cv_pb);
+                    for (uint32_t y = 0u; y < it->h; ++y) {
+                        const uint16_t *r0 = (const uint16_t *)(eslot->in_staging + 0u * it->plane_stride + y * it->row_stride);
+                        const uint16_t *r1 = (const uint16_t *)(eslot->in_staging + 1u * it->plane_stride + y * it->row_stride);
+                        const uint16_t *r2 = (const uint16_t *)(eslot->in_staging + 2u * it->plane_stride + y * it->row_stride);
+                        uint8_t *dst = base + (size_t)y * bpr;
+                        for (uint32_t x = 0u; x < it->w; ++x) {
+                            float c0 = npud_f16_to_f32(r0[x]) * scale;
+                            float c1 = npud_f16_to_f32(r1[x]) * scale;
+                            float c2 = npud_f16_to_f32(r2[x]) * scale;
+                            int b = (int)(c2 + 0.5f); if (b < 0) b = 0; if (b > 255) b = 255;
+                            int g = (int)(c1 + 0.5f); if (g < 0) g = 0; if (g > 255) g = 255;
+                            int r = (int)(c0 + 0.5f); if (r < 0) r = 0; if (r > 255) r = 255;
+                            dst[x * 4u + 0u] = (uint8_t)b;
+                            dst[x * 4u + 1u] = (uint8_t)g;
+                            dst[x * 4u + 2u] = (uint8_t)r;
+                            dst[x * 4u + 3u] = 255u;
+                        }
+                    }
+                    g_espresso_api.cvpb_unlock(eslot->cv_pb, 0ull);
+                }
+                npud_espresso_network_t enet = { eslot->net_plan, eslot->net_idx };
+                npud_espresso_buffer_t ebufs[NPUD_ESPRESSO_MAX_IO];
+                memset(ebufs, 0, sizeof(ebufs));
+                if (g_espresso_api.bind_cvpb(enet, it->name, 0ull, eslot->cv_pb) != 0) {
+                    rc = EIO;
+                }
+                for (uint32_t oi = 0u; oi < eslot->num_outputs && rc == 0; ++oi) {
+                    if (g_espresso_api.bind_buf(enet, eslot->outputs[oi].name, &ebufs[oi],
+                                                0x20000, 0x10000, 0x10000) != 0) {
+                        rc = EIO;
+                    }
+                }
+                if (rc == 0 && g_espresso_api.exec_sync(eslot->plan) != 0) {
+                    rc = EIO;
+                }
+                if (rc == 0) {
+                    uint32_t req_out = ein->num_outputs ? ein->num_outputs : 1u;
+                    if (req_out > ERHAI_ANE_MAX_IO) req_out = ERHAI_ANE_MAX_IO;
+                    if (req_out > eslot->num_outputs) req_out = eslot->num_outputs;
+                    for (uint32_t oi = 0u; oi < req_out && rc == 0; ++oi) {
+                        uint32_t osid = ein->num_outputs ? ein->out_surface_ids[oi] : ein->out_surface_id;
+                        if (osid == 0u || !ebufs[oi].data) continue;
+                        const npud_espresso_tensor_t *ot = &eslot->outputs[oi];
+                        const float *src = (const float *)ebufs[oi].data;
+                        size_t sc = ebufs[oi].stride_channels ? ebufs[oi].stride_channels : ((size_t)ot->h * ot->w);
+                        size_t sh = ebufs[oi].stride_height ? ebufs[oi].stride_height : (size_t)ot->w;
+                        size_t sw = ebufs[oi].stride_width ? ebufs[oi].stride_width : 1u;
+                        memset(eslot->out_staging, 0, ot->total_bytes);
+                        for (uint32_t c = 0u; c < ot->c; ++c) {
+                            for (uint32_t y = 0u; y < ot->h; ++y) {
+                                uint16_t *dst = (uint16_t *)(eslot->out_staging + c * ot->plane_stride + y * ot->row_stride);
+                                const float *srow = src + (size_t)c * sc + (size_t)y * sh;
+                                for (uint32_t x = 0u; x < ot->w; ++x) {
+                                    dst[x] = npud_f32_to_f16(srow[(size_t)x * sw]);
+                                }
+                            }
+                        }
+                        rc = npud_write_iosurface_fast(d, job->client_id, osid,
+                                                       eslot->out_staging, ot->total_bytes,
+                                                       &eslot->surface_local_miss);
+                    }
+                    if (rc == 0) {
+                        uint64_t t_write = npud_now_us();
+                        comp->result.virt_eval.hw_exec_ns = (t_write - t0) * 1000ull;
+                    }
+                }
+            }
+        }
     } else if (slot) {
         slot->last_used_us = t0;
         d->active_dsp_ops++;
@@ -4510,6 +5031,7 @@ static void *npud_ane_broker_thread(void *arg) {
             free(d->ane_compiled_visions[i].packed_wts);
             memset(&d->ane_compiled_visions[i], 0, sizeof(d->ane_compiled_visions[i]));
         }
+        if (d->ane_espressos[i].used) npud_espresso_slot_free_locked(&d->ane_espressos[i]);
     }
     pthread_mutex_unlock(&d->dsp_lock);
     printf("[erhai-npud] --ane-bridge: broker stopped (completed=%llu failed=%llu)\n",
