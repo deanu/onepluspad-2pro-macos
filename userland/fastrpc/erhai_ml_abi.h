@@ -300,31 +300,38 @@ static inline erhai_u32_t erhai_ml_make_sc(erhai_u32_t method, erhai_u32_t inbuf
 #define ERHAI_ML_VIS_SLOT_NONE   0xFFFFFFFFu
 
 enum {
-    ERHAI_ML_VIS_ACT_NONE      = 0u,
-    ERHAI_ML_VIS_ACT_RELU      = 1u, /* max(0, x) */
-    ERHAI_ML_VIS_ACT_RELU6     = 2u, /* clamp(x, 0, 6) */
-    ERHAI_ML_VIS_ACT_SIGMOID   = 3u, /* 1 / (1 + exp(-x)) */
-    ERHAI_ML_VIS_ACT_SILU      = 4u, /* x * sigmoid(x) */
-    ERHAI_ML_VIS_ACT_HARDSWISH = 5u, /* x * clamp(x + 3, 0, 6) / 6 */
-    ERHAI_ML_VIS_ACT_CLIP      = 6u, /* clamp(x, clip_min, clip_max) */
+    ERHAI_ML_VIS_ACT_NONE       = 0u,
+    ERHAI_ML_VIS_ACT_RELU       = 1u, /* max(0, x) */
+    ERHAI_ML_VIS_ACT_RELU6      = 2u, /* clamp(x, 0, 6) */
+    ERHAI_ML_VIS_ACT_SIGMOID    = 3u, /* 1 / (1 + exp(-x)) */
+    ERHAI_ML_VIS_ACT_SILU       = 4u, /* x * sigmoid(x) */
+    ERHAI_ML_VIS_ACT_HARDSWISH  = 5u, /* x * clamp(x + 3, 0, 6) / 6 */
+    ERHAI_ML_VIS_ACT_CLIP       = 6u, /* clamp(x, clip_min, clip_max) */
+    ERHAI_ML_VIS_ACT_GELU_EXACT = 7u, /* 0.5 * x * (1 + erf(x / sqrt(2))) */
+    ERHAI_ML_VIS_ACT_GELU_TANH  = 8u, /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
 };
 
 enum {
     ERHAI_ML_VIS_OP_CONV3X3          = 1u,  /* 3x3 regular conv (s=1/2), HMX 32x32 FP16 */
     ERHAI_ML_VIS_OP_PW1X1            = 2u,  /* 1x1 pointwise conv, HMX 32x32 FP16 */
     ERHAI_ML_VIS_OP_DW3X3            = 3u,  /* 3x3 depthwise conv (s=1/2), 6xHVX 128B */
-    ERHAI_ML_VIS_OP_ADD              = 4u,  /* elementwise in0 + in1 (residual skip or broadcast) */
-    ERHAI_ML_VIS_OP_MUL              = 5u,  /* elementwise in0 * in1 */
-    ERHAI_ML_VIS_OP_SUB              = 6u,  /* elementwise in0 - in1 */
-    ERHAI_ML_VIS_OP_ACT              = 7u,  /* standalone activation */
+    ERHAI_ML_VIS_OP_ADD              = 4u,  /* elementwise in0 + in1 (residual, 1x1_c broadcast, or scalar) */
+    ERHAI_ML_VIS_OP_MUL              = 5u,  /* elementwise in0 * in1 (or scalar) */
+    ERHAI_ML_VIS_OP_SUB              = 6u,  /* elementwise in0 - in1 (or scalar) */
+    ERHAI_ML_VIS_OP_ACT              = 7u,  /* standalone activation (incl. GELU/SiLU) */
     ERHAI_ML_VIS_OP_GAP              = 8u,  /* GlobalAvgPool [H, W, C] -> [1, 1, C] */
     ERHAI_ML_VIS_OP_AVGPOOL          = 9u,  /* 2D AvgPool */
     ERHAI_ML_VIS_OP_MAXPOOL          = 10u, /* 2D MaxPool */
-    ERHAI_ML_VIS_OP_LINEAR           = 11u, /* [M, K] -> [M, N] FP16 */
-    ERHAI_ML_VIS_OP_SOFTMAX          = 12u, /* Softmax along C */
+    ERHAI_ML_VIS_OP_LINEAR           = 11u, /* [M, K] -> [M, N] FP16 (HMX 32x32 + 6-thread fallback) */
+    ERHAI_ML_VIS_OP_SOFTMAX          = 12u, /* Softmax along C (axis=-1), 6-thread parallel */
     ERHAI_ML_VIS_OP_UPSAMPLE_NEAREST = 13u, /* Nearest-neighbor spatial upsample */
     ERHAI_ML_VIS_OP_RESIZE_BILINEAR  = 14u, /* Bilinear spatial resize */
-    ERHAI_ML_VIS_OP_CONCAT_C         = 15u, /* Channel-axis concat [in0, in1] */
+    ERHAI_ML_VIS_OP_CONCAT_C         = 15u, /* Channel/last-axis concat [in0, in1] */
+    ERHAI_ML_VIS_OP_MATMUL           = 16u, /* Batched/2D FP16 matmul (transpose_x/y, HMX + 6-thread FP32) */
+    ERHAI_ML_VIS_OP_LAYER_NORM       = 17u, /* LayerNorm along C (FP32 acc + gamma/beta/eps, 6-thread) */
+    ERHAI_ML_VIS_OP_CONV_TRANSPOSE   = 18u, /* 2D Transposed Conv (2x2 s=2 HMX + general 6-thread FP32) */
+    ERHAI_ML_VIS_OP_TRANSPOSE        = 19u, /* General 2D/3D/4D permute (6-thread parallel) */
+    ERHAI_ML_VIS_OP_RESHAPE          = 20u, /* Repack pad32 tensor when last dim changes (6-thread) */
 };
 
 typedef struct {
@@ -334,24 +341,27 @@ typedef struct {
     erhai_u32_t out;
     erhai_u32_t in_H;
     erhai_u32_t in_W;
-    erhai_u32_t in_C;      /* in0 channels */
+    erhai_u32_t in_C;      /* in0 channels / last dim */
     erhai_u32_t out_H;
     erhai_u32_t out_W;
-    erhai_u32_t out_C;     /* output channels */
-    erhai_u32_t kH;        /* kernel H or upsample scale H */
-    erhai_u32_t kW;        /* kernel W or upsample scale W */
-    erhai_u32_t stride_h;
-    erhai_u32_t stride_w;
+    erhai_u32_t out_C;     /* output channels / last dim */
+    erhai_u32_t kH;        /* kernel H, upsample scale H, or matmul K */
+    erhai_u32_t kW;        /* kernel W, upsample scale W, or matmul B_cols */
+    erhai_u32_t stride_h;  /* conv stride H, or matmul B_batch */
+    erhai_u32_t stride_w;  /* conv stride W, or matmul B_rows */
     erhai_u32_t pad_top;
     erhai_u32_t pad_left;
     erhai_u32_t act;       /* ERHAI_ML_VIS_ACT_* */
     erhai_u32_t has_bias;
-    erhai_u32_t w_off;     /* raw FP16 weights offset (OIHW for conv/linear, [9, C_pad32] for dw3x3) */
-    erhai_u32_t b_off;     /* FP16 bias[out_C] offset */
+    erhai_u32_t w_off;     /* raw FP16 weights offset (OIHW conv, IOHW conv_transpose, gamma for layer_norm) */
+    erhai_u32_t b_off;     /* FP16 bias[out_C] or layer_norm beta[out_C] offset */
     erhai_u32_t w_hmx_off; /* pre-packed HMX 32x32 Croton tiles offset (0 = none) */
     float       clip_min;
     float       clip_max;
-    erhai_u32_t aux;       /* concat: in1_C; bilinear: align_corners; add/mul/sub: in1_is_1x1_c */
+    erhai_u32_t aux;       /* concat: in1_C; bilinear: align_corners; ew: 1=1x1_c, 2=scalar; matmul: bit0=tx,bit1=ty; ln: bit0=has_gamma; transpose: ndims */
+    float       scalar_val;/* layer_norm epsilon, or scalar operand for add/mul/sub */
+    erhai_u32_t dim_in[4]; /* transpose logical input shape [d0,d1,d2,d3] */
+    erhai_u32_t perm[4];   /* transpose permutation [p0,p1,p2,p3] */
 } erhai_ml_vis_op_t;
 
 typedef struct {
@@ -393,6 +403,41 @@ static inline void erhai_ml_pack_dw3x3_weights(erhai_u16_t *dst_9_cpad,
     for (erhai_u32_t c = 0u; c < C; ++c) {
         for (erhai_u32_t tap = 0u; tap < 9u; ++tap) {
             dst_9_cpad[(erhai_uptr_t)tap * c_pad + c] = src_c9[(erhai_uptr_t)c * 9u + tap];
+        }
+    }
+}
+
+/* Pack 2x2 stride=2 conv_transpose IOHW [Cin, Cout, 2, 2] weights into 4 phase HMX Croton banks */
+static inline erhai_u32_t erhai_ml_conv_transpose2x2_hmx_weight_bytes(erhai_u32_t Cin, erhai_u32_t Cout)
+{
+    return 4u * erhai_ml_linear_hmx_weight_bytes(Cin, Cout);
+}
+
+static inline void erhai_ml_pack_conv_transpose2x2_hmx_weights(erhai_u16_t *dst_croton,
+                                                               const erhai_u16_t *src_iohw,
+                                                               erhai_u32_t Cin,
+                                                               erhai_u32_t Cout)
+{
+    erhai_u32_t kt_cnt = (Cin + 31u) >> 5;
+    erhai_u32_t nt_cnt = (Cout + 31u) >> 5;
+    erhai_u32_t phase_u16 = nt_cnt * kt_cnt * 1024u;
+    for (erhai_u32_t phase = 0u; phase < 4u; ++phase) {
+        erhai_u16_t *pdst = dst_croton + (erhai_uptr_t)phase * phase_u16;
+        for (erhai_u32_t nt = 0u; nt < nt_cnt; ++nt) {
+            for (erhai_u32_t kt = 0u; kt < kt_cnt; ++kt) {
+                erhai_u16_t *tile = pdst + (erhai_uptr_t)(nt * kt_cnt + kt) * 1024u;
+                for (erhai_u32_t i = 0u; i < 1024u; ++i) tile[i] = 0u;
+                for (erhai_u32_t k = 0u; k < 32u; ++k) {
+                    erhai_u32_t ci = kt * 32u + k;
+                    if (ci >= Cin) break;
+                    for (erhai_u32_t n = 0u; n < 32u; ++n) {
+                        erhai_u32_t co = nt * 32u + n;
+                        if (co >= Cout) break;
+                        tile[erhai_ml_croton_idx_hf(k, n)] =
+                            src_iohw[((erhai_uptr_t)ci * Cout + co) * 4u + phase];
+                    }
+                }
+            }
         }
     }
 }

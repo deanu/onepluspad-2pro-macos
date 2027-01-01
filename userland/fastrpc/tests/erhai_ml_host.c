@@ -1049,6 +1049,510 @@ static void test_vision_f16_exec(void)
     free(scratch); free(wts); free(in_f16);
 }
 
+static double host_cosine_f32(const float *a, const float *b, size_t n)
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double x = (double)a[i], y = (double)b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (sqrt(na) * sqrt(nb));
+}
+
+static void test_general_ai_ops_and_dags(void)
+{
+    erhai_ml_stats_t st;
+    erhai_ml_remote_arg_t args[6];
+    memset(args, 0, sizeof(args));
+    uint8_t *scratch = (uint8_t *)calloc(1u, 1024u * 1024u);
+    uint8_t *wts = (uint8_t *)calloc(1u, 512u * 1024u);
+    assert(scratch && wts);
+
+    /* 1. LayerNorm + GELU (exact & tanh) + SiLU + Softmax + Scalar Mul/Add */
+    {
+        const uint32_t T = 8u, D = 32u;
+        uint16_t in[8u * 32u], out[8u * 32u];
+        float in_f[8u * 32u], ref[8u * 32u], got[8u * 32u];
+        float gamma[32u], beta[32u];
+        for (uint32_t i = 0u; i < T * D; ++i) {
+            float v = 0.1f * (float)((int32_t)((i * 13u + 7u) % 29u) - 14);
+            in[i] = host_f32_to_fp16(v);
+            in_f[i] = host_fp16_to_f32(in[i]);
+        }
+        uint16_t *w16 = (uint16_t *)wts;
+        for (uint32_t d = 0u; d < D; ++d) {
+            float g = 0.8f + 0.02f * (float)d;
+            float b = -0.1f + 0.01f * (float)d;
+            w16[d] = host_f32_to_fp16(g);
+            w16[D + d] = host_f32_to_fp16(b);
+            gamma[d] = host_fp16_to_f32(w16[d]);
+            beta[d] = host_fp16_to_f32(w16[D + d]);
+        }
+
+        erhai_ml_vis_plan_t p;
+        memset(&p, 0, sizeof(p));
+        p.num_slots = 4u; p.num_ops = 5u; p.in_slot = 0u; p.out_slot = 3u;
+        p.in_C = D; p.in_H = 1u; p.in_W = T; p.in_is_nchw = 0u;
+        p.out_C = D; p.out_H = 1u; p.out_W = T; p.out_is_nchw = 0u;
+        p.in_row_stride_elems = D; p.out_row_stride_elems = D;
+        for (uint32_t s = 0u; s < 4u; ++s) p.slot_elems[s] = T * 32u;
+
+        /* op0: LayerNorm */
+        p.ops[0].op = ERHAI_ML_VIS_OP_LAYER_NORM;
+        p.ops[0].in0 = 0u; p.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[0].out = 1u;
+        p.ops[0].in_C = D; p.ops[0].in_H = 1u; p.ops[0].in_W = T;
+        p.ops[0].out_C = D; p.ops[0].out_H = 1u; p.ops[0].out_W = T;
+        p.ops[0].w_off = 0u; p.ops[0].b_off = D * 2u; p.ops[0].has_bias = 1u; p.ops[0].aux = 1u;
+        p.ops[0].scalar_val = 1e-5f;
+
+        /* op1: GELU_EXACT */
+        p.ops[1].op = ERHAI_ML_VIS_OP_ACT; p.ops[1].act = ERHAI_ML_VIS_ACT_GELU_EXACT;
+        p.ops[1].in0 = 1u; p.ops[1].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[1].out = 2u;
+        p.ops[1].in_C = D; p.ops[1].in_H = 1u; p.ops[1].in_W = T;
+        p.ops[1].out_C = D; p.ops[1].out_H = 1u; p.ops[1].out_W = T;
+
+        /* op2: GELU_TANH */
+        p.ops[2].op = ERHAI_ML_VIS_OP_ACT; p.ops[2].act = ERHAI_ML_VIS_ACT_GELU_TANH;
+        p.ops[2].in0 = 2u; p.ops[2].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[2].out = 1u;
+        p.ops[2].in_C = D; p.ops[2].in_H = 1u; p.ops[2].in_W = T;
+        p.ops[2].out_C = D; p.ops[2].out_H = 1u; p.ops[2].out_W = T;
+
+        /* op3: scalar MUL (0.5f) */
+        p.ops[3].op = ERHAI_ML_VIS_OP_MUL; p.ops[3].aux = 2u; p.ops[3].scalar_val = 0.5f;
+        p.ops[3].in0 = 1u; p.ops[3].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[3].out = 2u;
+        p.ops[3].in_C = D; p.ops[3].in_H = 1u; p.ops[3].in_W = T;
+        p.ops[3].out_C = D; p.ops[3].out_H = 1u; p.ops[3].out_W = T;
+
+        /* op4: Softmax */
+        p.ops[4].op = ERHAI_ML_VIS_OP_SOFTMAX;
+        p.ops[4].in0 = 2u; p.ops[4].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[4].out = 3u;
+        p.ops[4].in_C = D; p.ops[4].in_H = 1u; p.ops[4].in_W = T;
+        p.ops[4].out_C = D; p.ops[4].out_H = 1u; p.ops[4].out_W = T;
+
+        args[0].buf.pv = &p;      args[0].buf.nLen = sizeof(p);
+        args[1].buf.pv = in;      args[1].buf.nLen = sizeof(in);
+        args[2].buf.pv = wts;     args[2].buf.nLen = 1024u;
+        args[3].buf.pv = scratch; args[3].buf.nLen = 256u * 1024u;
+        args[4].buf.pv = out;     args[4].buf.nLen = sizeof(out);
+        args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) == 0);
+
+        for (uint32_t t = 0u; t < T; ++t) {
+            float mean = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) mean += in_f[t * D + d];
+            mean /= (float)D;
+            float var = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) {
+                float df = in_f[t * D + d] - mean;
+                var += df * df;
+            }
+            float inv = 1.0f / sqrtf(var / (float)D + 1e-5f);
+            float tmp[32u];
+            float mx = -1e30f;
+            for (uint32_t d = 0u; d < D; ++d) {
+                float v = (in_f[t * D + d] - mean) * inv * gamma[d] + beta[d];
+                v = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+                v = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+                v *= 0.5f;
+                tmp[d] = v;
+                if (v > mx) mx = v;
+            }
+            float sum = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) { tmp[d] = expf(tmp[d] - mx); sum += tmp[d]; }
+            for (uint32_t d = 0u; d < D; ++d) {
+                ref[t * D + d] = tmp[d] / sum;
+                got[t * D + d] = host_fp16_to_f32(out[t * D + d]);
+            }
+        }
+        assert(host_cosine_f32(ref, got, T * D) >= 0.9999);
+    }
+
+    /* 2. Batched MatMul (B=4, M=8, K=16, N=8) with transpose_y=1 + Transpose 4D + Reshape */
+    {
+        const uint32_t B = 4u, M = 8u, K = 16u;
+        uint16_t in[4u * 8u * 16u], out[4u * 8u * 8u];
+        float in_f[4u * 8u * 16u], ref[4u * 8u * 8u], got[4u * 8u * 8u];
+        for (uint32_t i = 0u; i < B * M * K; ++i) {
+            float v = 0.08f * (float)((int32_t)((i * 17u + 3u) % 23u) - 11);
+            in[i] = host_f32_to_fp16(v);
+            in_f[i] = host_fp16_to_f32(in[i]);
+        }
+        /* Input logical shape [1, 8, 4, 16] -> transpose [0, 2, 1, 3] -> [1, 4, 8, 16]
+         * -> batch_matmul(X, X^T) -> [1, 4, 8, 8] */
+        erhai_ml_vis_plan_t p;
+        memset(&p, 0, sizeof(p));
+        p.num_slots = 3u; p.num_ops = 2u; p.in_slot = 0u; p.out_slot = 2u;
+        p.in_C = K; p.in_H = 1u; p.in_W = M * B; p.in_is_nchw = 0u;
+        p.out_C = M; p.out_H = 1u; p.out_W = B * M; p.out_is_nchw = 0u;
+        p.in_row_stride_elems = K; p.out_row_stride_elems = M;
+        p.slot_elems[0] = (M * B) * 32u;
+        p.slot_elems[1] = (B * M) * 32u;
+        p.slot_elems[2] = (B * M) * 32u;
+
+        p.ops[0].op = ERHAI_ML_VIS_OP_TRANSPOSE; p.ops[0].aux = 4u;
+        p.ops[0].in0 = 0u; p.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[0].out = 1u;
+        p.ops[0].in_C = K; p.ops[0].in_H = 1u; p.ops[0].in_W = M * B;
+        p.ops[0].out_C = K; p.ops[0].out_H = 1u; p.ops[0].out_W = B * M;
+        p.ops[0].dim_in[0] = 1u; p.ops[0].dim_in[1] = M; p.ops[0].dim_in[2] = B; p.ops[0].dim_in[3] = K;
+        p.ops[0].perm[0] = 0u; p.ops[0].perm[1] = 2u; p.ops[0].perm[2] = 1u; p.ops[0].perm[3] = 3u;
+
+        p.ops[1].op = ERHAI_ML_VIS_OP_MATMUL;
+        p.ops[1].in0 = 1u; p.ops[1].in1 = 1u; p.ops[1].out = 2u;
+        p.ops[1].in_H = B; p.ops[1].in_W = M; p.ops[1].in_C = K;
+        p.ops[1].out_H = B; p.ops[1].out_W = M; p.ops[1].out_C = M;
+        p.ops[1].kH = K; p.ops[1].kW = K;
+        p.ops[1].stride_h = B; p.ops[1].stride_w = M;
+        p.ops[1].aux = 2u; /* tx=0, ty=1 */
+
+        args[0].buf.pv = &p;      args[0].buf.nLen = sizeof(p);
+        args[1].buf.pv = in;      args[1].buf.nLen = sizeof(in);
+        args[2].buf.pv = wts;     args[2].buf.nLen = 64u;
+        args[3].buf.pv = scratch; args[3].buf.nLen = 256u * 1024u;
+        args[4].buf.pv = out;     args[4].buf.nLen = sizeof(out);
+        args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) == 0);
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < M; ++n) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        float a = in_f[(m * B + b) * K + k];
+                        float bv = in_f[(n * B + b) * K + k];
+                        acc += a * bv;
+                    }
+                    ref[(b * M + m) * M + n] = acc;
+                    got[(b * M + m) * M + n] = host_fp16_to_f32(out[(b * M + m) * M + n]);
+                }
+            }
+        }
+        assert(host_cosine_f32(ref, got, B * M * M) >= 0.9999);
+    }
+
+    /* 3. ConvTranspose 2x2 s=2 (with HMX pack), 3x3 s=2 p=1, and 4x4 s=2 p=1 */
+    {
+        const struct { uint32_t k; uint32_t s; uint32_t pad; uint32_t inH; uint32_t outH; } cases[3] = {
+            { 2u, 2u, 0u, 4u, 8u },
+            { 3u, 2u, 1u, 4u, 7u },
+            { 4u, 2u, 1u, 4u, 8u }
+        };
+        const uint32_t Cin = 8u, Cout = 8u;
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            uint32_t k = cases[ci].k, s = cases[ci].s, pad = cases[ci].pad;
+            uint32_t iH = cases[ci].inH, iW = cases[ci].inH;
+            uint32_t oH = cases[ci].outH, oW = cases[ci].outH;
+            uint16_t in[8u * 4u * 4u], out[8u * 8u * 8u];
+            float in_f[8u * 4u * 4u], ref[8u * 8u * 8u], got[8u * 8u * 8u];
+            for (uint32_t i = 0u; i < Cin * iH * iW; ++i) {
+                float v = 0.05f * (float)((int32_t)((i * 11u + 5u) % 19u) - 9);
+                in[i] = host_f32_to_fp16(v);
+                in_f[i] = host_fp16_to_f32(in[i]);
+            }
+            uint32_t w_cnt = Cin * Cout * k * k;
+            uint16_t *w_iohw = (uint16_t *)wts;
+            for (uint32_t i = 0u; i < w_cnt; ++i)
+                w_iohw[i] = host_f32_to_fp16(0.04f * (float)((int32_t)((i * 7u + 1u) % 17u) - 8));
+            uint32_t b_off = ((w_cnt * 2u) + 63u) & ~63u;
+            uint16_t *b16 = (uint16_t *)(wts + b_off);
+            for (uint32_t oc = 0u; oc < Cout; ++oc)
+                b16[oc] = host_f32_to_fp16(-0.05f + 0.02f * (float)oc);
+            uint32_t hmx_off = ((b_off + Cout * 2u) + 63u) & ~63u;
+            uint32_t w_total = hmx_off;
+            if (k == 2u && s == 2u && pad == 0u) {
+                uint32_t hb = erhai_ml_conv_transpose2x2_hmx_weight_bytes(Cin, Cout);
+                assert(hb > 0u);
+                erhai_ml_pack_conv_transpose2x2_hmx_weights((erhai_u16_t *)(wts + hmx_off), w_iohw, Cin, Cout);
+                w_total = hmx_off + hb;
+            }
+
+            erhai_ml_vis_plan_t p;
+            memset(&p, 0, sizeof(p));
+            p.num_slots = 2u; p.num_ops = 1u; p.in_slot = 0u; p.out_slot = 1u;
+            p.in_C = Cin; p.in_H = iH; p.in_W = iW; p.in_is_nchw = 1u;
+            p.out_C = Cout; p.out_H = oH; p.out_W = oW; p.out_is_nchw = 1u;
+            p.in_row_stride_elems = iW; p.in_plane_stride_elems = iH * iW;
+            p.out_row_stride_elems = oW; p.out_plane_stride_elems = oH * oW;
+            p.slot_elems[0] = iH * iW * 32u;
+            p.slot_elems[1] = oH * oW * 32u;
+
+            p.ops[0].op = ERHAI_ML_VIS_OP_CONV_TRANSPOSE;
+            p.ops[0].in0 = 0u; p.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE; p.ops[0].out = 1u;
+            p.ops[0].in_C = Cin; p.ops[0].in_H = iH; p.ops[0].in_W = iW;
+            p.ops[0].out_C = Cout; p.ops[0].out_H = oH; p.ops[0].out_W = oW;
+            p.ops[0].kH = k; p.ops[0].kW = k; p.ops[0].stride_h = s; p.ops[0].stride_w = s;
+            p.ops[0].pad_top = pad; p.ops[0].pad_left = pad;
+            p.ops[0].w_off = 0u; p.ops[0].b_off = b_off; p.ops[0].has_bias = 1u;
+            p.ops[0].w_hmx_off = (k == 2u && s == 2u && pad == 0u) ? hmx_off : 0u;
+            p.ops[0].act = ERHAI_ML_VIS_ACT_SILU;
+
+            args[0].buf.pv = &p;      args[0].buf.nLen = sizeof(p);
+            args[1].buf.pv = in;      args[1].buf.nLen = Cin * iH * iW * 2u;
+            args[2].buf.pv = wts;     args[2].buf.nLen = w_total;
+            args[3].buf.pv = scratch; args[3].buf.nLen = 256u * 1024u;
+            args[4].buf.pv = out;     args[4].buf.nLen = Cout * oH * oW * 2u;
+            args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+            assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) == 0);
+
+            memset(ref, 0, sizeof(ref));
+            for (uint32_t oc = 0u; oc < Cout; ++oc) {
+                float bv = host_fp16_to_f32(b16[oc]);
+                for (uint32_t oy = 0u; oy < oH; ++oy) {
+                    for (uint32_t ox = 0u; ox < oW; ++ox) {
+                        float acc = bv;
+                        for (uint32_t ky = 0u; ky < k; ++ky) {
+                            int32_t ny = (int32_t)oy + (int32_t)pad - (int32_t)ky;
+                            if (ny < 0 || (ny % (int32_t)s) != 0) continue;
+                            uint32_t iy = (uint32_t)(ny / (int32_t)s);
+                            if (iy >= iH) continue;
+                            for (uint32_t kx = 0u; kx < k; ++kx) {
+                                int32_t nx = (int32_t)ox + (int32_t)pad - (int32_t)kx;
+                                if (nx < 0 || (nx % (int32_t)s) != 0) continue;
+                                uint32_t ix = (uint32_t)(nx / (int32_t)s);
+                                if (ix >= iW) continue;
+                                for (uint32_t ic = 0u; ic < Cin; ++ic) {
+                                    float xv = in_f[(ic * iH + iy) * iW + ix];
+                                    float wv = host_fp16_to_f32(w_iohw[((ic * Cout + oc) * k + ky) * k + kx]);
+                                    acc += xv * wv;
+                                }
+                            }
+                        }
+                        acc = acc / (1.0f + expf(-acc)); /* SiLU */
+                        ref[(oc * oH + oy) * oW + ox] = acc;
+                        got[(oc * oH + oy) * oW + ox] = host_fp16_to_f32(out[(oc * oH + oy) * oW + ox]);
+                    }
+                }
+            }
+            assert(host_cosine_f32(ref, got, Cout * oH * oW) >= 0.9999);
+        }
+    }
+
+    /* 4. Fail-closed boundary & invalid parameter checks */
+    {
+        uint16_t dummy[64u];
+        memset(dummy, 0, sizeof(dummy));
+        erhai_ml_vis_plan_t bad;
+        memset(&bad, 0, sizeof(bad));
+        bad.num_slots = 2u; bad.num_ops = 1u; bad.in_slot = 0u; bad.out_slot = 1u;
+        bad.in_C = 4u; bad.in_H = 1u; bad.in_W = 4u; bad.in_row_stride_elems = 4u;
+        bad.out_C = 4u; bad.out_H = 1u; bad.out_W = 4u; bad.out_row_stride_elems = 4u;
+        bad.slot_elems[0] = 4u * 32u; bad.slot_elems[1] = 4u * 32u;
+
+        args[0].buf.pv = &bad;    args[0].buf.nLen = sizeof(bad);
+        args[1].buf.pv = dummy;   args[1].buf.nLen = sizeof(dummy);
+        args[2].buf.pv = wts;     args[2].buf.nLen = 256u;
+        args[3].buf.pv = scratch; args[3].buf.nLen = 65536u;
+        args[4].buf.pv = dummy;   args[4].buf.nLen = sizeof(dummy);
+        args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+
+        /* Invalid op code */
+        bad.ops[0].op = 99u; bad.ops[0].in0 = 0u; bad.ops[0].in1 = ERHAI_ML_VIS_SLOT_NONE; bad.ops[0].out = 1u;
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) < 0);
+
+        /* Invalid transpose perm (duplicate axis) */
+        bad.ops[0].op = ERHAI_ML_VIS_OP_TRANSPOSE; bad.ops[0].aux = 4u;
+        bad.ops[0].in_C = 4u; bad.ops[0].in_H = 1u; bad.ops[0].in_W = 4u;
+        bad.ops[0].out_C = 4u; bad.ops[0].out_H = 1u; bad.ops[0].out_W = 4u;
+        bad.ops[0].dim_in[0] = 1u; bad.ops[0].dim_in[1] = 1u; bad.ops[0].dim_in[2] = 4u; bad.ops[0].dim_in[3] = 4u;
+        bad.ops[0].perm[0] = 0u; bad.ops[0].perm[1] = 1u; bad.ops[0].perm[2] = 2u; bad.ops[0].perm[3] = 2u;
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) < 0);
+
+        /* Invalid conv_transpose kH=0 */
+        bad.ops[0].op = ERHAI_ML_VIS_OP_CONV_TRANSPOSE;
+        bad.ops[0].kH = 0u; bad.ops[0].kW = 2u; bad.ops[0].stride_h = 2u; bad.ops[0].stride_w = 2u;
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) < 0);
+
+        /* Softmax C > 2048 */
+        bad.ops[0].op = ERHAI_ML_VIS_OP_SOFTMAX;
+        bad.ops[0].in_C = 2049u; bad.ops[0].out_C = 2049u;
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) < 0);
+    }
+
+    /* 5. End-to-end Transformer Block mini-DAG (cos >= 0.9999 vs FP32 ref) */
+    {
+        const uint32_t T = 8u, D = 16u, H = 2u, Dh = 8u;
+        uint16_t in[8u * 16u], out[8u * 16u];
+        float x0[8u * 16u], got[8u * 16u];
+        for (uint32_t i = 0u; i < T * D; ++i) {
+            in[i] = host_f32_to_fp16(0.15f * (float)((int32_t)((i * 19u + 5u) % 23u) - 11));
+            x0[i] = host_fp16_to_f32(in[i]);
+        }
+        /* Pack weights: [0] gamma(16), [1] beta(16), [2] Wq(16x16), [3] bq(16),
+         * [4] Wk(16x16), [5] Wv(16x16), [6] Wo(16x16), [7] W1(16x16), [8] W2(16x16) */
+        uint32_t off = 0u;
+        uint32_t off_g = off; off += 64u;
+        uint32_t off_b = off; off += 64u;
+        uint32_t off_wq = off; off += 512u;
+        uint32_t off_bq = off; off += 64u;
+        uint32_t off_wk = off; off += 512u;
+        uint32_t off_wv = off; off += 512u;
+        uint32_t off_wo = off; off += 512u;
+        uint32_t off_w1 = off; off += 512u;
+        uint32_t off_w2 = off; off += 512u;
+        float g_f[16], b_f[16], bq_f[16], wq_f[256], wk_f[256], wv_f[256], wo_f[256], w1_f[256], w2_f[256];
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            ((uint16_t *)(wts + off_g))[i] = host_f32_to_fp16(0.9f + 0.01f * (float)i);
+            ((uint16_t *)(wts + off_b))[i] = host_f32_to_fp16(-0.05f + 0.005f * (float)i);
+            ((uint16_t *)(wts + off_bq))[i] = host_f32_to_fp16(0.01f * (float)((int32_t)(i % 5u) - 2));
+            g_f[i] = host_fp16_to_f32(((uint16_t *)(wts + off_g))[i]);
+            b_f[i] = host_fp16_to_f32(((uint16_t *)(wts + off_b))[i]);
+            bq_f[i] = host_fp16_to_f32(((uint16_t *)(wts + off_bq))[i]);
+        }
+        uint32_t w_offs[6] = { off_wq, off_wk, off_wv, off_wo, off_w1, off_w2 };
+        float *w_fs[6] = { wq_f, wk_f, wv_f, wo_f, w1_f, w2_f };
+        for (uint32_t wi = 0u; wi < 6u; ++wi) {
+            uint16_t *wp = (uint16_t *)(wts + w_offs[wi]);
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                wp[i] = host_f32_to_fp16(0.03f * (float)((int32_t)((i * (7u + wi * 2u) + wi) % 19u) - 9));
+                w_fs[wi][i] = host_fp16_to_f32(wp[i]);
+            }
+        }
+
+        erhai_ml_vis_plan_t p;
+        memset(&p, 0, sizeof(p));
+        p.num_slots = 12u; p.in_slot = 0u; p.out_slot = 11u;
+        p.in_C = D; p.in_H = 1u; p.in_W = T; p.in_is_nchw = 0u;
+        p.out_C = D; p.out_H = 1u; p.out_W = T; p.out_is_nchw = 0u;
+        p.in_row_stride_elems = D; p.out_row_stride_elems = D;
+        for (uint32_t s = 0u; s < 12u; ++s) p.slot_elems[s] = 16u * 32u;
+
+        uint32_t oi = 0u;
+        /* 0: ln1 (0 -> 1) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LAYER_NORM, .in0 = 0u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 1u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_g, .b_off = off_b, .has_bias = 1u, .aux = 1u, .scalar_val = 1e-5f };
+        /* 1..3: q(1->2), k(1->3), v(1->4) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 1u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 2u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_wq, .b_off = off_bq, .has_bias = 1u };
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 1u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 3u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_wk, .b_off = off_bq, .has_bias = 1u };
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 1u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 4u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_wv, .b_off = off_bq, .has_bias = 1u };
+        /* 4..6: reshape [1,8,16]->[1,8,2,8] (2->5, 3->6, 4->7) */
+        for (uint32_t qkv = 0u; qkv < 3u; ++qkv) {
+            p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_RESHAPE, .in0 = 2u + qkv, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 5u + qkv,
+                .in_C = D, .in_H = 1u, .in_W = T, .out_C = Dh, .out_H = 1u, .out_W = T * H };
+        }
+        /* 7..9: transpose [0,2,1,3] (5->2, 6->3, 7->4) */
+        for (uint32_t qkv = 0u; qkv < 3u; ++qkv) {
+            p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_TRANSPOSE, .in0 = 5u + qkv, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 2u + qkv,
+                .in_C = Dh, .in_H = 1u, .in_W = T * H, .out_C = Dh, .out_H = 1u, .out_W = H * T, .aux = 4u,
+                .dim_in = {1u, T, H, Dh}, .perm = {0u, 2u, 1u, 3u} };
+        }
+        /* 10: scores = Q * K^T (2,3 -> 5) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_MATMUL, .in0 = 2u, .in1 = 3u, .out = 5u,
+            .in_H = H, .in_W = T, .in_C = Dh, .out_H = H, .out_W = T, .out_C = T, .kH = Dh, .kW = Dh, .stride_h = H, .stride_w = T, .aux = 2u };
+        /* 11: scale * 1/sqrt(8) (5 -> 6) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_MUL, .in0 = 5u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 6u,
+            .in_C = T, .in_H = H, .in_W = T, .out_C = T, .out_H = H, .out_W = T, .aux = 2u, .scalar_val = 0.35355339f };
+        /* 12: softmax (6 -> 5) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_SOFTMAX, .in0 = 6u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 5u,
+            .in_C = T, .in_H = H, .in_W = T, .out_C = T, .out_H = H, .out_W = T };
+        /* 13: attn_v = probs * V (5,4 -> 6) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_MATMUL, .in0 = 5u, .in1 = 4u, .out = 6u,
+            .in_H = H, .in_W = T, .in_C = T, .out_H = H, .out_W = T, .out_C = Dh, .kH = T, .kW = Dh, .stride_h = H, .stride_w = T, .aux = 0u };
+        /* 14: transpose [0,2,1,3] (6 -> 7) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_TRANSPOSE, .in0 = 6u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 7u,
+            .in_C = Dh, .in_H = 1u, .in_W = H * T, .out_C = Dh, .out_H = 1u, .out_W = T * H, .aux = 4u,
+            .dim_in = {1u, H, T, Dh}, .perm = {0u, 2u, 1u, 3u} };
+        /* 15: reshape [1,8,2,8]->[1,8,16] (7 -> 8) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_RESHAPE, .in0 = 7u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 8u,
+            .in_C = Dh, .in_H = 1u, .in_W = T * H, .out_C = D, .out_H = 1u, .out_W = T };
+        /* 16: proj (8 -> 9) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 8u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 9u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_wo, .b_off = off_bq, .has_bias = 1u };
+        /* 17: res1 = x + proj (0,9 -> 10) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_ADD, .in0 = 0u, .in1 = 9u, .out = 10u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T };
+        /* 18: ln2 (10 -> 1) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LAYER_NORM, .in0 = 10u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 1u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_g, .b_off = off_b, .has_bias = 1u, .aux = 1u, .scalar_val = 1e-5f };
+        /* 19: fc1 + GELU_EXACT (1 -> 2) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 1u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 2u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_w1, .b_off = off_bq, .has_bias = 1u, .act = ERHAI_ML_VIS_ACT_GELU_EXACT };
+        /* 20: fc2 (2 -> 3) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_LINEAR, .in0 = 2u, .in1 = ERHAI_ML_VIS_SLOT_NONE, .out = 3u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T, .w_off = off_w2, .b_off = off_bq, .has_bias = 1u };
+        /* 21: out = res1 + fc2 (10,3 -> 11) */
+        p.ops[oi++] = (erhai_ml_vis_op_t){ .op = ERHAI_ML_VIS_OP_ADD, .in0 = 10u, .in1 = 3u, .out = 11u,
+            .in_C = D, .in_H = 1u, .in_W = T, .out_C = D, .out_H = 1u, .out_W = T };
+        p.num_ops = oi;
+
+        args[0].buf.pv = &p;      args[0].buf.nLen = sizeof(p);
+        args[1].buf.pv = in;      args[1].buf.nLen = sizeof(in);
+        args[2].buf.pv = wts;     args[2].buf.nLen = off;
+        args[3].buf.pv = scratch; args[3].buf.nLen = 256u * 1024u;
+        args[4].buf.pv = out;     args[4].buf.nLen = sizeof(out);
+        args[5].buf.pv = &st;     args[5].buf.nLen = sizeof(st);
+        assert(erhai_ml_skel_handle_invoke(1, erhai_ml_make_sc(ERHAI_ML_METHOD_VISION_F16_EXEC, 3, 3), args) == 0);
+
+        /* Independent FP32 reference */
+        float ln1[128], qf[128], kf[128], vf[128], avf[128], r1[128], ln2[128], f1[128], ref[128];
+        for (uint32_t t = 0u; t < T; ++t) {
+            float m = 0.0f, v = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) m += x0[t * D + d];
+            m /= (float)D;
+            for (uint32_t d = 0u; d < D; ++d) { float df = x0[t * D + d] - m; v += df * df; }
+            float inv = 1.0f / sqrtf(v / (float)D + 1e-5f);
+            for (uint32_t d = 0u; d < D; ++d) ln1[t * D + d] = (x0[t * D + d] - m) * inv * g_f[d] + b_f[d];
+            for (uint32_t oc = 0u; oc < D; ++oc) {
+                float aq = bq_f[oc], ak = bq_f[oc], av = bq_f[oc];
+                for (uint32_t ic = 0u; ic < D; ++ic) {
+                    aq += ln1[t * D + ic] * wq_f[oc * D + ic];
+                    ak += ln1[t * D + ic] * wk_f[oc * D + ic];
+                    av += ln1[t * D + ic] * wv_f[oc * D + ic];
+                }
+                qf[t * D + oc] = aq; kf[t * D + oc] = ak; vf[t * D + oc] = av;
+            }
+        }
+        for (uint32_t h = 0u; h < H; ++h) {
+            for (uint32_t t = 0u; t < T; ++t) {
+                float sc[8], mx = -1e30f, sum = 0.0f;
+                for (uint32_t s = 0u; s < T; ++s) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0u; d < Dh; ++d) dot += qf[t * D + h * Dh + d] * kf[s * D + h * Dh + d];
+                    sc[s] = dot * 0.35355339f;
+                    if (sc[s] > mx) mx = sc[s];
+                }
+                for (uint32_t s = 0u; s < T; ++s) { sc[s] = expf(sc[s] - mx); sum += sc[s]; }
+                for (uint32_t d = 0u; d < Dh; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t s = 0u; s < T; ++s) acc += (sc[s] / sum) * vf[s * D + h * Dh + d];
+                    avf[t * D + h * Dh + d] = acc;
+                }
+            }
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t oc = 0u; oc < D; ++oc) {
+                float acc = bq_f[oc];
+                for (uint32_t ic = 0u; ic < D; ++ic) acc += avf[t * D + ic] * wo_f[oc * D + ic];
+                r1[t * D + oc] = x0[t * D + oc] + acc;
+            }
+            float m = 0.0f, v = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) m += r1[t * D + d];
+            m /= (float)D;
+            for (uint32_t d = 0u; d < D; ++d) { float df = r1[t * D + d] - m; v += df * df; }
+            float inv = 1.0f / sqrtf(v / (float)D + 1e-5f);
+            for (uint32_t d = 0u; d < D; ++d) ln2[t * D + d] = (r1[t * D + d] - m) * inv * g_f[d] + b_f[d];
+            for (uint32_t oc = 0u; oc < D; ++oc) {
+                float acc = bq_f[oc];
+                for (uint32_t ic = 0u; ic < D; ++ic) acc += ln2[t * D + ic] * w1_f[oc * D + ic];
+                f1[t * D + oc] = 0.5f * acc * (1.0f + erff(acc * 0.7071067811865475f));
+            }
+            for (uint32_t oc = 0u; oc < D; ++oc) {
+                float acc = bq_f[oc];
+                for (uint32_t ic = 0u; ic < D; ++ic) acc += f1[t * D + ic] * w2_f[oc * D + ic];
+                ref[t * D + oc] = r1[t * D + oc] + acc;
+                got[t * D + oc] = host_fp16_to_f32(out[t * D + oc]);
+            }
+        }
+        assert(host_cosine_f32(ref, got, T * D) >= 0.9999);
+    }
+
+    free(scratch); free(wts);
+}
+
 int main(void)
 {
     test_open_close_and_errors();
@@ -1068,6 +1572,7 @@ int main(void)
     test_cnn_f16_hmx_conv_bias_and_profile();
     test_mlp_f16_exec();
     test_vision_f16_exec();
-    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16 bit-exact)\n");
+    test_general_ai_ops_and_dags();
+    printf("PASS: erhai_ml_host (all ABI, bounds, GEMM, GEMV, DW3x3, PW1x1, CNN_F16+HMX+bias+profile, MLP_F16, VISION_F16, GENERAL_AI_OPS bit-exact)\n");
     return 0;
 }

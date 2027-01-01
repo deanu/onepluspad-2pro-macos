@@ -3821,14 +3821,14 @@ static void npud_ane_handle_virt_model_cmd(npud_daemon_t *d, const ErhaiAneBroke
                                           NULL, NULL, NULL, &in_rs, &in_ps, &in_tot);
                     npud_vision_io_layout(vinfo.out_ndims, vinfo.out_shape,
                                           NULL, NULL, NULL, &out_rs, &out_ps, &out_tot);
-                    if (vplan.in_H == 1u && vplan.in_W == 1u) {
+                    if (vplan.in_is_nchw && vplan.in_H == 1u && vplan.in_W == 1u) {
                         vplan.in_row_stride_elems = 1u;
                         vplan.in_plane_stride_elems = 1u;
                     } else {
                         vplan.in_row_stride_elems = in_rs / 2u;
                         vplan.in_plane_stride_elems = in_ps / 2u;
                     }
-                    if (vplan.out_H == 1u && vplan.out_W == 1u) {
+                    if (vplan.out_is_nchw && vplan.out_H == 1u && vplan.out_W == 1u) {
                         vplan.out_row_stride_elems = 1u;
                         vplan.out_plane_stride_elems = 1u;
                     } else {

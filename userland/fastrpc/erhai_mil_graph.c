@@ -2402,8 +2402,9 @@ typedef struct {
 typedef struct {
     char     name[ERHAI_MIL_MAX_NAME];
     uint32_t ndims;
-    uint32_t shape[4]; /* canonical [N, C, H, W] for 4D or [M, K] for 2D */
+    uint32_t shape[4]; /* canonical [N, C, H, W] for 4D NCHW, or row-major [d0..d3] */
     uint32_t H, W, C;
+    int      is_nchw;  /* 1 = 4D NCHW spatial layout, 0 = row-major [..., C] */
     int      alias_of; /* >= 0 if pure view alias (reshape/squeeze/flatten/cast/bn-folded) */
     int      producer_op; /* index into raw_ops, -1 for graph input */
     uint32_t refcount;
@@ -2411,7 +2412,7 @@ typedef struct {
 } vis_var_t;
 
 typedef struct {
-    uint32_t op;         /* ERHAI_ML_VIS_OP_* or special (100=BN, 101=ALIAS) */
+    uint32_t op;         /* ERHAI_ML_VIS_OP_* */
     int      dead;
     int      in0_var;
     int      in1_var;
@@ -2422,6 +2423,9 @@ typedef struct {
     uint32_t act;
     float    clip_min, clip_max;
     uint32_t aux;
+    float    scalar_val;
+    uint32_t dim_in[4];
+    uint32_t perm[4];
     int      w_const;
     int      b_const;
     /* Optional compile-time folded BatchNorm */
@@ -2525,15 +2529,18 @@ static int vis_find_const(const vis_const_t *consts, uint32_t n_consts, const ch
     return -1;
 }
 
-static int vis_find_var(const vis_var_t *vars, uint32_t n_vars, const char *name) {
+static int vis_find_var_raw(const vis_var_t *vars, uint32_t n_vars, const char *name) {
     for (uint32_t i = 0; i < n_vars; ++i) {
-        if (strcmp(vars[i].name, name) == 0) {
-            int cur = (int)i;
-            while (vars[cur].alias_of >= 0) cur = vars[cur].alias_of;
-            return cur;
-        }
+        if (strcmp(vars[i].name, name) == 0) return (int)i;
     }
     return -1;
+}
+
+static int vis_find_var(const vis_var_t *vars, uint32_t n_vars, const char *name) {
+    int cur = vis_find_var_raw(vars, n_vars, name);
+    if (cur < 0) return -1;
+    while (vars[cur].alias_of >= 0) cur = vars[cur].alias_of;
+    return cur;
 }
 
 /* Parse a const value slice (e.g. tensor<...>(...), BLOBFILE(...), [1, 2], "same", 6.0, true/false) */
@@ -2669,13 +2676,15 @@ static int vis_resolve_arg_const(const char *args, const char *args_end, const c
     return 0;
 }
 
-static void vis_shape_to_hwc(uint32_t nd, const uint32_t sh[4], uint32_t *H, uint32_t *W, uint32_t *C) {
+static void vis_shape_to_hwc_ex(uint32_t nd, const uint32_t sh[4], int is_nchw,
+                                uint32_t *H, uint32_t *W, uint32_t *C) {
     if (nd == 4u) {
-        *C = sh[1]; *H = sh[2]; *W = sh[3];
-    } else if (nd == 2u) {
-        *H = sh[0]; *W = 1u; *C = sh[1];
+        if (is_nchw) { *C = sh[1]; *H = sh[2]; *W = sh[3]; }
+        else         { *H = sh[0] * sh[1]; *W = sh[2]; *C = sh[3]; }
     } else if (nd == 3u) {
         *H = sh[0]; *W = sh[1]; *C = sh[2];
+    } else if (nd == 2u) {
+        *H = sh[0]; *W = 1u; *C = sh[1];
     } else {
         *H = 1u; *W = 1u; *C = sh[0];
     }
@@ -2719,7 +2728,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
     char in_dt[16];
     uint32_t in_nd = 0u, in_sh[4] = {1u, 1u, 1u, 1u};
     if (vis_parse_tensor_type(&p, in_dt, sizeof(in_dt), &in_nd, in_sh) != 0) { rc = -ENOTSUP; goto done; }
-    if (strcmp(in_dt, "fp16") != 0 || (in_nd != 4u && in_nd != 2u)) { rc = -ENOTSUP; goto done; }
+    if (strcmp(in_dt, "fp16") != 0 || (in_nd != 4u && in_nd != 3u && in_nd != 2u)) { rc = -ENOTSUP; goto done; }
     if (in_nd == 4u && in_sh[0] != 1u) { rc = -ENOTSUP; goto done; }
     if (mil_parse_ident(&p, info.in_name, sizeof(info.in_name)) != 0) goto done;
     p = mil_skip_ws(p);
@@ -2733,13 +2742,22 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
     info.in_ndims = in_nd;
     for (uint32_t i = 0; i < 4u; ++i) info.in_shape[i] = in_sh[i];
 
+    const int has_spatial_ops = (strstr(body_start, "conv(") != NULL ||
+                                 strstr(body_start, "conv_transpose(") != NULL ||
+                                 strstr(body_start, "avg_pool(") != NULL ||
+                                 strstr(body_start, "max_pool(") != NULL ||
+                                 strstr(body_start, "resize_") != NULL ||
+                                 strstr(body_start, "upsample_") != NULL);
+    const int in_is_nchw = (in_nd == 4u && has_spatial_ops) ? 1 : 0;
+
     /* Register input var 0 */
     {
         vis_var_t *v0 = &vars[n_vars++];
         snprintf(v0->name, sizeof(v0->name), "%s", info.in_name);
         v0->ndims = in_nd;
         for (uint32_t i = 0; i < 4u; ++i) v0->shape[i] = in_sh[i];
-        vis_shape_to_hwc(in_nd, in_sh, &v0->H, &v0->W, &v0->C);
+        v0->is_nchw = in_is_nchw;
+        vis_shape_to_hwc_ex(in_nd, in_sh, in_is_nchw, &v0->H, &v0->W, &v0->C);
         v0->alias_of = -1;
         v0->producer_op = -1;
         v0->slot = -1;
@@ -2807,13 +2825,14 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         snprintf(ov->name, sizeof(ov->name), "%s", dst_name);
         ov->ndims = nd;
         for (uint32_t i = 0; i < 4u; ++i) ov->shape[i] = sh[i];
-        vis_shape_to_hwc(nd, sh, &ov->H, &ov->W, &ov->C);
+        ov->is_nchw = (nd == 4u && in_is_nchw) ? 1 : 0;
+        vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
         ov->alias_of = -1;
         ov->producer_op = -1;
         ov->slot = -1;
         info.num_total_ops++;
 
-        /* Pure view/no-op aliases */
+        /* Pure view/no-op aliases or pad32 reshape repack */
         if (strcmp(op_name, "reshape") == 0 || strcmp(op_name, "squeeze") == 0 ||
             strcmp(op_name, "flatten") == 0 || strcmp(op_name, "cast") == 0 ||
             strcmp(op_name, "tensor_buffer_to_tensor") == 0 || strcmp(op_name, "tensor_to_tensor_buffer") == 0) {
@@ -2822,18 +2841,40 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 mil_find_named_ident(args_start, args_end, "input", xn, sizeof(xn)) != 0) {
                 rc = -ENOTSUP; goto done;
             }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
-            if (xvi < 0) { rc = -EINVAL; goto done; }
-            /* Verify element count matches */
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+            vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
             uint64_t ne_in = (uint64_t)vars[xvi].H * vars[xvi].W * vars[xvi].C;
             uint64_t ne_out = (uint64_t)ov->H * ov->W * ov->C;
-            if (ne_in != ne_out || vars[xvi].C != ov->C) { rc = -ENOTSUP; goto done; }
-            ov->alias_of = xvi;
+            if (ne_in != ne_out) { rc = -ENOTSUP; goto done; }
+            if (vars[xvi].is_nchw) {
+                if (vars[xvi].C != ov->C) { rc = -ENOTSUP; goto done; }
+                ov->alias_of = xvi;
+                p = semi + 1;
+                continue;
+            }
+            if (vars[xvi].C == ov->C || ((vars[xvi].C & 31u) == 0u && (ov->C & 31u) == 0u)) {
+                ov->alias_of = xvi;
+                p = semi + 1;
+                continue;
+            }
+            vis_raw_op_t *ro = &rops[n_rops];
+            memset(ro, 0, sizeof(*ro));
+            ro->op = ERHAI_ML_VIS_OP_RESHAPE;
+            ro->in0_var = xvi; ro->in1_var = -1; ro->out_var = out_vi;
+            ro->w_const = -1; ro->b_const = -1;
+            ro->bn_mean_c = -1; ro->bn_var_c = -1; ro->bn_gamma_c = -1; ro->bn_beta_c = -1;
+            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ov->producer_op = (int)n_rops;
+            n_rops++;
             p = semi + 1;
             continue;
         }
 
-        /* BatchNorm: attempt compile-time folding into preceding conv */
+        /* BatchNorm: attempt compile-time folding into preceding conv / conv_transpose */
         if (strcmp(op_name, "batch_norm") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
@@ -2841,7 +2882,8 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (xvi < 0 || vars[xvi].producer_op < 0) { rc = -ENOTSUP; goto done; }
             vis_raw_op_t *prod = &rops[vars[xvi].producer_op];
             if ((prod->op != ERHAI_ML_VIS_OP_CONV3X3 && prod->op != ERHAI_ML_VIS_OP_PW1X1 &&
-                 prod->op != ERHAI_ML_VIS_OP_DW3X3) || prod->has_bn || prod->act != ERHAI_ML_VIS_ACT_NONE) {
+                 prod->op != ERHAI_ML_VIS_OP_DW3X3 && prod->op != ERHAI_ML_VIS_OP_CONV_TRANSPOSE) ||
+                prod->has_bn || prod->act != ERHAI_ML_VIS_ACT_NONE) {
                 rc = -ENOTSUP; goto done;
             }
             int mc = -1, vc = -1, gc = -1, bc = -1, ec = -1;
@@ -2940,13 +2982,76 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             ro->kH = kH; ro->kW = kW; ro->stride_h = sh_v; ro->stride_w = sw_v;
             ro->pad_top = pt; ro->pad_left = pl;
             ro->w_const = wc; ro->b_const = bc;
-        } else if (strcmp(op_name, "relu") == 0 || strcmp(op_name, "relu6") == 0 ||
-                   strcmp(op_name, "clip") == 0 || strcmp(op_name, "sigmoid") == 0 ||
-                   strcmp(op_name, "silu") == 0 || strcmp(op_name, "hard_swish") == 0) {
+        } else if (strcmp(op_name, "conv_transpose") == 0) {
+            if (nd != 4u || sh[0] != 1u) { rc = -ENOTSUP; goto done; }
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
-            if (xvi < 0) { rc = -EINVAL; goto done; }
+            if (xvi < 0 || !vars[xvi].is_nchw) { rc = -ENOTSUP; goto done; }
+            int wc = -1, bc = -1, sc = -1, gc = -1, ptc = -1, pc = -1, dc = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc) != 0 ||
+                consts[wc].ctype != VIS_CTYPE_BLOB_F16 || consts[wc].ndims != 4u) {
+                rc = -ENOTSUP; goto done;
+            }
+            (void)vis_resolve_arg_const(args_start, args_end, "bias", consts, &n_consts, &bc);
+            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            uint32_t sh_v = 1u, sw_v = 1u, groups = 1u;
+            if (vis_resolve_arg_const(args_start, args_end, "strides", consts, &n_consts, &sc) == 0 &&
+                consts[sc].ctype == VIS_CTYPE_INT_ARR && consts[sc].n_ivals >= 2u) {
+                sh_v = (uint32_t)consts[sc].ivals[0]; sw_v = (uint32_t)consts[sc].ivals[1];
+            }
+            if (vis_resolve_arg_const(args_start, args_end, "groups", consts, &n_consts, &gc) == 0 &&
+                consts[gc].ctype == VIS_CTYPE_INT_ARR && consts[gc].n_ivals >= 1u) {
+                groups = (uint32_t)consts[gc].ivals[0];
+            }
+            if (vis_resolve_arg_const(args_start, args_end, "dilations", consts, &n_consts, &dc) == 0 &&
+                consts[dc].ctype == VIS_CTYPE_INT_ARR && consts[dc].n_ivals >= 2u) {
+                if (consts[dc].ivals[0] != 1 || consts[dc].ivals[1] != 1) { rc = -ENOTSUP; goto done; }
+            }
+            uint32_t kH = consts[wc].shape[2], kW = consts[wc].shape[3];
+            uint32_t iC = vars[xvi].C, oC = ov->C;
+            if (groups != 1u || kH == 0u || kH > 7u || kW == 0u || kW > 7u ||
+                sh_v == 0u || sh_v > 4u || sw_v == 0u || sw_v > 4u ||
+                consts[wc].shape[0] != iC || consts[wc].shape[1] != oC) {
+                rc = -ENOTSUP; goto done;
+            }
+            uint32_t pt = 0u, pl = 0u;
+            if (vis_resolve_arg_const(args_start, args_end, "pad_type", consts, &n_consts, &ptc) == 0 &&
+                consts[ptc].ctype == VIS_CTYPE_STR) {
+                if (strcmp(consts[ptc].sval, "same") == 0) {
+                    int32_t pth = (int32_t)((vars[xvi].H - 1u) * sh_v + kH) - (int32_t)ov->H;
+                    int32_t ptw = (int32_t)((vars[xvi].W - 1u) * sw_v + kW) - (int32_t)ov->W;
+                    pt = (pth > 0) ? (uint32_t)(pth / 2) : 0u;
+                    pl = (ptw > 0) ? (uint32_t)(ptw / 2) : 0u;
+                } else if (strcmp(consts[ptc].sval, "custom") == 0) {
+                    if (vis_resolve_arg_const(args_start, args_end, "pad", consts, &n_consts, &pc) == 0 &&
+                        consts[pc].ctype == VIS_CTYPE_INT_ARR && consts[pc].n_ivals >= 4u) {
+                        pt = (uint32_t)consts[pc].ivals[0];
+                        pl = (uint32_t)consts[pc].ivals[2];
+                    }
+                }
+            }
+            ov->is_nchw = 1;
+            vis_shape_to_hwc_ex(nd, sh, 1, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_CONV_TRANSPOSE;
+            ro->in0_var = xvi;
+            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = iC;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = oC;
+            ro->kH = kH; ro->kW = kW; ro->stride_h = sh_v; ro->stride_w = sw_v;
+            ro->pad_top = pt; ro->pad_left = pl;
+            ro->w_const = wc; ro->b_const = bc;
+            info.num_conv_ops++;
+        } else if (strcmp(op_name, "relu") == 0 || strcmp(op_name, "relu6") == 0 ||
+                   strcmp(op_name, "clip") == 0 || strcmp(op_name, "sigmoid") == 0 ||
+                   strcmp(op_name, "silu") == 0 || strcmp(op_name, "hard_swish") == 0 ||
+                   strcmp(op_name, "gelu") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+            vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
             ro->op = ERHAI_ML_VIS_OP_ACT;
             ro->in0_var = xvi;
             ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
@@ -2956,7 +3061,16 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             else if (strcmp(op_name, "sigmoid") == 0) ro->act = ERHAI_ML_VIS_ACT_SIGMOID;
             else if (strcmp(op_name, "silu") == 0) ro->act = ERHAI_ML_VIS_ACT_SILU;
             else if (strcmp(op_name, "hard_swish") == 0) ro->act = ERHAI_ML_VIS_ACT_HARDSWISH;
-            else {
+            else if (strcmp(op_name, "gelu") == 0) {
+                int mc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "mode", consts, &n_consts, &mc) == 0 &&
+                    consts[mc].ctype == VIS_CTYPE_STR &&
+                    strcmp(consts[mc].sval, "TANH_APPROXIMATION") == 0) {
+                    ro->act = ERHAI_ML_VIS_ACT_GELU_TANH;
+                } else {
+                    ro->act = ERHAI_ML_VIS_ACT_GELU_EXACT;
+                }
+            } else {
                 int ac = -1, bc = -1;
                 float cmin = 0.0f, cmax = 6.0f;
                 if (vis_resolve_arg_const(args_start, args_end, "alpha", consts, &n_consts, &ac) == 0 &&
@@ -2966,21 +3080,153 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 if (cmin == 0.0f && cmax == 6.0f) ro->act = ERHAI_ML_VIS_ACT_RELU6;
                 else { ro->act = ERHAI_ML_VIS_ACT_CLIP; ro->clip_min = cmin; ro->clip_max = cmax; }
             }
-        } else if (strcmp(op_name, "add") == 0 || strcmp(op_name, "mul") == 0 || strcmp(op_name, "sub") == 0) {
+        } else if (strcmp(op_name, "layer_norm") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            int axc = -1, gc = -1, bc = -1, ec = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "axes", consts, &n_consts, &axc) == 0) {
+                if (consts[axc].ctype != VIS_CTYPE_INT_ARR || consts[axc].n_ivals != 1u ||
+                    (consts[axc].ivals[0] != -1 && consts[axc].ivals[0] != (int32_t)nd - 1)) {
+                    rc = -ENOTSUP; goto done;
+                }
+            }
+            if (vars[xvi_raw].is_nchw) { rc = -ENOTSUP; goto done; }
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            (void)vis_resolve_arg_const(args_start, args_end, "gamma", consts, &n_consts, &gc);
+            if (gc >= 0 && consts[gc].ctype != VIS_CTYPE_BLOB_F16 && consts[gc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            (void)vis_resolve_arg_const(args_start, args_end, "beta", consts, &n_consts, &bc);
+            if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+            float eps = 1e-5f;
+            if (vis_resolve_arg_const(args_start, args_end, "epsilon", consts, &n_consts, &ec) == 0 &&
+                consts[ec].ctype == VIS_CTYPE_FLOAT) {
+                eps = consts[ec].fval;
+            }
+            ro->op = ERHAI_ML_VIS_OP_LAYER_NORM;
+            ro->in0_var = xvi;
+            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ro->w_const = gc; ro->b_const = bc;
+            ro->aux = (gc >= 0) ? 1u : 0u;
+            ro->scalar_val = eps;
+        } else if (strcmp(op_name, "matmul") == 0) {
             char xn[ERHAI_MIL_MAX_NAME], yn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0 ||
                 mil_find_named_ident(args_start, args_end, "y", yn, sizeof(yn)) != 0) {
                 rc = -ENOTSUP; goto done;
             }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int yvi_raw = vis_find_var_raw(vars, n_vars - 1u, yn);
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
             int yvi = vis_find_var(vars, n_vars - 1u, yn);
-            if (xvi < 0 || yvi < 0) { rc = -ENOTSUP; goto done; }
+            if (xvi < 0 || yvi < 0 || xvi_raw < 0 || yvi_raw < 0) { rc = -ENOTSUP; goto done; }
+            if (vars[xvi_raw].is_nchw || vars[yvi_raw].is_nchw) { rc = -ENOTSUP; goto done; }
+            uint32_t ndx = vars[xvi_raw].ndims, ndy = vars[yvi_raw].ndims;
+            if (ndx != ndy || ndx != nd || nd < 2u || nd > 4u) { rc = -ENOTSUP; goto done; }
+            int txc = -1, tyc = -1;
+            uint32_t tx = 0u, ty = 0u;
+            if (vis_resolve_arg_const(args_start, args_end, "transpose_x", consts, &n_consts, &txc) == 0 &&
+                consts[txc].ctype == VIS_CTYPE_BOOL && consts[txc].bval) tx = 1u;
+            if (vis_resolve_arg_const(args_start, args_end, "transpose_y", consts, &n_consts, &tyc) == 0 &&
+                consts[tyc].ctype == VIS_CTYPE_BOOL && consts[tyc].bval) ty = 1u;
+            uint32_t ba = 1u, bb = 1u, bo = 1u;
+            for (uint32_t d = 0u; d + 2u < nd; ++d) {
+                ba *= vars[xvi_raw].shape[d];
+                bb *= vars[yvi_raw].shape[d];
+                bo *= sh[d];
+            }
+            if ((ba != bo && ba != 1u) || (bb != bo && bb != 1u)) { rc = -ENOTSUP; goto done; }
+            uint32_t a_rows = vars[xvi_raw].shape[nd - 2u], a_cols = vars[xvi_raw].shape[nd - 1u];
+            uint32_t b_rows = vars[yvi_raw].shape[nd - 2u], b_cols = vars[yvi_raw].shape[nd - 1u];
+            uint32_t M = tx ? a_cols : a_rows;
+            uint32_t Kx = tx ? a_rows : a_cols;
+            uint32_t Ky = ty ? b_cols : b_rows;
+            uint32_t N = ty ? b_rows : b_cols;
+            if (Kx != Ky || M != sh[nd - 2u] || N != sh[nd - 1u]) { rc = -EINVAL; goto done; }
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_MATMUL;
+            ro->in0_var = xvi; ro->in1_var = yvi;
+            ro->in_H = ba; ro->in_W = a_rows; ro->in_C = a_cols;
+            ro->stride_h = bb; ro->stride_w = b_rows; ro->kW = b_cols;
+            ro->out_H = bo; ro->out_W = M; ro->out_C = N;
+            ro->kH = Kx;
+            ro->aux = tx | (ty << 1);
+        } else if (strcmp(op_name, "transpose") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME];
+            if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
+            int xvi = vis_find_var(vars, n_vars - 1u, xn);
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            if (vars[xvi_raw].is_nchw || vars[xvi_raw].ndims != nd || nd < 2u || nd > 4u) {
+                rc = -ENOTSUP; goto done;
+            }
+            int pc = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "perm", consts, &n_consts, &pc) != 0 ||
+                consts[pc].ctype != VIS_CTYPE_INT_ARR || consts[pc].n_ivals != nd) {
+                rc = -ENOTSUP; goto done;
+            }
+            uint32_t seen = 0u;
+            for (uint32_t d = 0u; d < nd; ++d) {
+                int32_t pv = consts[pc].ivals[d];
+                if (pv < 0) pv += (int32_t)nd;
+                if (pv < 0 || (uint32_t)pv >= nd) { rc = -EINVAL; goto done; }
+                seen |= (1u << (uint32_t)pv);
+                ro->perm[d] = (uint32_t)pv;
+                ro->dim_in[d] = vars[xvi_raw].shape[d];
+                if (sh[d] != vars[xvi_raw].shape[pv]) { rc = -EINVAL; goto done; }
+            }
+            if (seen != ((1u << nd) - 1u)) { rc = -EINVAL; goto done; }
+            ov->is_nchw = 0;
+            vis_shape_to_hwc_ex(nd, sh, 0, &ov->H, &ov->W, &ov->C);
+            ro->op = ERHAI_ML_VIS_OP_TRANSPOSE;
+            ro->in0_var = xvi;
+            ro->in_H = vars[xvi_raw].H; ro->in_W = vars[xvi_raw].W; ro->in_C = vars[xvi_raw].C;
+            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+            ro->aux = nd;
+        } else if (strcmp(op_name, "add") == 0 || strcmp(op_name, "mul") == 0 || strcmp(op_name, "sub") == 0) {
+            char xn[ERHAI_MIL_MAX_NAME], yn[ERHAI_MIL_MAX_NAME];
+            int has_x = (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) == 0);
+            int has_y = (mil_find_named_ident(args_start, args_end, "y", yn, sizeof(yn)) == 0);
+            int xvi_raw = has_x ? vis_find_var_raw(vars, n_vars - 1u, xn) : -1;
+            int yvi_raw = has_y ? vis_find_var_raw(vars, n_vars - 1u, yn) : -1;
+            int xvi = has_x ? vis_find_var(vars, n_vars - 1u, xn) : -1;
+            int yvi = has_y ? vis_find_var(vars, n_vars - 1u, yn) : -1;
             ro->op = (strcmp(op_name, "add") == 0) ? ERHAI_ML_VIS_OP_ADD
                    : (strcmp(op_name, "mul") == 0) ? ERHAI_ML_VIS_OP_MUL : ERHAI_ML_VIS_OP_SUB;
-            ro->in0_var = xvi; ro->in1_var = yvi;
-            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
-            ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
-            if (vars[yvi].H == 1u && vars[yvi].W == 1u && (ov->H > 1u || ov->W > 1u)) ro->aux = 1u;
+            if (xvi >= 0 && yvi >= 0) {
+                ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+                vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
+                ro->in0_var = xvi; ro->in1_var = yvi;
+                ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+                ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+                if (vars[yvi].H == 1u && vars[yvi].W == 1u && (ov->H > 1u || ov->W > 1u)) ro->aux = 1u;
+            } else if (xvi >= 0 && yvi < 0) {
+                int yc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "y", consts, &n_consts, &yc) != 0 ||
+                    consts[yc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+                vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
+                ro->in0_var = xvi; ro->in1_var = -1;
+                ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+                ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+                ro->aux = 2u; ro->scalar_val = consts[yc].fval;
+            } else if (yvi >= 0 && xvi < 0 && ro->op != ERHAI_ML_VIS_OP_SUB) {
+                int xc = -1;
+                if (vis_resolve_arg_const(args_start, args_end, "x", consts, &n_consts, &xc) != 0 ||
+                    consts[xc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
+                ov->is_nchw = (nd == 4u) ? vars[yvi_raw].is_nchw : 0;
+                vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
+                ro->in0_var = yvi; ro->in1_var = -1;
+                ro->in_H = vars[yvi].H; ro->in_W = vars[yvi].W; ro->in_C = vars[yvi].C;
+                ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
+                ro->aux = 2u; ro->scalar_val = consts[xc].fval;
+            } else {
+                rc = -ENOTSUP; goto done;
+            }
         } else if (strcmp(op_name, "reduce_mean") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
@@ -3025,8 +3271,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         } else if (strcmp(op_name, "linear") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
-            if (xvi < 0) { rc = -EINVAL; goto done; }
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+            vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
             int wc = -1, bc = -1;
             if (vis_resolve_arg_const(args_start, args_end, "weight", consts, &n_consts, &wc) != 0 ||
                 consts[wc].ctype != VIS_CTYPE_BLOB_F16 || consts[wc].ndims != 2u) {
@@ -3036,19 +3285,32 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (bc >= 0 && consts[bc].ctype != VIS_CTYPE_BLOB_F16 && consts[bc].ctype != VIS_CTYPE_FLOAT) { rc = -ENOTSUP; goto done; }
             ro->op = ERHAI_ML_VIS_OP_LINEAR;
             ro->in0_var = xvi;
-            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->in_H = vars[xvi_raw].H; ro->in_W = vars[xvi_raw].W; ro->in_C = vars[xvi_raw].C;
             ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
             ro->w_const = wc; ro->b_const = bc;
         } else if (strcmp(op_name, "softmax") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
+            int xvi_raw = vis_find_var_raw(vars, n_vars - 1u, xn);
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
-            if (xvi < 0) { rc = -EINVAL; goto done; }
+            if (xvi < 0 || xvi_raw < 0) { rc = -EINVAL; goto done; }
+            int axc = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "axis", consts, &n_consts, &axc) == 0) {
+                if (consts[axc].ctype != VIS_CTYPE_INT_ARR || consts[axc].n_ivals != 1u) { rc = -ENOTSUP; goto done; }
+                int32_t ax = consts[axc].ivals[0];
+                int ok = (ax == -1 || ax == (int32_t)nd - 1);
+                if (!ok && vars[xvi_raw].is_nchw && ax == 1) ok = 1;
+                if (!ok) { rc = -ENOTSUP; goto done; }
+            }
+            ov->is_nchw = (nd == 4u) ? vars[xvi_raw].is_nchw : 0;
+            vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
             ro->op = ERHAI_ML_VIS_OP_SOFTMAX;
             ro->in0_var = xvi;
-            ro->in_H = vars[xvi].H; ro->in_W = vars[xvi].W; ro->in_C = vars[xvi].C;
+            ro->in_H = vars[xvi_raw].H; ro->in_W = vars[xvi_raw].W; ro->in_C = vars[xvi_raw].C;
             ro->out_H = ov->H; ro->out_W = ov->W; ro->out_C = ov->C;
-        } else if (strcmp(op_name, "upsample_nearest_neighbor") == 0 || strcmp(op_name, "resize_bilinear") == 0) {
+        } else if (strcmp(op_name, "upsample_nearest_neighbor") == 0 ||
+                   strcmp(op_name, "resize_nearest_neighbor") == 0 ||
+                   strcmp(op_name, "resize_bilinear") == 0) {
             char xn[ERHAI_MIL_MAX_NAME];
             if (mil_find_named_ident(args_start, args_end, "x", xn, sizeof(xn)) != 0) { rc = -EINVAL; goto done; }
             int xvi = vis_find_var(vars, n_vars - 1u, xn);
@@ -3064,7 +3326,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 ro->aux = 1u;
             }
         } else if (strcmp(op_name, "concat") == 0) {
-            /* concat(axis = 1, values = (a, b)) */
+            /* concat(axis = 1 or -1, values = (a, b)) */
             const char *vv = NULL, *vve = NULL;
             if (mil_find_named_arg_slice(args_start, args_end, "values", &vv, &vve) != 0) { rc = -ENOTSUP; goto done; }
             vv = mil_skip_ws(vv);
@@ -3076,9 +3338,20 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (*r != ',') { rc = -ENOTSUP; goto done; }
             r++;
             if (mil_parse_ident(&r, b_nm, sizeof(b_nm)) != 0) { rc = -ENOTSUP; goto done; }
+            int avi_raw = vis_find_var_raw(vars, n_vars - 1u, a_nm);
             int avi = vis_find_var(vars, n_vars - 1u, a_nm);
             int bvi = vis_find_var(vars, n_vars - 1u, b_nm);
-            if (avi < 0 || bvi < 0 || vars[avi].H != vars[bvi].H || vars[avi].W != vars[bvi].W) {
+            if (avi < 0 || bvi < 0 || avi_raw < 0) { rc = -ENOTSUP; goto done; }
+            int axc = -1;
+            if (vis_resolve_arg_const(args_start, args_end, "axis", consts, &n_consts, &axc) == 0) {
+                if (consts[axc].ctype != VIS_CTYPE_INT_ARR || consts[axc].n_ivals != 1u) { rc = -ENOTSUP; goto done; }
+                int32_t ax = consts[axc].ivals[0];
+                int ok = vars[avi_raw].is_nchw ? (ax == 1 || ax == -3) : (ax == -1 || ax == (int32_t)nd - 1);
+                if (!ok) { rc = -ENOTSUP; goto done; }
+            }
+            ov->is_nchw = (nd == 4u) ? vars[avi_raw].is_nchw : 0;
+            vis_shape_to_hwc_ex(nd, sh, ov->is_nchw, &ov->H, &ov->W, &ov->C);
+            if (vars[avi].H != vars[bvi].H || vars[avi].W != vars[bvi].W) {
                 rc = -ENOTSUP; goto done;
             }
             ro->op = ERHAI_ML_VIS_OP_CONCAT_C;
@@ -3134,7 +3407,8 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         if ((prod->op == ERHAI_ML_VIS_OP_CONV3X3 || prod->op == ERHAI_ML_VIS_OP_PW1X1 ||
              prod->op == ERHAI_ML_VIS_OP_DW3X3 || prod->op == ERHAI_ML_VIS_OP_ADD ||
              prod->op == ERHAI_ML_VIS_OP_MUL || prod->op == ERHAI_ML_VIS_OP_SUB ||
-             prod->op == ERHAI_ML_VIS_OP_LINEAR) && prod->act == ERHAI_ML_VIS_ACT_NONE) {
+             prod->op == ERHAI_ML_VIS_OP_LINEAR || prod->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE ||
+             prod->op == ERHAI_ML_VIS_OP_MATMUL) && prod->act == ERHAI_ML_VIS_ACT_NONE) {
             prod->act = ro->act;
             prod->clip_min = ro->clip_min;
             prod->clip_max = ro->clip_max;
@@ -3213,9 +3487,9 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
     plan->in_slot = (uint32_t)vars[0].slot;
     plan->out_slot = (uint32_t)vars[out_var_idx].slot;
     plan->in_H = vars[0].H; plan->in_W = vars[0].W; plan->in_C = vars[0].C;
-    plan->in_is_nchw = (in_nd == 4u) ? 1u : 0u;
+    plan->in_is_nchw = vars[0].is_nchw ? 1u : 0u;
     plan->out_H = vars[out_var_idx].H; plan->out_W = vars[out_var_idx].W; plan->out_C = vars[out_var_idx].C;
-    plan->out_is_nchw = (info.out_ndims == 4u) ? 1u : 0u;
+    plan->out_is_nchw = vars[out_var_idx].is_nchw ? 1u : 0u;
     plan->num_threads = ERHAI_ML_MAX_THREADS;
 
     info.num_slots = max_slot_used;
@@ -3237,6 +3511,11 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         po->has_bias = (ro->b_const >= 0 || ro->has_bn) ? 1u : 0u;
         po->clip_min = ro->clip_min; po->clip_max = ro->clip_max;
         po->aux = ro->aux;
+        po->scalar_val = ro->scalar_val;
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            po->dim_in[d] = ro->dim_in[d];
+            po->perm[d] = ro->perm[d];
+        }
     }
 
     /* Pass 3: if weight_bin supplied, resolve BLOBFILEs, fold BatchNorm, and pack HMX/DW3x3 weights */
@@ -3245,7 +3524,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         for (uint32_t k = 0; k < live_ops; ++k) {
             const vis_raw_op_t *ro = &rops[live_map[k]];
             const erhai_ml_vis_op_t *po = &plan->ops[k];
-            if (ro->op == ERHAI_ML_VIS_OP_PW1X1) {
+            if (ro->op == ERHAI_ML_VIS_OP_PW1X1 || ro->op == ERHAI_ML_VIS_OP_LINEAR) {
                 total_packed = (total_packed + 63u) & ~63u;
                 total_packed += (size_t)po->out_C * po->in_C * 2u;
                 total_packed = (total_packed + 63u) & ~63u;
@@ -3258,9 +3537,18 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             } else if (ro->op == ERHAI_ML_VIS_OP_DW3X3) {
                 total_packed = (total_packed + 63u) & ~63u;
                 total_packed += (size_t)erhai_ml_dw3x3_packed_bytes(po->in_C);
-            } else if (ro->op == ERHAI_ML_VIS_OP_LINEAR) {
+            } else if (ro->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
                 total_packed = (total_packed + 63u) & ~63u;
-                total_packed += (size_t)po->out_C * po->in_C * 2u;
+                total_packed += (size_t)po->in_C * po->out_C * po->kH * po->kW * 2u;
+                if (po->kH == 2u && po->kW == 2u && po->stride_h == 2u && po->stride_w == 2u &&
+                    po->pad_top == 0u && po->pad_left == 0u &&
+                    po->out_H == po->in_H * 2u && po->out_W == po->in_W * 2u) {
+                    total_packed = (total_packed + 63u) & ~63u;
+                    total_packed += (size_t)erhai_ml_conv_transpose2x2_hmx_weight_bytes(po->in_C, po->out_C);
+                }
+            } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM && ro->w_const >= 0) {
+                total_packed = (total_packed + 63u) & ~63u;
+                total_packed += (size_t)((po->in_C + 63u) & ~63u) * 2u;
             }
             if (po->has_bias) {
                 total_packed = (total_packed + 63u) & ~63u;
@@ -3275,20 +3563,37 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
         for (uint32_t k = 0; k < live_ops; ++k) {
             const vis_raw_op_t *ro = &rops[live_map[k]];
             erhai_ml_vis_op_t *po = &plan->ops[k];
-            if (ro->w_const < 0) continue;
+            if (ro->w_const < 0 && ro->b_const < 0) continue;
 
-            const vis_const_t *wc = &consts[ro->w_const];
-            size_t w_elems = 0u;
-            if (ro->op == ERHAI_ML_VIS_OP_PW1X1 || ro->op == ERHAI_ML_VIS_OP_LINEAR) {
-                w_elems = (size_t)po->out_C * po->in_C;
-            } else if (ro->op == ERHAI_ML_VIS_OP_CONV3X3) {
-                w_elems = (size_t)po->out_C * po->in_C * 9u;
-            } else if (ro->op == ERHAI_ML_VIS_OP_DW3X3) {
-                w_elems = (size_t)po->in_C * 9u;
-            }
             const uint8_t *w_raw_ptr = NULL;
-            rc = mil_resolve_blobfile(weight_bin, weight_bin_len, wc->blob_offset, w_elems * 2u, &w_raw_ptr);
-            if (rc != 0) goto done;
+            uint16_t *w_inline = NULL;
+            size_t w_elems = 0u;
+            if (ro->w_const >= 0) {
+                const vis_const_t *wc = &consts[ro->w_const];
+                if (ro->op == ERHAI_ML_VIS_OP_PW1X1 || ro->op == ERHAI_ML_VIS_OP_LINEAR) {
+                    w_elems = (size_t)po->out_C * po->in_C;
+                } else if (ro->op == ERHAI_ML_VIS_OP_CONV3X3) {
+                    w_elems = (size_t)po->out_C * po->in_C * 9u;
+                } else if (ro->op == ERHAI_ML_VIS_OP_DW3X3) {
+                    w_elems = (size_t)po->in_C * 9u;
+                } else if (ro->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
+                    w_elems = (size_t)po->in_C * po->out_C * po->kH * po->kW;
+                } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM) {
+                    w_elems = (size_t)po->in_C;
+                }
+                if (wc->ctype == VIS_CTYPE_BLOB_F16) {
+                    rc = mil_resolve_blobfile(weight_bin, weight_bin_len, wc->blob_offset, w_elems * 2u, &w_raw_ptr);
+                    if (rc != 0) goto done;
+                } else if (wc->ctype == VIS_CTYPE_FLOAT && ro->op == ERHAI_ML_VIS_OP_LAYER_NORM) {
+                    w_inline = (uint16_t *)malloc(w_elems * 2u);
+                    if (!w_inline) { rc = -ENOMEM; goto done; }
+                    uint16_t gv16 = vis_f32_to_fp16(wc->fval);
+                    for (size_t j = 0; j < w_elems; ++j) w_inline[j] = gv16;
+                    w_raw_ptr = (const uint8_t *)w_inline;
+                } else {
+                    rc = -ENOTSUP; goto done;
+                }
+            }
 
             const uint8_t *b_raw_ptr = NULL;
             uint16_t *b_inline = NULL;
@@ -3296,14 +3601,15 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 if (consts[ro->b_const].ctype == VIS_CTYPE_BLOB_F16) {
                     rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->b_const].blob_offset,
                                               (size_t)po->out_C * 2u, &b_raw_ptr);
-                    if (rc != 0) goto done;
+                    if (rc != 0) { free(w_inline); goto done; }
                 } else if (consts[ro->b_const].ctype == VIS_CTYPE_FLOAT) {
                     b_inline = (uint16_t *)malloc((size_t)po->out_C * 2u);
-                    if (!b_inline) { rc = -ENOMEM; goto done; }
+                    if (!b_inline) { free(w_inline); rc = -ENOMEM; goto done; }
                     uint16_t bv16 = vis_f32_to_fp16(consts[ro->b_const].fval);
                     for (uint32_t co = 0u; co < po->out_C; ++co) b_inline[co] = bv16;
                     b_raw_ptr = (const uint8_t *)b_inline;
                 } else {
+                    free(w_inline);
                     rc = -ENOTSUP;
                     goto done;
                 }
@@ -3318,38 +3624,57 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
             if (ro->has_bn) {
                 const uint8_t *m_ptr = NULL, *v_ptr = NULL, *g_ptr = NULL, *bt_ptr = NULL;
                 rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->bn_mean_c].blob_offset, (size_t)po->out_C * 2u, &m_ptr);
-                if (rc != 0) goto done;
+                if (rc != 0) { free(w_inline); free(b_inline); goto done; }
                 rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->bn_var_c].blob_offset, (size_t)po->out_C * 2u, &v_ptr);
-                if (rc != 0) goto done;
+                if (rc != 0) { free(w_inline); free(b_inline); goto done; }
                 if (ro->bn_gamma_c >= 0) {
                     rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->bn_gamma_c].blob_offset, (size_t)po->out_C * 2u, &g_ptr);
-                    if (rc != 0) goto done;
+                    if (rc != 0) { free(w_inline); free(b_inline); goto done; }
                 }
                 if (ro->bn_beta_c >= 0) {
                     rc = mil_resolve_blobfile(weight_bin, weight_bin_len, consts[ro->bn_beta_c].blob_offset, (size_t)po->out_C * 2u, &bt_ptr);
-                    if (rc != 0) goto done;
+                    if (rc != 0) { free(w_inline); free(b_inline); goto done; }
                 }
                 w_folded = (uint16_t *)malloc(w_elems * 2u);
                 b_folded = (uint16_t *)malloc((size_t)po->out_C * 2u);
-                if (!w_folded || !b_folded) { free(w_folded); free(b_folded); rc = -ENOMEM; goto done; }
-                size_t per_co = w_elems / po->out_C;
-                for (uint32_t co = 0u; co < po->out_C; ++co) {
-                    float mean  = vis_fp16_to_f32(((const uint16_t *)m_ptr)[co]);
-                    float var   = vis_fp16_to_f32(((const uint16_t *)v_ptr)[co]);
-                    float gamma = g_ptr ? vis_fp16_to_f32(((const uint16_t *)g_ptr)[co]) : 1.0f;
-                    float beta  = bt_ptr ? vis_fp16_to_f32(((const uint16_t *)bt_ptr)[co]) : 0.0f;
-                    float sc    = gamma / sqrtf(var + ro->bn_eps);
-                    float b0    = b_use ? vis_fp16_to_f32(b_use[co]) : 0.0f;
-                    b_folded[co] = vis_f32_to_fp16((b0 - mean) * sc + beta);
-                    for (size_t j = 0; j < per_co; ++j) {
-                        w_folded[(size_t)co * per_co + j] = vis_f32_to_fp16(vis_fp16_to_f32(w_use[(size_t)co * per_co + j]) * sc);
+                if (!w_folded || !b_folded) { free(w_folded); free(b_folded); free(w_inline); free(b_inline); rc = -ENOMEM; goto done; }
+                if (ro->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
+                    size_t kHW = (size_t)po->kH * po->kW;
+                    for (uint32_t co = 0u; co < po->out_C; ++co) {
+                        float mean  = vis_fp16_to_f32(((const uint16_t *)m_ptr)[co]);
+                        float var   = vis_fp16_to_f32(((const uint16_t *)v_ptr)[co]);
+                        float gamma = g_ptr ? vis_fp16_to_f32(((const uint16_t *)g_ptr)[co]) : 1.0f;
+                        float beta  = bt_ptr ? vis_fp16_to_f32(((const uint16_t *)bt_ptr)[co]) : 0.0f;
+                        float sc    = gamma / sqrtf(var + ro->bn_eps);
+                        float b0    = b_use ? vis_fp16_to_f32(b_use[co]) : 0.0f;
+                        b_folded[co] = vis_f32_to_fp16((b0 - mean) * sc + beta);
+                        for (uint32_t ci = 0u; ci < po->in_C; ++ci) {
+                            size_t base = ((size_t)ci * po->out_C + co) * kHW;
+                            for (size_t j = 0; j < kHW; ++j) {
+                                w_folded[base + j] = vis_f32_to_fp16(vis_fp16_to_f32(w_use[base + j]) * sc);
+                            }
+                        }
+                    }
+                } else {
+                    size_t per_co = w_elems / po->out_C;
+                    for (uint32_t co = 0u; co < po->out_C; ++co) {
+                        float mean  = vis_fp16_to_f32(((const uint16_t *)m_ptr)[co]);
+                        float var   = vis_fp16_to_f32(((const uint16_t *)v_ptr)[co]);
+                        float gamma = g_ptr ? vis_fp16_to_f32(((const uint16_t *)g_ptr)[co]) : 1.0f;
+                        float beta  = bt_ptr ? vis_fp16_to_f32(((const uint16_t *)bt_ptr)[co]) : 0.0f;
+                        float sc    = gamma / sqrtf(var + ro->bn_eps);
+                        float b0    = b_use ? vis_fp16_to_f32(b_use[co]) : 0.0f;
+                        b_folded[co] = vis_f32_to_fp16((b0 - mean) * sc + beta);
+                        for (size_t j = 0; j < per_co; ++j) {
+                            w_folded[(size_t)co * per_co + j] = vis_f32_to_fp16(vis_fp16_to_f32(w_use[(size_t)co * per_co + j]) * sc);
+                        }
                     }
                 }
                 w_use = w_folded;
                 b_use = b_folded;
             }
 
-            if (ro->op == ERHAI_ML_VIS_OP_PW1X1) {
+            if (ro->op == ERHAI_ML_VIS_OP_PW1X1 || ro->op == ERHAI_ML_VIS_OP_LINEAR) {
                 off = (off + 63u) & ~63u;
                 po->w_off = (uint32_t)off;
                 memcpy(packed + off, w_use, w_elems * 2u);
@@ -3374,11 +3699,25 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
                 po->w_off = (uint32_t)off;
                 erhai_ml_pack_dw3x3_weights((erhai_u16_t *)(packed + off), w_use, po->in_C);
                 off += (size_t)erhai_ml_dw3x3_packed_bytes(po->in_C);
-            } else if (ro->op == ERHAI_ML_VIS_OP_LINEAR) {
+            } else if (ro->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
                 off = (off + 63u) & ~63u;
                 po->w_off = (uint32_t)off;
                 memcpy(packed + off, w_use, w_elems * 2u);
                 off += w_elems * 2u;
+
+                if (po->kH == 2u && po->kW == 2u && po->stride_h == 2u && po->stride_w == 2u &&
+                    po->pad_top == 0u && po->pad_left == 0u &&
+                    po->out_H == po->in_H * 2u && po->out_W == po->in_W * 2u) {
+                    off = (off + 63u) & ~63u;
+                    po->w_hmx_off = (uint32_t)off;
+                    erhai_ml_pack_conv_transpose2x2_hmx_weights((erhai_u16_t *)(packed + off), w_use, po->in_C, po->out_C);
+                    off += (size_t)erhai_ml_conv_transpose2x2_hmx_weight_bytes(po->in_C, po->out_C);
+                }
+            } else if (ro->op == ERHAI_ML_VIS_OP_LAYER_NORM && w_use) {
+                off = (off + 63u) & ~63u;
+                po->w_off = (uint32_t)off;
+                memcpy(packed + off, w_use, w_elems * 2u);
+                off += (size_t)((po->in_C + 63u) & ~63u) * 2u;
             }
 
             if (po->has_bias && b_use) {
@@ -3390,6 +3729,7 @@ int erhai_mil_parse_mlprogram_vision(const char *mil_text, size_t mil_len,
 
             free(w_folded);
             free(b_folded);
+            free(w_inline);
             free(b_inline);
         }
         if (out_packed_wts) {

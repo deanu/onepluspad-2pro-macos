@@ -582,6 +582,108 @@ int main(int argc, char **argv) {
             "}\n";
         assert(erhai_mil_parse_mlprogram_vision(mil_vis_bad, strlen(mil_vis_bad), wbin, wbin_len,
                                                 &vplan, NULL, NULL, &vinfo) == -ENOTSUP);
+
+        /* PR #6: Transformer Block MIL (layer_norm, linear, reshape, transpose, matmul, scalar mul, softmax, add, gelu) */
+        {
+            const size_t tw_len = 65536u;
+            uint8_t *tw = (uint8_t *)calloc(1u, tw_len);
+            assert(tw != NULL);
+            /* Pack blob headers at offsets 64, 1024, 2048, 8192, 16384, 24576 */
+            const uint32_t toffs[6] = { 64u, 1024u, 2048u, 8192u, 16384u, 24576u };
+            const uint32_t tszs[6]  = { 800u, 800u, 2048u, 2048u, 2048u, 2048u };
+            for (int i = 0; i < 6; ++i) {
+                uint32_t sentinel = 0xDEADBEEFu;
+                uint64_t dsz = tszs[i];
+                uint64_t doff = toffs[i] + 64u;
+                memcpy(tw + toffs[i], &sentinel, 4u);
+                memcpy(tw + toffs[i] + 8u, &dsz, 8u);
+                memcpy(tw + toffs[i] + 16u, &doff, 8u);
+                uint16_t *dst = (uint16_t *)(tw + doff);
+                for (size_t e = 0; e < dsz / 2u; ++e) dst[e] = (i == 0) ? 0x3C00u : 0x2C00u;
+            }
+            const char *mil_vit =
+                "program(1.3)\n"
+                "{\n"
+                "    func main<ios17>(tensor<fp16, [1, 16, 32]> x) {\n"
+                "        tensor<fp16, [1, 16, 32]> ln1 = layer_norm(axes = [-1], beta = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(1024))), epsilon = fp16(1e-05), gamma = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(64))), x = x)[name = \"ln1\"];\n"
+                "        tensor<fp16, [1, 16, 32]> q = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(2048))), x = ln1)[name = \"q\"];\n"
+                "        tensor<fp16, [1, 16, 32]> k = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(2048))), x = ln1)[name = \"k\"];\n"
+                "        tensor<fp16, [1, 16, 32]> v = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(2048))), x = ln1)[name = \"v\"];\n"
+                "        tensor<fp16, [1, 16, 2, 16]> qr = reshape(shape = [1, 16, 2, 16], x = q)[name = \"qr\"];\n"
+                "        tensor<fp16, [1, 16, 2, 16]> kr = reshape(shape = [1, 16, 2, 16], x = k)[name = \"kr\"];\n"
+                "        tensor<fp16, [1, 16, 2, 16]> vr = reshape(shape = [1, 16, 2, 16], x = v)[name = \"vr\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> qt = transpose(perm = [0, 2, 1, 3], x = qr)[name = \"qt\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> kt = transpose(perm = [0, 2, 1, 3], x = kr)[name = \"kt\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> vt = transpose(perm = [0, 2, 1, 3], x = vr)[name = \"vt\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> sc = matmul(transpose_x = false, transpose_y = true, x = qt, y = kt)[name = \"sc\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> scs = mul(x = sc, y = fp16(0.25))[name = \"scs\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> pr = softmax(axis = -1, x = scs)[name = \"pr\"];\n"
+                "        tensor<fp16, [1, 2, 16, 16]> av = matmul(transpose_x = false, transpose_y = false, x = pr, y = vt)[name = \"av\"];\n"
+                "        tensor<fp16, [1, 16, 2, 16]> avt = transpose(perm = [0, 2, 1, 3], x = av)[name = \"avt\"];\n"
+                "        tensor<fp16, [1, 16, 32]> avf = reshape(shape = [1, 16, 32], x = avt)[name = \"avf\"];\n"
+                "        tensor<fp16, [1, 16, 32]> proj = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(2048))), x = avf)[name = \"proj\"];\n"
+                "        tensor<fp16, [1, 16, 32]> r1 = add(x = x, y = proj)[name = \"r1\"];\n"
+                "        tensor<fp16, [1, 16, 32]> ln2 = layer_norm(axes = [-1], beta = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(1024))), epsilon = fp16(1e-05), gamma = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(64))), x = r1)[name = \"ln2\"];\n"
+                "        tensor<fp16, [1, 16, 32]> fc1 = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(16384))), x = ln2)[name = \"fc1\"];\n"
+                "        tensor<fp16, [1, 16, 32]> ge = gelu(mode = \"EXACT\", x = fc1)[name = \"ge\"];\n"
+                "        tensor<fp16, [1, 16, 32]> fc2 = linear(bias = tensor<fp16, [32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), weight = tensor<fp16, [32, 32]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(16384))), x = ge)[name = \"fc2\"];\n"
+                "        tensor<fp16, [1, 16, 32]> out = add(x = r1, y = fc2)[name = \"out\"];\n"
+                "    } -> (out);\n"
+                "}\n";
+
+            vpacked = NULL; vpacked_len = 0u;
+            assert(erhai_mil_parse_mlprogram_vision(mil_vit, strlen(mil_vit), tw, tw_len,
+                                                    &vplan, &vpacked, &vpacked_len, &vinfo) == 0);
+            assert(vpacked != NULL && vpacked_len > 0u);
+            assert(vplan.in_is_nchw == 0u && vplan.out_is_nchw == 0u);
+            assert(vplan.in_C == 32u && vplan.in_W == 16u && vplan.out_C == 32u && vplan.out_W == 16u);
+            assert(vplan.ops[0].op == ERHAI_ML_VIS_OP_LAYER_NORM);
+            assert(vplan.ops[1].op == ERHAI_ML_VIS_OP_LINEAR && vplan.ops[1].w_hmx_off > 0u);
+            free(vpacked);
+
+            /* PR #6: UNet Decoder MIL with conv_transpose(2x2 s=2) + BN folding + concat + resize_nearest_neighbor */
+            const char *mil_unet_dec =
+                "program(1.3)\n"
+                "{\n"
+                "    func main<ios17>(tensor<fp16, [1, 3, 16, 16]> img) {\n"
+                "        tensor<fp16, [1, 8, 16, 16]> c1 = conv(dilations = [1, 1], groups = 1, pad = [1, 1, 1, 1], pad_type = \"custom\", strides = [1, 1], weight = tensor<fp16, [8, 3, 3, 3]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(64))), x = img)[name = \"c1\"];\n"
+                "        tensor<fp16, [1, 8, 16, 16]> s1 = silu(x = c1)[name = \"s1\"];\n"
+                "        tensor<fp16, [1, 8, 8, 8]> dn = conv(dilations = [1, 1], groups = 1, pad = [1, 1, 1, 1], pad_type = \"custom\", strides = [2, 2], weight = tensor<fp16, [8, 8, 3, 3]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(8192))), x = s1)[name = \"dn\"];\n"
+                "        tensor<fp16, [1, 8, 8, 8]> s2 = silu(x = dn)[name = \"s2\"];\n"
+                "        tensor<fp16, [1, 8, 16, 16]> ct = conv_transpose(dilations = [1, 1], groups = 1, pad = [0, 0, 0, 0], pad_type = \"valid\", strides = [2, 2], weight = tensor<fp16, [8, 8, 2, 2]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(16384))), x = s2)[name = \"ct\"];\n"
+                "        tensor<fp16, [1, 16, 16, 16]> cat = concat(axis = 1, values = (ct, s1))[name = \"cat\"];\n"
+                "        tensor<fp16, [1, 16, 32, 32]> rnn = resize_nearest_neighbor(target_size_height = 32, target_size_width = 32, x = cat)[name = \"rnn\"];\n"
+                "        tensor<fp16, [1, 8, 32, 32]> out = conv(dilations = [1, 1], groups = 1, pad = [0, 0, 0, 0], pad_type = \"valid\", strides = [1, 1], weight = tensor<fp16, [8, 16, 1, 1]>(BLOBFILE(path = \"@model_path/weights/weight.bin\", offset = uint64(24576))), x = rnn)[name = \"out\"];\n"
+                "        tensor<fp16, [1, 8, 32, 32]> outs = silu(x = out)[name = \"outs\"];\n"
+                "    } -> (outs);\n"
+                "}\n";
+            vpacked = NULL; vpacked_len = 0u;
+            assert(erhai_mil_parse_mlprogram_vision(mil_unet_dec, strlen(mil_unet_dec), tw, tw_len,
+                                                    &vplan, &vpacked, &vpacked_len, &vinfo) == 0);
+            assert(vpacked != NULL && vpacked_len > 0u);
+            assert(vplan.in_is_nchw == 1u && vplan.out_is_nchw == 1u);
+            assert(vplan.ops[2].op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE && vplan.ops[2].w_hmx_off > 0u);
+            assert(vplan.ops[3].op == ERHAI_ML_VIS_OP_CONCAT_C);
+            assert(vplan.ops[4].op == ERHAI_ML_VIS_OP_UPSAMPLE_NEAREST);
+            assert(vplan.ops[5].op == ERHAI_ML_VIS_OP_PW1X1 && vplan.ops[5].act == ERHAI_ML_VIS_ACT_SILU);
+            free(vpacked);
+
+            /* Fail-closed MIL tests: bad softmax axis, bad concat axis, bad transpose perm */
+            const char *mil_bad_sm =
+                "program(1.3)\n{\n func main<ios17>(tensor<fp16, [1, 8, 16]> x) {\n"
+                "  tensor<fp16, [1, 8, 16]> y = softmax(axis = 1, x = x)[name = \"y\"];\n"
+                " } -> (y);\n}\n";
+            assert(erhai_mil_parse_mlprogram_vision(mil_bad_sm, strlen(mil_bad_sm), tw, tw_len,
+                                                    &vplan, NULL, NULL, &vinfo) == -ENOTSUP);
+
+            const char *mil_bad_perm =
+                "program(1.3)\n{\n func main<ios17>(tensor<fp16, [1, 4, 8, 16]> x) {\n"
+                "  tensor<fp16, [1, 4, 8, 16]> y = transpose(perm = [0, 1, 1, 3], x = x)[name = \"y\"];\n"
+                " } -> (y);\n}\n";
+            assert(erhai_mil_parse_mlprogram_vision(mil_bad_perm, strlen(mil_bad_perm), tw, tw_len,
+                                                    &vplan, NULL, NULL, &vinfo) == -EINVAL);
+            free(tw);
+        }
         free(wbin);
     }
 

@@ -135,6 +135,24 @@ unsigned int __hexagon_udivsi3(unsigned int n, unsigned int d)
     return q;
 }
 
+__attribute__((visibility("hidden")))
+unsigned long long __hexagon_udivdi3(unsigned long long n, unsigned long long d)
+{
+    if (d == 0ull || n < d) return 0ull;
+    unsigned int shift = (unsigned int)(__builtin_clzll(d) - __builtin_clzll(n));
+    unsigned long long q = 0ull;
+    d <<= shift;
+    for (unsigned int i = 0u; i <= shift; ++i) {
+        q <<= 1;
+        if (n >= d) {
+            n -= d;
+            q |= 1ull;
+        }
+        d >>= 1;
+    }
+    return q;
+}
+
 static inline erhai_u64_t skel_read_cycles(void)
 {
     erhai_u64_t c;
@@ -3655,6 +3673,42 @@ static inline float vis_fast_expf(float x)
     return p * s.f;
 }
 
+static inline float vis_fast_rsqrtf(float x)
+{
+    if (x <= 0.0f) return 0.0f;
+    union { float f; erhai_u32_t u; } v;
+    v.f = x;
+    v.u = 0x5f3759dfu - (v.u >> 1);
+    float y = v.f;
+    float xh = 0.5f * x;
+    y = y * (1.5f - xh * y * y);
+    y = y * (1.5f - xh * y * y);
+    y = y * (1.5f - xh * y * y);
+    return y;
+}
+
+static inline float vis_fast_erff(float x)
+{
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = (x < 0.0f) ? -x : x;
+    if (ax > 6.0f) return s;
+    /* Abramowitz & Stegun 7.1.26 (max error < 1.5e-7) */
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f +
+                 t * (-1.453152027f + t * 1.061405429f))));
+    float y = 1.0f - poly * vis_fast_expf(-ax * ax);
+    return s * y;
+}
+
+static inline float vis_fast_tanhf(float x)
+{
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = (x < 0.0f) ? -x : x;
+    if (ax > 10.0f) return s;
+    float e = vis_fast_expf(-2.0f * ax);
+    return s * (1.0f - e) / (1.0f + e);
+}
+
 static inline float vis_apply_act_f32(float v, erhai_u32_t act, float cmin, float cmax)
 {
     switch (act) {
@@ -3686,6 +3740,12 @@ static inline float vis_apply_act_f32(float v, erhai_u32_t act, float cmin, floa
         if (v < cmin) return cmin;
         if (v > cmax) return cmax;
         return v;
+    case ERHAI_ML_VIS_ACT_GELU_EXACT:
+        return 0.5f * v * (1.0f + vis_fast_erff(v * 0.7071067811865475f));
+    case ERHAI_ML_VIS_ACT_GELU_TANH: {
+        float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        return 0.5f * v * (1.0f + vis_fast_tanhf(inner));
+    }
     default:
         return v;
     }
@@ -4139,10 +4199,12 @@ static void vis_pw_unpack_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
             continue;
         }
 #endif
+        erhai_u32_t tile_l1[512] __attribute__((aligned(128)));
         for (erhai_u32_t nt = 0u; nt < nt_cnt; ++nt) {
             const erhai_u32_t c_base = nt * 32u;
             const erhai_u32_t c_lim = (N > c_base) ? ((N - c_base < 32u) ? (N - c_base) : 32u) : 0u;
-            const erhai_u32_t *tile32 = (const erhai_u32_t *)(j->src_tiles + (erhai_uptr_t)(mt * nt_cnt + nt) * 2048u);
+            vis_copy_fast(tile_l1, j->src_tiles + (erhai_uptr_t)(mt * nt_cnt + nt) * 2048u, 2048u);
+            const erhai_u32_t *tile32 = tile_l1;
             erhai_u16_t *col_base = mt_base + c_base;
             for (erhai_u32_t p = 0u; p < 16u; ++p) {
                 const erhai_u32_t r0i = 2u * p;
@@ -4547,9 +4609,10 @@ typedef struct {
     erhai_u32_t        pixels;
     erhai_u32_t        C;
     erhai_u32_t        Cp;
-    erhai_u32_t        b_is_1x1_c;
+    erhai_u32_t        b_mode; /* 0 = full tensor, 1 = 1x1xC broadcast, 2 = scalar_val */
     erhai_u32_t        act;
     float              clip_min, clip_max;
+    float              scalar_val;
 } vis_ew_job_t;
 
 static void vis_ew_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
@@ -4561,7 +4624,7 @@ static void vis_ew_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
     const erhai_u32_t act = j->act;
 
 #ifdef __hexagon__
-    if (j->op == ERHAI_ML_VIS_OP_ADD && !j->b_is_1x1_c &&
+    if (j->op == ERHAI_ML_VIS_OP_ADD && j->b_mode == 0u &&
         (act == ERHAI_ML_VIS_ACT_NONE || act == ERHAI_ML_VIS_ACT_RELU || act == ERHAI_ML_VIS_ACT_RELU6)) {
         erhai_hvx_v vzero = __builtin_HEXAGON_V6_vd0_128B();
         erhai_hvx_v vsix  = hvx_splat_u16(0x4600u);
@@ -4593,14 +4656,16 @@ static void vis_ew_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
 #endif
     for (erhai_u32_t pi = p0; pi < p1; ++pi) {
         const erhai_u16_t *ap = j->a + (erhai_uptr_t)pi * Cp;
-        const erhai_u16_t *bp = j->b ? (j->b_is_1x1_c ? j->b : (j->b + (erhai_uptr_t)pi * Cp)) : (const erhai_u16_t *)0;
+        const erhai_u16_t *bp = (j->b && j->b_mode != 2u)
+            ? ((j->b_mode == 1u) ? j->b : (j->b + (erhai_uptr_t)pi * Cp))
+            : (const erhai_u16_t *)0;
         erhai_u16_t *dp = j->dst + (erhai_uptr_t)pi * Cp;
-        erhai_u32_t c = 0u;
-        for (; c < C; ++c) {
+        for (erhai_u32_t c = 0u; c < C; ++c) {
             float v = skel_fp16_to_f32(ap[c]);
-            if (j->op == ERHAI_ML_VIS_OP_ADD) v += skel_fp16_to_f32(bp[c]);
-            else if (j->op == ERHAI_ML_VIS_OP_MUL) v *= skel_fp16_to_f32(bp[c]);
-            else if (j->op == ERHAI_ML_VIS_OP_SUB) v -= skel_fp16_to_f32(bp[c]);
+            float bv = (j->b_mode == 2u) ? j->scalar_val : (bp ? skel_fp16_to_f32(bp[c]) : 0.0f);
+            if (j->op == ERHAI_ML_VIS_OP_ADD) v += bv;
+            else if (j->op == ERHAI_ML_VIS_OP_MUL) v *= bv;
+            else if (j->op == ERHAI_ML_VIS_OP_SUB) v -= bv;
             if (act != ERHAI_ML_VIS_ACT_NONE) v = vis_apply_act_f32(v, act, j->clip_min, j->clip_max);
             dp[c] = skel_f32_to_fp16(v);
         }
@@ -5038,7 +5103,383 @@ static void vis_concat_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
 }
 
 static float g_vis_gap_partial[ERHAI_ML_MAX_THREADS * 2048u];
-static float g_vis_sm_buf[2048u];
+static float g_vis_sm_buf[ERHAI_ML_MAX_THREADS][2048u];
+
+/* 6-thread Softmax along last dim C (numerically stable max-shift) */
+typedef struct {
+    const erhai_u16_t *src;
+    erhai_u16_t       *dst;
+    erhai_u32_t        rows;
+    erhai_u32_t        C;
+    erhai_u32_t        Cp;
+} vis_softmax_job_t;
+
+static void vis_softmax_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_softmax_job_t *j = (const vis_softmax_job_t *)varg;
+    const erhai_u32_t r0 = (j->rows * tid) / nth;
+    const erhai_u32_t r1 = (j->rows * (tid + 1u)) / nth;
+    float *buf = g_vis_sm_buf[tid];
+    for (erhai_u32_t r = r0; r < r1; ++r) {
+        const erhai_u16_t *sp = j->src + (erhai_uptr_t)r * j->Cp;
+        erhai_u16_t *dp = j->dst + (erhai_uptr_t)r * j->Cp;
+        float mx = skel_fp16_to_f32(sp[0]);
+        for (erhai_u32_t c = 1u; c < j->C; ++c) {
+            float v = skel_fp16_to_f32(sp[c]);
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0f;
+        for (erhai_u32_t c = 0u; c < j->C; ++c) {
+            float e = vis_fast_expf(skel_fp16_to_f32(sp[c]) - mx);
+            buf[c] = e;
+            sum += e;
+        }
+        float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        for (erhai_u32_t c = 0u; c < j->C; ++c) dp[c] = skel_f32_to_fp16(buf[c] * inv);
+        for (erhai_u32_t z = j->C; z < j->Cp; ++z) dp[z] = 0u;
+    }
+}
+
+/* 6-thread LayerNorm along last dim C (FP32 mean/var + optional gamma/beta) */
+typedef struct {
+    const erhai_u16_t *src;
+    const erhai_u16_t *gamma;
+    const erhai_u16_t *beta;
+    erhai_u16_t       *dst;
+    erhai_u32_t        rows;
+    erhai_u32_t        C;
+    erhai_u32_t        Cp;
+    float              eps;
+} vis_layer_norm_job_t;
+
+static void vis_layer_norm_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_layer_norm_job_t *j = (const vis_layer_norm_job_t *)varg;
+    const erhai_u32_t r0 = (j->rows * tid) / nth;
+    const erhai_u32_t r1 = (j->rows * (tid + 1u)) / nth;
+    const float inv_c = 1.0f / (float)j->C;
+    for (erhai_u32_t r = r0; r < r1; ++r) {
+        const erhai_u16_t *sp = j->src + (erhai_uptr_t)r * j->Cp;
+        erhai_u16_t *dp = j->dst + (erhai_uptr_t)r * j->Cp;
+        float sum = 0.0f;
+        for (erhai_u32_t c = 0u; c < j->C; ++c) sum += skel_fp16_to_f32(sp[c]);
+        float mean = sum * inv_c;
+        float vsum = 0.0f;
+        for (erhai_u32_t c = 0u; c < j->C; ++c) {
+            float d = skel_fp16_to_f32(sp[c]) - mean;
+            vsum += d * d;
+        }
+        float inv_std = vis_fast_rsqrtf(vsum * inv_c + j->eps);
+        for (erhai_u32_t c = 0u; c < j->C; ++c) {
+            float v = (skel_fp16_to_f32(sp[c]) - mean) * inv_std;
+            if (j->gamma) v *= skel_fp16_to_f32(j->gamma[c]);
+            if (j->beta)  v += skel_fp16_to_f32(j->beta[c]);
+            dp[c] = skel_f32_to_fp16(v);
+        }
+        for (erhai_u32_t z = j->C; z < j->Cp; ++z) dp[z] = 0u;
+    }
+}
+
+/* 6-thread Batched/2D MatMul FP32-accumulate worker (arbitrary M/N/K, tx/ty) */
+typedef struct {
+    const erhai_u16_t *A;
+    const erhai_u16_t *B;
+    erhai_u16_t       *C;
+    erhai_u32_t        batch;
+    erhai_u32_t        ba;
+    erhai_u32_t        bb;
+    erhai_u32_t        M, N, K;
+    erhai_u32_t        a_rows, a_cp;
+    erhai_u32_t        b_rows, b_cp;
+    erhai_u32_t        c_cp;
+    erhai_u32_t        tx, ty;
+    erhai_u32_t        act;
+    float              clip_min, clip_max;
+} vis_matmul_f32_job_t;
+
+static void vis_matmul_f32_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_matmul_f32_job_t *j = (const vis_matmul_f32_job_t *)varg;
+    const erhai_u32_t total_rows = j->batch * j->M;
+    const erhai_u32_t r0 = (total_rows * tid) / nth;
+    const erhai_u32_t r1 = (total_rows * (tid + 1u)) / nth;
+    const erhai_uptr_t a_bstride = (erhai_uptr_t)j->a_rows * j->a_cp;
+    const erhai_uptr_t b_bstride = (erhai_uptr_t)j->b_rows * j->b_cp;
+    for (erhai_u32_t gr = r0; gr < r1; ++gr) {
+        const erhai_u32_t b = gr / j->M;
+        const erhai_u32_t m = gr % j->M;
+        const erhai_u16_t *ab = j->A + (erhai_uptr_t)((j->ba == 1u) ? 0u : b) * a_bstride;
+        const erhai_u16_t *bb = j->B + (erhai_uptr_t)((j->bb == 1u) ? 0u : b) * b_bstride;
+        erhai_u16_t *cr = j->C + (erhai_uptr_t)gr * j->c_cp;
+        for (erhai_u32_t n = 0u; n < j->N; ++n) {
+            float acc = 0.0f;
+            if (!j->tx && !j->ty) {
+                const erhai_u16_t *ar = ab + (erhai_uptr_t)m * j->a_cp;
+                for (erhai_u32_t k = 0u; k < j->K; ++k) {
+                    acc += skel_fp16_to_f32(ar[k]) * skel_fp16_to_f32(bb[(erhai_uptr_t)k * j->b_cp + n]);
+                }
+            } else if (!j->tx && j->ty) {
+                const erhai_u16_t *ar = ab + (erhai_uptr_t)m * j->a_cp;
+                const erhai_u16_t *br = bb + (erhai_uptr_t)n * j->b_cp;
+                for (erhai_u32_t k = 0u; k < j->K; ++k) {
+                    acc += skel_fp16_to_f32(ar[k]) * skel_fp16_to_f32(br[k]);
+                }
+            } else if (j->tx && !j->ty) {
+                for (erhai_u32_t k = 0u; k < j->K; ++k) {
+                    acc += skel_fp16_to_f32(ab[(erhai_uptr_t)k * j->a_cp + m]) *
+                           skel_fp16_to_f32(bb[(erhai_uptr_t)k * j->b_cp + n]);
+                }
+            } else {
+                const erhai_u16_t *br = bb + (erhai_uptr_t)n * j->b_cp;
+                for (erhai_u32_t k = 0u; k < j->K; ++k) {
+                    acc += skel_fp16_to_f32(ab[(erhai_uptr_t)k * j->a_cp + m]) * skel_fp16_to_f32(br[k]);
+                }
+            }
+            if (j->act != ERHAI_ML_VIS_ACT_NONE) acc = vis_apply_act_f32(acc, j->act, j->clip_min, j->clip_max);
+            cr[n] = skel_f32_to_fp16(acc);
+        }
+        for (erhai_u32_t z = j->N; z < j->c_cp; ++z) cr[z] = 0u;
+    }
+}
+
+/* HMX Croton tile pack workers for dynamic MatMul A (transpose_x) and B (normal or transpose_y) */
+typedef struct {
+    const erhai_u16_t *src;
+    erhai_u8_t        *dst_tiles;
+    erhai_u32_t        m_start, m_cnt, K, a_cp;
+    erhai_u32_t        mt_cnt, kt_cnt;
+} vis_mm_pack_at_job_t;
+
+static void vis_mm_pack_at_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_mm_pack_at_job_t *j = (const vis_mm_pack_at_job_t *)varg;
+    erhai_u16_t tmp[1024] __attribute__((aligned(128)));
+    const erhai_u32_t total = j->mt_cnt * j->kt_cnt;
+    for (erhai_u32_t idx = tid; idx < total; idx += nth) {
+        const erhai_u32_t mt = idx / j->kt_cnt;
+        const erhai_u32_t kt = idx % j->kt_cnt;
+        vis_zero_fast(tmp, 2048u);
+        const erhai_u32_t m0 = j->m_start + mt * 32u;
+        const erhai_u32_t m_lim = (mt * 32u + 32u <= j->m_cnt) ? 32u : (j->m_cnt - mt * 32u);
+        const erhai_u32_t k0 = kt * 32u;
+        const erhai_u32_t k_lim = (k0 + 32u <= j->K) ? 32u : (j->K - k0);
+        for (erhai_u32_t kl = 0u; kl < k_lim; ++kl) {
+            const erhai_u16_t *srow = j->src + (erhai_uptr_t)(k0 + kl) * j->a_cp + m0;
+            for (erhai_u32_t ml = 0u; ml < m_lim; ++ml) {
+                tmp[erhai_ml_croton_idx_hf(ml, kl)] = srow[ml];
+            }
+        }
+        vis_copy_fast(j->dst_tiles + (erhai_uptr_t)idx * 2048u, tmp, 2048u);
+    }
+}
+
+typedef struct {
+    const erhai_u16_t *src;
+    erhai_u8_t        *dst_tiles;
+    erhai_u32_t        K, N, b_cp, ty;
+    erhai_u32_t        nt_cnt, kt_cnt;
+} vis_mm_pack_b_job_t;
+
+static void vis_mm_pack_b_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_mm_pack_b_job_t *j = (const vis_mm_pack_b_job_t *)varg;
+    erhai_u16_t tmp[1024] __attribute__((aligned(128)));
+    const erhai_u32_t total = j->nt_cnt * j->kt_cnt;
+    for (erhai_u32_t idx = tid; idx < total; idx += nth) {
+        const erhai_u32_t nt = idx / j->kt_cnt;
+        const erhai_u32_t kt = idx % j->kt_cnt;
+        vis_zero_fast(tmp, 2048u);
+        const erhai_u32_t n0 = nt * 32u;
+        const erhai_u32_t n_lim = (n0 + 32u <= j->N) ? 32u : (j->N - n0);
+        const erhai_u32_t k0 = kt * 32u;
+        const erhai_u32_t k_lim = (k0 + 32u <= j->K) ? 32u : (j->K - k0);
+        if (!j->ty) {
+            for (erhai_u32_t kl = 0u; kl < k_lim; ++kl) {
+                const erhai_u16_t *srow = j->src + (erhai_uptr_t)(k0 + kl) * j->b_cp + n0;
+                for (erhai_u32_t nl = 0u; nl < n_lim; ++nl) {
+                    tmp[erhai_ml_croton_idx_hf(kl, nl)] = srow[nl];
+                }
+            }
+        } else {
+            for (erhai_u32_t nl = 0u; nl < n_lim; ++nl) {
+                const erhai_u16_t *srow = j->src + (erhai_uptr_t)(n0 + nl) * j->b_cp + k0;
+                for (erhai_u32_t kl = 0u; kl < k_lim; ++kl) {
+                    tmp[erhai_ml_croton_idx_hf(kl, nl)] = srow[kl];
+                }
+            }
+        }
+        vis_copy_fast(j->dst_tiles + (erhai_uptr_t)idx * 2048u, tmp, 2048u);
+    }
+}
+
+/* 2x2 stride=2 ConvTranspose HMX phase unpack worker */
+typedef struct {
+    const erhai_u8_t *src_tiles;
+    erhai_u16_t      *dst;
+    erhai_u32_t       m_start, m_cnt;
+    erhai_u32_t       in_W, out_W, N, Np;
+    erhai_u32_t       mt_cnt, nt_cnt;
+    erhai_u32_t       py, px;
+    erhai_u32_t       post_act;
+    float             clip_min, clip_max;
+} vis_ct2x2_unpack_job_t;
+
+static void vis_ct2x2_unpack_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_ct2x2_unpack_job_t *j = (const vis_ct2x2_unpack_job_t *)varg;
+    erhai_u16_t pair_l1[64] __attribute__((aligned(128)));
+    erhai_u16_t row_buf[64] __attribute__((aligned(128)));
+    for (erhai_u32_t lm = tid; lm < j->m_cnt; lm += nth) {
+        const erhai_u32_t mt = lm >> 5;
+        const erhai_u32_t mr = lm & 31u;
+        const erhai_u32_t gm = j->m_start + lm;
+        const erhai_u32_t iy = gm / j->in_W;
+        const erhai_u32_t ix = gm % j->in_W;
+        const erhai_u32_t oy = iy * 2u + j->py;
+        const erhai_u32_t ox = ix * 2u + j->px;
+        erhai_u16_t *dp = j->dst + ((erhai_uptr_t)oy * j->out_W + ox) * j->Np;
+        for (erhai_u32_t nt = 0u; nt < j->nt_cnt; ++nt) {
+            const erhai_u8_t *pair_vtcm = j->src_tiles +
+                (erhai_uptr_t)(mt * j->nt_cnt + nt) * 2048u + (erhai_uptr_t)(mr >> 1) * 128u;
+            vis_copy_fast(pair_l1, pair_vtcm, 128u);
+            const erhai_u32_t n0 = nt * 32u;
+            const erhai_u32_t n_lim = (n0 + 32u <= j->N) ? 32u : (j->N - n0);
+            const erhai_u32_t odd = mr & 1u;
+            for (erhai_u32_t nl = 0u; nl < 32u; ++nl) {
+                if (nl < n_lim) {
+                    erhai_u16_t h = pair_l1[2u * nl + odd];
+                    if (j->post_act != ERHAI_ML_VIS_ACT_NONE) {
+                        h = skel_f32_to_fp16(vis_apply_act_f32(skel_fp16_to_f32(h),
+                                                               j->post_act, j->clip_min, j->clip_max));
+                    }
+                    row_buf[nl] = h;
+                } else {
+                    row_buf[nl] = 0u;
+                }
+            }
+            vis_copy_fast(dp + n0, row_buf, 64u);
+        }
+    }
+}
+
+/* General 6-thread 2D ConvTranspose FP32-accumulate worker (IOHW [in_C, out_C, kH, kW]) */
+typedef struct {
+    const erhai_u16_t *src;
+    const erhai_u16_t *w_iohw;
+    const erhai_u16_t *bias;
+    erhai_u16_t       *dst;
+    erhai_u32_t        iH, iW, iC, iCp, oH, oW, oC, oCp;
+    erhai_u32_t        kH, kW, sh, sw, pt, pl, act;
+    float              clip_min, clip_max;
+} vis_conv_transpose_job_t;
+
+static void vis_conv_transpose_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_conv_transpose_job_t *j = (const vis_conv_transpose_job_t *)varg;
+    const erhai_u32_t kHW = j->kH * j->kW;
+    for (erhai_u32_t oy = tid; oy < j->oH; oy += nth) {
+        erhai_u16_t *drow = j->dst + (erhai_uptr_t)oy * j->oW * j->oCp;
+        for (erhai_u32_t ox = 0u; ox < j->oW; ++ox) {
+            erhai_u16_t *dp = drow + (erhai_uptr_t)ox * j->oCp;
+            for (erhai_u32_t co = 0u; co < j->oC; ++co) {
+                float acc = j->bias ? skel_fp16_to_f32(j->bias[co]) : 0.0f;
+                for (erhai_u32_t ky = 0u; ky < j->kH; ++ky) {
+                    erhai_i32_t sy = (erhai_i32_t)oy + (erhai_i32_t)j->pt - (erhai_i32_t)ky;
+                    if (sy < 0 || (erhai_u32_t)sy % j->sh != 0u) continue;
+                    erhai_u32_t iy = (erhai_u32_t)sy / j->sh;
+                    if (iy >= j->iH) continue;
+                    for (erhai_u32_t kx = 0u; kx < j->kW; ++kx) {
+                        erhai_i32_t sx = (erhai_i32_t)ox + (erhai_i32_t)j->pl - (erhai_i32_t)kx;
+                        if (sx < 0 || (erhai_u32_t)sx % j->sw != 0u) continue;
+                        erhai_u32_t ix = (erhai_u32_t)sx / j->sw;
+                        if (ix >= j->iW) continue;
+                        const erhai_u16_t *px = j->src + ((erhai_uptr_t)iy * j->iW + ix) * j->iCp;
+                        const erhai_u32_t tap = ky * j->kW + kx;
+                        for (erhai_u32_t ci = 0u; ci < j->iC; ++ci) {
+                            acc += skel_fp16_to_f32(px[ci]) *
+                                   skel_fp16_to_f32(j->w_iohw[((erhai_uptr_t)ci * j->oC + co) * kHW + tap]);
+                        }
+                    }
+                }
+                if (j->act != ERHAI_ML_VIS_ACT_NONE) acc = vis_apply_act_f32(acc, j->act, j->clip_min, j->clip_max);
+                dp[co] = skel_f32_to_fp16(acc);
+            }
+            for (erhai_u32_t z = j->oC; z < j->oCp; ++z) dp[z] = 0u;
+        }
+    }
+}
+
+/* General 6-thread 2D/3D/4D Transpose worker (pad32 on last dim) */
+typedef struct {
+    const erhai_u16_t *src;
+    erhai_u16_t       *dst;
+    erhai_u32_t        nd;
+    erhai_u32_t        dim_in[4];
+    erhai_u32_t        dim_out[4];
+    erhai_u32_t        perm[4];
+    erhai_u32_t        in_cp;
+    erhai_u32_t        out_cp;
+    erhai_u32_t        out_rows;
+} vis_transpose_job_t;
+
+static void vis_transpose_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_transpose_job_t *j = (const vis_transpose_job_t *)varg;
+    const erhai_u32_t nd = j->nd;
+    const erhai_u32_t r0 = (j->out_rows * tid) / nth;
+    const erhai_u32_t r1 = (j->out_rows * (tid + 1u)) / nth;
+    const erhai_u32_t out_last = j->dim_out[nd - 1u];
+    erhai_u32_t in_stride[4] = { 1u, 1u, 1u, 1u };
+    in_stride[nd - 1u] = 1u;
+    if (nd >= 2u) in_stride[nd - 2u] = j->in_cp;
+    for (int d = (int)nd - 3; d >= 0; --d) {
+        in_stride[d] = in_stride[d + 1] * j->dim_in[d + 1];
+    }
+    for (erhai_u32_t orow = r0; orow < r1; ++orow) {
+        erhai_u32_t oc[4] = { 0u, 0u, 0u, 0u };
+        erhai_u32_t tmp = orow;
+        for (int d = (int)nd - 2; d >= 0; --d) {
+            oc[d] = tmp % j->dim_out[d];
+            tmp /= j->dim_out[d];
+        }
+        erhai_u16_t *dp = j->dst + (erhai_uptr_t)orow * j->out_cp;
+        for (erhai_u32_t ol = 0u; ol < out_last; ++ol) {
+            oc[nd - 1u] = ol;
+            erhai_u32_t ic[4] = { 0u, 0u, 0u, 0u };
+            for (erhai_u32_t d = 0u; d < nd; ++d) ic[j->perm[d]] = oc[d];
+            erhai_uptr_t soff = 0u;
+            for (erhai_u32_t d = 0u; d < nd; ++d) soff += (erhai_uptr_t)ic[d] * in_stride[d];
+            dp[ol] = j->src[soff];
+        }
+        for (erhai_u32_t z = out_last; z < j->out_cp; ++z) dp[z] = 0u;
+    }
+}
+
+/* 6-thread Reshape pad32 repack worker */
+typedef struct {
+    const erhai_u16_t *src;
+    erhai_u16_t       *dst;
+    erhai_u32_t        in_C, in_Cp;
+    erhai_u32_t        out_rows, out_C, out_Cp;
+} vis_reshape_job_t;
+
+static void vis_reshape_worker(void *varg, erhai_u32_t tid, erhai_u32_t nth)
+{
+    const vis_reshape_job_t *j = (const vis_reshape_job_t *)varg;
+    const erhai_u32_t r0 = (j->out_rows * tid) / nth;
+    const erhai_u32_t r1 = (j->out_rows * (tid + 1u)) / nth;
+    for (erhai_u32_t orow = r0; orow < r1; ++orow) {
+        erhai_u16_t *dp = j->dst + (erhai_uptr_t)orow * j->out_Cp;
+        erhai_u64_t base_lin = (erhai_u64_t)orow * j->out_C;
+        for (erhai_u32_t oc = 0u; oc < j->out_C; ++oc) {
+            erhai_u64_t lin = base_lin + oc;
+            erhai_u32_t ir = (erhai_u32_t)(lin / j->in_C);
+            erhai_u32_t ic = (erhai_u32_t)(lin % j->in_C);
+            dp[oc] = j->src[(erhai_uptr_t)ir * j->in_Cp + ic];
+        }
+        for (erhai_u32_t z = j->out_C; z < j->out_Cp; ++z) dp[z] = 0u;
+    }
+}
 
 static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
                                   const erhai_u16_t *in_f16, erhai_u32_t in_bytes,
@@ -5053,17 +5494,19 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
         return -2;
     }
 
-    const erhai_u32_t in_rs = plan->in_row_stride_elems ? plan->in_row_stride_elems : plan->in_W;
+    const erhai_u32_t in_rs = plan->in_row_stride_elems
+        ? plan->in_row_stride_elems : (plan->in_is_nchw ? plan->in_W : plan->in_C);
     const erhai_u32_t in_ps = plan->in_plane_stride_elems ? plan->in_plane_stride_elems : (plan->in_H * in_rs);
-    const erhai_u32_t out_rs = plan->out_row_stride_elems ? plan->out_row_stride_elems : plan->out_W;
+    const erhai_u32_t out_rs = plan->out_row_stride_elems
+        ? plan->out_row_stride_elems : (plan->out_is_nchw ? plan->out_W : plan->out_C);
     const erhai_u32_t out_ps = plan->out_plane_stride_elems ? plan->out_plane_stride_elems : (plan->out_H * out_rs);
 
     const erhai_u64_t need_in_bytes = plan->in_is_nchw
         ? (erhai_u64_t)plan->in_C * in_ps * 2ull
-        : (erhai_u64_t)plan->in_H * plan->in_W * plan->in_C * 2ull;
+        : (erhai_u64_t)plan->in_H * plan->in_W * in_rs * 2ull;
     const erhai_u64_t need_out_bytes = plan->out_is_nchw
         ? (erhai_u64_t)plan->out_C * out_ps * 2ull
-        : (erhai_u64_t)plan->out_H * plan->out_W * plan->out_C * 2ull;
+        : (erhai_u64_t)plan->out_H * plan->out_W * out_rs * 2ull;
     if (need_in_bytes > in_bytes || need_out_bytes > out_bytes) return -2;
 
     /* Validate all ops up front */
@@ -5170,7 +5613,7 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
             erhai_u32_t pixels = plan->in_H * plan->in_W;
             for (erhai_u32_t p = 0u; p < pixels; ++p) {
                 erhai_u16_t *dp = slots[plan->in_slot] + (erhai_uptr_t)p * cp;
-                skel_copy(dp, in_f16 + (erhai_uptr_t)p * plan->in_C, plan->in_C * 2u);
+                skel_copy(dp, in_f16 + (erhai_uptr_t)p * in_rs, plan->in_C * 2u);
                 for (erhai_u32_t z = plan->in_C; z < cp; ++z) dp[z] = 0u;
             }
         }
@@ -5189,7 +5632,8 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
         erhai_u16_t *dst = slots[op->out];
         const erhai_u16_t *bias = op->has_bias ? (const erhai_u16_t *)(wts_blob + op->b_off) : (const erhai_u16_t *)0;
 
-        if (op->op == ERHAI_ML_VIS_OP_PW1X1 || op->op == ERHAI_ML_VIS_OP_CONV3X3) {
+        if (op->op == ERHAI_ML_VIS_OP_PW1X1 || op->op == ERHAI_ML_VIS_OP_CONV3X3 ||
+            (op->op == ERHAI_ML_VIS_OP_LINEAR && hmx_locked && op->w_hmx_off != 0u && op->out_H * op->out_W >= 16u)) {
             const erhai_u32_t is_3x3 = (op->op == ERHAI_ML_VIS_OP_CONV3X3);
             const erhai_u32_t M = op->out_H * op->out_W;
             const erhai_u32_t K = op->in_C;
@@ -5365,7 +5809,7 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
             if (do_prof) prof_cyc[5] += skel_read_cycles() - pc0;
         } else if (op->op == ERHAI_ML_VIS_OP_ADD || op->op == ERHAI_ML_VIS_OP_MUL ||
                    op->op == ERHAI_ML_VIS_OP_SUB || op->op == ERHAI_ML_VIS_OP_ACT) {
-            if (op->op != ERHAI_ML_VIS_OP_ACT && !src1) { rc_ret = -2; goto done; }
+            if (op->op != ERHAI_ML_VIS_OP_ACT && op->aux != 2u && !src1) { rc_ret = -2; goto done; }
             vis_ew_job_t j;
             j.op = op->op;
             j.a = src0;
@@ -5374,10 +5818,11 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
             j.pixels = op->out_H * op->out_W;
             j.C = op->out_C;
             j.Cp = vis_cpad32(op->out_C);
-            j.b_is_1x1_c = op->aux;
+            j.b_mode = op->aux;
             j.act = op->act;
             j.clip_min = op->clip_min;
             j.clip_max = op->clip_max;
+            j.scalar_val = op->scalar_val;
             ml_pool_dispatch(&g_ml_ctx, vis_ew_worker, &j, req_nth);
         } else if (op->op == ERHAI_ML_VIS_OP_GAP) {
             if (op->in_C == 0u || op->in_C > 2048u) { rc_ret = -2; goto done; }
@@ -5432,26 +5877,263 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
             if (do_prof) prof_cyc[6] += skel_read_cycles() - pc0;
         } else if (op->op == ERHAI_ML_VIS_OP_SOFTMAX) {
             if (op->in_C == 0u || op->in_C > 2048u) { rc_ret = -2; goto done; }
-            erhai_u32_t pixels = op->out_H * op->out_W;
-            erhai_u32_t Cp = vis_cpad32(op->in_C);
-            for (erhai_u32_t p = 0u; p < pixels; ++p) {
-                const erhai_u16_t *sp = src0 + (erhai_uptr_t)p * Cp;
-                erhai_u16_t *dp = dst + (erhai_uptr_t)p * Cp;
-                float mx = skel_fp16_to_f32(sp[0]);
-                for (erhai_u32_t c = 1u; c < op->in_C; ++c) {
-                    float v = skel_fp16_to_f32(sp[c]);
-                    if (v > mx) mx = v;
-                }
-                float sum = 0.0f;
-                for (erhai_u32_t c = 0u; c < op->in_C; ++c) {
-                    float e = skel_expf(skel_fp16_to_f32(sp[c]) - mx);
-                    g_vis_sm_buf[c] = e;
-                    sum += e;
-                }
-                float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                for (erhai_u32_t c = 0u; c < op->in_C; ++c) dp[c] = skel_f32_to_fp16(g_vis_sm_buf[c] * inv);
-                for (erhai_u32_t z = op->in_C; z < Cp; ++z) dp[z] = 0u;
+            vis_softmax_job_t j;
+            j.src = src0;
+            j.dst = dst;
+            j.rows = op->out_H * op->out_W;
+            j.C = op->in_C;
+            j.Cp = vis_cpad32(op->in_C);
+            if (do_prof) pc0 = skel_read_cycles();
+            ml_pool_dispatch(&g_ml_ctx, vis_softmax_worker, &j, req_nth);
+            if (do_prof) prof_cyc[7] += skel_read_cycles() - pc0;
+        } else if (op->op == ERHAI_ML_VIS_OP_LAYER_NORM) {
+            if (op->in_C == 0u || op->out_C != op->in_C) { rc_ret = -2; goto done; }
+            const erhai_u16_t *gamma = (const erhai_u16_t *)0;
+            if (op->aux & 1u) {
+                if ((erhai_u64_t)op->w_off + (erhai_u64_t)op->in_C * 2ull > wts_bytes) { rc_ret = -2; goto done; }
+                gamma = (const erhai_u16_t *)(wts_blob + op->w_off);
             }
+            vis_layer_norm_job_t j;
+            j.src = src0;
+            j.gamma = gamma;
+            j.beta = bias;
+            j.dst = dst;
+            j.rows = op->out_H * op->out_W;
+            j.C = op->in_C;
+            j.Cp = vis_cpad32(op->in_C);
+            j.eps = (op->scalar_val > 0.0f) ? op->scalar_val : 1e-5f;
+            if (do_prof) pc0 = skel_read_cycles();
+            ml_pool_dispatch(&g_ml_ctx, vis_layer_norm_worker, &j, req_nth);
+            if (do_prof) prof_cyc[7] += skel_read_cycles() - pc0;
+        } else if (op->op == ERHAI_ML_VIS_OP_MATMUL) {
+            if (!src1 || op->out_H == 0u || op->out_W == 0u || op->out_C == 0u || op->kH == 0u) {
+                rc_ret = -2; goto done;
+            }
+            const erhai_u32_t B = op->out_H;
+            const erhai_u32_t M = op->out_W;
+            const erhai_u32_t N = op->out_C;
+            const erhai_u32_t K = op->kH;
+            const erhai_u32_t tx = op->aux & 1u;
+            const erhai_u32_t ty = (op->aux >> 1) & 1u;
+            const erhai_u32_t ba = op->in_H ? op->in_H : B;
+            const erhai_u32_t bb = op->stride_h ? op->stride_h : B;
+            const erhai_u32_t a_rows = op->in_W;
+            const erhai_u32_t a_cp = vis_cpad32(op->in_C);
+            const erhai_u32_t b_rows = op->stride_w;
+            const erhai_u32_t b_cp = vis_cpad32(op->kW);
+            const erhai_u32_t c_cp = vis_cpad32(N);
+            const erhai_u32_t kt_cnt = (K + 31u) >> 5;
+            const erhai_u32_t nt_cnt = (N + 31u) >> 5;
+            const erhai_u32_t b_tile_bytes = nt_cnt * kt_cnt * 2048u;
+            if (hmx_locked && M >= 32u && N >= 32u && K >= 32u && kt_cnt <= 128u &&
+                ws_bytes >= 2048u + b_tile_bytes + (kt_cnt + nt_cnt) * 2048u) {
+                erhai_u32_t *bias256 = (erhai_u32_t *)vtcm_ws_base;
+                erhai_u8_t  *b_vtcm  = (erhai_u8_t *)(vtcm_ws_base + 2048u);
+                erhai_u8_t  *tile_ws = b_vtcm + ((b_tile_bytes + 2047u) & ~2047u);
+                erhai_u32_t tile_ws_bytes = ws_bytes - 2048u - ((b_tile_bytes + 2047u) & ~2047u);
+                erhai_u32_t bytes_per_mt = (kt_cnt + nt_cnt) * 2048u;
+                erhai_u32_t max_batch_mt = tile_ws_bytes / bytes_per_mt;
+                if (max_batch_mt == 0u) max_batch_mt = 1u;
+                if (max_batch_mt > 64u) max_batch_mt = 64u;
+                const erhai_u32_t total_mt = (M + 31u) >> 5;
+                const erhai_u32_t nt_w_bytes = kt_cnt * 2048u;
+                const int hw_relu = (op->act == ERHAI_ML_VIS_ACT_RELU || op->act == ERHAI_ML_VIS_ACT_RELU6);
+                const erhai_u32_t cvt_ctrl = hw_relu ? 0u : ERHAI_HMX_CVT_LINEAR_CLEAR;
+                const erhai_u32_t post_act = (op->act == ERHAI_ML_VIS_ACT_RELU) ? ERHAI_ML_VIS_ACT_NONE : op->act;
+                ml_hmx_build_bias256(bias256, (const erhai_u16_t *)0, N, 0u);
+                ml_hmx_apply_bias256(bias256);
+                for (erhai_u32_t bi = 0u; bi < B; ++bi) {
+                    const erhai_u16_t *ab = src0 + (erhai_uptr_t)((ba == 1u) ? 0u : bi) * a_rows * a_cp;
+                    const erhai_u16_t *bbp = src1 + (erhai_uptr_t)((bb == 1u) ? 0u : bi) * b_rows * b_cp;
+                    erhai_u16_t *cb = dst + (erhai_uptr_t)bi * M * c_cp;
+                    if (bi == 0u || bb > 1u) {
+                        vis_mm_pack_b_job_t pbj;
+                        pbj.src = bbp; pbj.dst_tiles = b_vtcm;
+                        pbj.K = K; pbj.N = N; pbj.b_cp = b_cp; pbj.ty = ty;
+                        pbj.nt_cnt = nt_cnt; pbj.kt_cnt = kt_cnt;
+                        ml_pool_dispatch(&g_ml_ctx, vis_mm_pack_b_worker, &pbj, req_nth);
+                    }
+                    for (erhai_u32_t mt0 = 0u; mt0 < total_mt; mt0 += max_batch_mt) {
+                        erhai_u32_t batch_mt = (mt0 + max_batch_mt <= total_mt) ? max_batch_mt : (total_mt - mt0);
+                        erhai_u32_t m_start = mt0 * 32u;
+                        erhai_u32_t m_cnt = (m_start + batch_mt * 32u <= M) ? (batch_mt * 32u) : (M - m_start);
+                        erhai_u8_t *act_tiles = tile_ws;
+                        erhai_u8_t *out_tiles = act_tiles + (erhai_uptr_t)batch_mt * kt_cnt * 2048u;
+                        if (!tx) {
+                            vis_pw_pack_job_t pj;
+                            pj.src = ab + (erhai_uptr_t)m_start * a_cp;
+                            pj.dst_tiles = act_tiles;
+                            pj.m_cnt = m_cnt; pj.K_pad = a_cp;
+                            pj.mt_cnt = batch_mt; pj.kt_cnt = kt_cnt;
+                            ml_pool_dispatch(&g_ml_ctx, vis_pw_pack_worker, &pj, req_nth);
+                        } else {
+                            vis_mm_pack_at_job_t pj;
+                            pj.src = ab; pj.dst_tiles = act_tiles;
+                            pj.m_start = m_start; pj.m_cnt = m_cnt; pj.K = K; pj.a_cp = a_cp;
+                            pj.mt_cnt = batch_mt; pj.kt_cnt = kt_cnt;
+                            ml_pool_dispatch(&g_ml_ctx, vis_mm_pack_at_worker, &pj, req_nth);
+                        }
+                        for (erhai_u32_t nt = 0u; nt < nt_cnt; ++nt) {
+                            const erhai_u8_t *wt = b_vtcm + (erhai_uptr_t)nt * nt_w_bytes;
+                            for (erhai_u32_t mt = 0u; mt < batch_mt; ++mt) {
+                                for (erhai_u32_t kt = 0u; kt < kt_cnt; ++kt) {
+                                    a_ptrs[kt] = act_tiles + (erhai_uptr_t)(mt * kt_cnt + kt) * 2048u;
+                                }
+                                erhai_u8_t *ct = out_tiles + (erhai_uptr_t)(mt * nt_cnt + nt) * 2048u;
+                                ml_hmx_conv_ptrs_hf(a_ptrs, wt, ct, kt_cnt, cvt_ctrl);
+                            }
+                        }
+                        total_hmx_tiles += batch_mt * nt_cnt * kt_cnt;
+                        vis_pw_unpack_job_t uj;
+                        uj.src_tiles = out_tiles;
+                        uj.dst = cb + (erhai_uptr_t)m_start * c_cp;
+                        uj.m_cnt = m_cnt; uj.N = N; uj.N_pad = c_cp;
+                        uj.mt_cnt = batch_mt; uj.nt_cnt = nt_cnt;
+                        uj.post_act = post_act; uj.clip_min = op->clip_min; uj.clip_max = op->clip_max;
+                        ml_pool_dispatch(&g_ml_ctx, vis_pw_unpack_worker, &uj, req_nth);
+                    }
+                }
+            } else {
+                vis_matmul_f32_job_t j;
+                j.A = src0; j.B = src1; j.C = dst;
+                j.batch = B; j.ba = ba; j.bb = bb;
+                j.M = M; j.N = N; j.K = K;
+                j.a_rows = a_rows; j.a_cp = a_cp;
+                j.b_rows = b_rows; j.b_cp = b_cp;
+                j.c_cp = c_cp; j.tx = tx; j.ty = ty;
+                j.act = op->act; j.clip_min = op->clip_min; j.clip_max = op->clip_max;
+                if (do_prof) pc0 = skel_read_cycles();
+                ml_pool_dispatch(&g_ml_ctx, vis_matmul_f32_worker, &j, req_nth);
+                if (do_prof) prof_cyc[6] += skel_read_cycles() - pc0;
+            }
+        } else if (op->op == ERHAI_ML_VIS_OP_CONV_TRANSPOSE) {
+            if (op->kH == 0u || op->kH > 7u || op->kW == 0u || op->kW > 7u ||
+                op->stride_h == 0u || op->stride_h > 4u || op->stride_w == 0u || op->stride_w > 4u) {
+                rc_ret = -2; goto done;
+            }
+            const erhai_u64_t raw_wb = (erhai_u64_t)op->in_C * op->out_C * op->kH * op->kW * 2ull;
+            const erhai_u32_t M_in = op->in_H * op->in_W;
+            const erhai_u32_t K = op->in_C, Kp = vis_cpad32(K);
+            const erhai_u32_t N = op->out_C, Np = vis_cpad32(N);
+            const erhai_u32_t kt_cnt = (K + 31u) >> 5;
+            const erhai_u32_t nt_cnt = (N + 31u) >> 5;
+            const erhai_u32_t phase_wb = erhai_ml_linear_hmx_weight_bytes(K, N);
+            const erhai_u32_t nt_w_bytes = kt_cnt * 2048u;
+            const int can_hmx_2x2 = (hmx_locked && op->kH == 2u && op->kW == 2u &&
+                                     op->stride_h == 2u && op->stride_w == 2u &&
+                                     op->pad_top == 0u && op->pad_left == 0u &&
+                                     op->out_H == op->in_H * 2u && op->out_W == op->in_W * 2u &&
+                                     op->w_hmx_off != 0u && kt_cnt <= 128u &&
+                                     (erhai_u64_t)op->w_hmx_off + 4ull * phase_wb <= wts_bytes &&
+                                     ws_bytes >= 2048u + nt_w_bytes + (kt_cnt + nt_cnt) * 2048u);
+            if (can_hmx_2x2) {
+                erhai_u32_t *bias256 = (erhai_u32_t *)vtcm_ws_base;
+                erhai_u8_t  *w_vtcm  = (erhai_u8_t *)(vtcm_ws_base + 2048u);
+                const int fit_phase = (2048u + phase_wb + (kt_cnt + nt_cnt) * 2048u <= ws_bytes);
+                erhai_u32_t w_res = fit_phase ? ((phase_wb + 2047u) & ~2047u) : ((nt_w_bytes + 2047u) & ~2047u);
+                erhai_u8_t *tile_ws = w_vtcm + w_res;
+                erhai_u32_t tile_ws_bytes = ws_bytes - 2048u - w_res;
+                erhai_u32_t bytes_per_mt = (kt_cnt + nt_cnt) * 2048u;
+                erhai_u32_t max_batch_mt = tile_ws_bytes / bytes_per_mt;
+                if (max_batch_mt == 0u) max_batch_mt = 1u;
+                if (max_batch_mt > 64u) max_batch_mt = 64u;
+                const erhai_u32_t total_mt = (M_in + 31u) >> 5;
+                const int hw_relu = (op->act == ERHAI_ML_VIS_ACT_RELU || op->act == ERHAI_ML_VIS_ACT_RELU6);
+                const erhai_u32_t cvt_ctrl = hw_relu ? 0u : ERHAI_HMX_CVT_LINEAR_CLEAR;
+                const erhai_u32_t post_act = (op->act == ERHAI_ML_VIS_ACT_RELU) ? ERHAI_ML_VIS_ACT_NONE : op->act;
+                for (erhai_u32_t phase = 0u; phase < 4u; ++phase) {
+                    const erhai_u8_t *p_src_w = wts_blob + op->w_hmx_off + (erhai_uptr_t)phase * phase_wb;
+                    if (fit_phase) vis_copy_fast(w_vtcm, p_src_w, phase_wb);
+                    for (erhai_u32_t mt0 = 0u; mt0 < total_mt; mt0 += max_batch_mt) {
+                        erhai_u32_t batch_mt = (mt0 + max_batch_mt <= total_mt) ? max_batch_mt : (total_mt - mt0);
+                        erhai_u32_t m_start = mt0 * 32u;
+                        erhai_u32_t m_cnt = (m_start + batch_mt * 32u <= M_in) ? (batch_mt * 32u) : (M_in - m_start);
+                        erhai_u8_t *act_tiles = tile_ws;
+                        erhai_u8_t *out_tiles = act_tiles + (erhai_uptr_t)batch_mt * kt_cnt * 2048u;
+                        vis_pw_pack_job_t pj;
+                        pj.src = src0 + (erhai_uptr_t)m_start * Kp;
+                        pj.dst_tiles = act_tiles;
+                        pj.m_cnt = m_cnt; pj.K_pad = Kp;
+                        pj.mt_cnt = batch_mt; pj.kt_cnt = kt_cnt;
+                        ml_pool_dispatch(&g_ml_ctx, vis_pw_pack_worker, &pj, req_nth);
+                        for (erhai_u32_t nt = 0u; nt < nt_cnt; ++nt) {
+                            const erhai_u8_t *wt = fit_phase
+                                ? (w_vtcm + (erhai_uptr_t)nt * nt_w_bytes)
+                                : (vis_copy_fast(w_vtcm, p_src_w + (erhai_uptr_t)nt * nt_w_bytes, nt_w_bytes), w_vtcm);
+                            ml_hmx_build_bias256(bias256, bias, N, nt);
+                            ml_hmx_apply_bias256(bias256);
+                            for (erhai_u32_t mt = 0u; mt < batch_mt; ++mt) {
+                                for (erhai_u32_t kt = 0u; kt < kt_cnt; ++kt) {
+                                    a_ptrs[kt] = act_tiles + (erhai_uptr_t)(mt * kt_cnt + kt) * 2048u;
+                                }
+                                erhai_u8_t *ct = out_tiles + (erhai_uptr_t)(mt * nt_cnt + nt) * 2048u;
+                                ml_hmx_conv_ptrs_hf(a_ptrs, wt, ct, kt_cnt, cvt_ctrl);
+                            }
+                        }
+                        total_hmx_tiles += batch_mt * nt_cnt * kt_cnt;
+                        vis_ct2x2_unpack_job_t uj;
+                        uj.src_tiles = out_tiles; uj.dst = dst;
+                        uj.m_start = m_start; uj.m_cnt = m_cnt;
+                        uj.in_W = op->in_W; uj.out_W = op->out_W;
+                        uj.N = N; uj.Np = Np;
+                        uj.mt_cnt = batch_mt; uj.nt_cnt = nt_cnt;
+                        uj.py = phase >> 1; uj.px = phase & 1u;
+                        uj.post_act = post_act; uj.clip_min = op->clip_min; uj.clip_max = op->clip_max;
+                        ml_pool_dispatch(&g_ml_ctx, vis_ct2x2_unpack_worker, &uj, req_nth);
+                    }
+                }
+            } else {
+                if ((erhai_u64_t)op->w_off + raw_wb > wts_bytes) { rc_ret = -2; goto done; }
+                vis_conv_transpose_job_t j;
+                j.src = src0;
+                j.w_iohw = (const erhai_u16_t *)(wts_blob + op->w_off);
+                j.bias = bias; j.dst = dst;
+                j.iH = op->in_H; j.iW = op->in_W; j.iC = K; j.iCp = Kp;
+                j.oH = op->out_H; j.oW = op->out_W; j.oC = N; j.oCp = Np;
+                j.kH = op->kH; j.kW = op->kW;
+                j.sh = op->stride_h; j.sw = op->stride_w;
+                j.pt = op->pad_top; j.pl = op->pad_left;
+                j.act = op->act; j.clip_min = op->clip_min; j.clip_max = op->clip_max;
+                if (do_prof) pc0 = skel_read_cycles();
+                ml_pool_dispatch(&g_ml_ctx, vis_conv_transpose_worker, &j, req_nth);
+                if (do_prof) prof_cyc[5] += skel_read_cycles() - pc0;
+            }
+        } else if (op->op == ERHAI_ML_VIS_OP_TRANSPOSE) {
+            const erhai_u32_t nd = op->aux;
+            if (nd < 2u || nd > 4u) { rc_ret = -2; goto done; }
+            erhai_u32_t seen = 0u;
+            vis_transpose_job_t j;
+            j.src = src0; j.dst = dst; j.nd = nd;
+            for (erhai_u32_t d = 0u; d < nd; ++d) {
+                if (op->perm[d] >= nd || op->dim_in[d] == 0u) { rc_ret = -2; goto done; }
+                seen |= (1u << op->perm[d]);
+                j.dim_in[d] = op->dim_in[d];
+                j.perm[d] = op->perm[d];
+            }
+            if (seen != ((1u << nd) - 1u)) { rc_ret = -2; goto done; }
+            erhai_u32_t orows = 1u;
+            for (erhai_u32_t d = 0u; d < nd; ++d) {
+                j.dim_out[d] = j.dim_in[j.perm[d]];
+                if (d + 1u < nd) orows *= j.dim_out[d];
+            }
+            j.in_cp = vis_cpad32(j.dim_in[nd - 1u]);
+            j.out_cp = vis_cpad32(j.dim_out[nd - 1u]);
+            j.out_rows = orows;
+            if (do_prof) pc0 = skel_read_cycles();
+            ml_pool_dispatch(&g_ml_ctx, vis_transpose_worker, &j, req_nth);
+            if (do_prof) prof_cyc[7] += skel_read_cycles() - pc0;
+        } else if (op->op == ERHAI_ML_VIS_OP_RESHAPE) {
+            const erhai_u64_t ne_in = (erhai_u64_t)op->in_H * op->in_W * op->in_C;
+            const erhai_u64_t ne_out = (erhai_u64_t)op->out_H * op->out_W * op->out_C;
+            if (op->in_C == 0u || op->out_C == 0u || ne_in != ne_out) { rc_ret = -2; goto done; }
+            vis_reshape_job_t j;
+            j.src = src0; j.dst = dst;
+            j.in_C = op->in_C; j.in_Cp = vis_cpad32(op->in_C);
+            j.out_rows = op->out_H * op->out_W;
+            j.out_C = op->out_C; j.out_Cp = vis_cpad32(op->out_C);
+            if (do_prof) pc0 = skel_read_cycles();
+            ml_pool_dispatch(&g_ml_ctx, vis_reshape_worker, &j, req_nth);
+            if (do_prof) prof_cyc[7] += skel_read_cycles() - pc0;
         } else if (op->op == ERHAI_ML_VIS_OP_UPSAMPLE_NEAREST || op->op == ERHAI_ML_VIS_OP_RESIZE_BILINEAR) {
             vis_resize_job_t j;
             j.is_bilinear = (op->op == ERHAI_ML_VIS_OP_RESIZE_BILINEAR);
@@ -5504,7 +6186,7 @@ static int handle_vision_f16_exec(const erhai_ml_vis_plan_t *plan,
         } else {
             erhai_u32_t pixels = plan->out_H * plan->out_W;
             for (erhai_u32_t p = 0u; p < pixels; ++p) {
-                skel_copy(out_f16 + (erhai_uptr_t)p * plan->out_C,
+                skel_copy(out_f16 + (erhai_uptr_t)p * out_rs,
                           slots[plan->out_slot] + (erhai_uptr_t)p * cp,
                           plan->out_C * 2u);
             }
